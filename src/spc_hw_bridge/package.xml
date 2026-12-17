@@ -1,0 +1,18 @@
+<?xml version="1.0"?>
+<package format="3">
+  <name>spc_hw_bridge</name>
+  <version>0.3.0</version>
+  <description>Independent Stage 0 camera and IMU acquisition and offline protocol replay.</description>
+  <maintainer email="maintainers@solar-panel-cleaner.local">Solar Panel Cleaner Maintainers</maintainer>
+  <license>Apache-2.0</license>
+  <buildtool_depend>ament_cmake</buildtool_depend>
+  <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <depend>rclcpp</depend>
+  <depend>rmw</depend>
+  <depend>sensor_msgs</depend>
+  <depend>libturbojpeg</depend>
+  <test_depend>ament_cmake_gtest</test_depend>
+  <test_depend>ament_cmake_pytest</test_depend>
+  <test_depend>rclpy</test_depend>
+  <export><build_type>ament_cmake</build_type></export>
+</package>

@@ -46,17 +46,25 @@ src/
 
 ## Stage 0 관측
 
-기존 코어·API·웹 서비스는 비활성화했습니다. 기존 안전 정지·ToF 감시와 카메라 발행도 중지됐습니다. [독립 브리지 개발 계획](docs/PLAN.md)에 따라 먼저 격리 재생으로 검증하고, 카메라·IMU 전용 수집기를 구현한 뒤 실측합니다. 현재 `shadow`만 실행하면 실물 센서 데이터는 들어오지 않습니다.
+`spc_hw_bridge/sensor_capture`가 전후방 카메라와 IMU를 읽고, 별도 프로세스인 `shadow`가 세 토픽을 구독합니다. 기존 코어·API·웹 서비스 및 기존 안전 감시는 비활성 상태입니다.
 
 ROS 2 Humble에서 저장소 루트를 워크스페이스로 사용합니다. 온보드에서는 트랙·롤러 구동 전원을 물리적으로 차단하고 차체를 고정한 뒤 [Stage 0 절차](docs/spec/04-field-test-runbook.md)에 따라 실행합니다.
 
 ```bash
 source /opt/ros/humble/setup.bash
-colcon build --packages-select spc_interfaces spc_bringup
+colcon build --packages-select spc_interfaces spc_bringup spc_hw_bridge
 source install/setup.bash
-colcon test --packages-select spc_bringup --return-code-on-test-failure
+colcon test --packages-select spc_bringup spc_hw_bridge --return-code-on-test-failure
 colcon test-result --verbose
 ros2 launch spc_bringup bringup.launch.py mode:=shadow
+```
+
+카메라 디코더의 빌드 의존성은 Ubuntu의 `libturbojpeg0-dev`입니다. [Stage 0 소유권 확인](docs/spec/04-field-test-runbook.md) 후 같은 ROS 환경의 별도 터미널에서 수집기를 시작합니다.
+
+```bash
+source install/setup.bash
+export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+ros2 run spc_hw_bridge sensor_capture
 ```
 
 기본 `shadow` 모드는 카메라·IMU·TF 토픽을 구독하고 5초마다 수신 통계와 TF 관측 상태를 기록합니다. `mode:=vendor`는 서비스를 복원하거나 노드를 시작하지 않고 종료합니다. `mode:=autonomy`는 P0 미통과로 기동을 거부합니다.
