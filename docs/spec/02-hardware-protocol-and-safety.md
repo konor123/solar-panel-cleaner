@@ -100,7 +100,7 @@
 | `203` | `SESSION_MISMATCH` | `cmd.session_id != current_session_id` (`0` 또는 회전 전 구세션 포함) |
 | `204` | `NON_MONOTONIC_SEQ` | `cmd.seq <= last_cmd_seq` |
 | `205` | `COMMAND_TTL_EXPIRED` | `ttl_ms <= 0`, `ttl_ms > 100`, 미래 시각(`stamp > now`), `now - stamp > ttl_ms` |
-| `206` | `REVERSE_FORBIDDEN` | 후진(`linear_x_mps < 0` 또는 양측 음수 코드)인데 `reverse_budget_mm` 소진·음수·미승인, `rear_drop_protection_verified == false`, `bridge_and_guides_verified == false` 중 하나라도 해당 |
+| `206` | `REVERSE_FORBIDDEN` | 후진(`linear_x_mps < 0` 또는 어느 한쪽이라도 음수 코드)인데 양수 스텝·잔여 예산·후방 낙차 보호·브리지 및 가이드 승인 중 하나라도 누락 |
 | `207` | `INVALID_SOURCE` | `source`가 `"control"` 또는 `"docking"`이 아님 |
 | `208` | `NONFINITE_COMMAND` | `linear_x_mps` 또는 `angular_z_rps`가 `NaN`/`Inf` |
 | `209` | `INVALID_DRIVE_CODE` | `left_code`/`right_code`가 `0` 또는 절댓값 `12–19` 범위 밖(예: `32767`) |
@@ -108,7 +108,13 @@
 | `211` | `DOCK_ENTRY_NOT_PERMITTED` | `source == "docking"`이나 실시간 `dock_entry_permitted`가 `false` |
 
 - **롤러 기본 OFF 규칙**: `roller_allowed`는 `source == "control"` AND `linear_x_mps > 0` AND `not is_reverse` AND `(left_code != 0 or right_code != 0)`일 때만 `true`다. 부팅, 정지, 코드 `0/0`, 도킹(`"docking"`), 후진, 고장, 통신 상실 시 무조건 `roller_enable = false`로 강제한다.
-- **후진 예산 소모**: 승인된 후진 스텝(`reverse_step_mm >= 0`)마다 `remaining_reverse_budget_mm`에서 차감하며 예산 소진 시 즉시 `REVERSE_FORBIDDEN`으로 잠근다.
+- **후진 예산 소모** — 승인된 후진 스텝(`reverse_step_mm > 0`)을 잔여 예산에서 차감한다. 잔여 예산을 넘는 요청이나 소진 후 다음 후진 요청은 `REVERSE_FORBIDDEN`으로 잠근다.
+
+### 3.3 격리 재생의 추가 중재 조건
+
+[Supervisor](../../src/spc_safety/spc_safety/supervisor.py)는 50 ms 주기와 100 ms 수신 한계를 검사한다. 기동·리셋에는 물리 브레이크 체결과 롤러 정지 확인이 필요하다. 입력 소실, 측위 무결성 실패, 소프트 지오펜스 이탈, 복수 후보, 소유자 불일치, 도킹 속력 초과, 예기치 않은 롤러 회전을 검출하면 최초 원인을 유지한다. 일시적인 통신 복구로 래치가 풀리지 않는다.
+
+명시적 무장 해제는 고장 래치를 지우지 않는다. 정상 해제와 수동 리셋은 각각 세션을 갱신하며, 새 연속 표본과 수동 확인을 다시 요구한다. [ROS 2 격리 서비스 시험](../OFFLINE_TESTS.md)은 이 상태 전이를 모의 입력으로 검사한다.
 
 ---
 

@@ -41,6 +41,7 @@ src/
 - [docs/HARDWARE_AND_SYSTEM_AUDIT.md](docs/HARDWARE_AND_SYSTEM_AUDIT.md) — 실물 로봇·전장·센서·테스트베드 및 현장 로그 감사 보고서
 - [docs/PLAN.md](docs/PLAN.md) — P0–P3 상세 자율주행 개발 계획서 (v0.2)
 - [docs/spec/README.md](docs/spec/README.md) — ROS 2 인터페이스, 직렬 프로토콜, P0–P3 상세 기술 명세 및 현장 테스트 런북
+- [docs/OFFLINE_TESTS.md](docs/OFFLINE_TESTS.md) — 로봇 없이 실행하는 ROS 2 격리 시험, 센서 rosbag 분석, Stage 1–4 계측 CSV 판정
 - [TODOs.md](TODOs.md) — P0–P3 잔여 구현, 현장 실측 및 단계별 검증 작업 목록
 - [AGENTS.md](AGENTS.md) — 저장소 작업·병렬 개발·안전 및 공개 저장소 보안 지침
 

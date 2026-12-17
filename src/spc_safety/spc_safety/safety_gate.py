@@ -105,7 +105,7 @@ class SafetyDecision:
 
 def _is_valid_drive_code(code: int) -> bool:
     """Allow stop (0) or calibrated discrete speed codes 12–19 (signed)."""
-    return code == 0 or 12 <= abs(code) <= 19
+    return type(code) is int and (code == 0 or 12 <= abs(code) <= 19)
 
 
 def worst_case_stopping_distance_m(
@@ -158,7 +158,7 @@ def is_stopping_margin_sufficient(
         or measured_disp_m < 0.0
         or measurement_error_m < 0.0
         or hold_margin_m < 0.0
-        or safety_factor < 1.0
+        or safety_factor < 1.5
     ):
         return False
     return effective_L_m > (
@@ -185,7 +185,7 @@ class SafetyGate:
     ):
         """Initialize a disarmed gate with strict downward ToF and session validation."""
 
-        if session_id <= 0:
+        if type(session_id) is not int or not 0 < session_id < 2**64:
             raise ValueError("session_id must be positive")
         if (
             type(tof_max_age_ms) is not int
@@ -242,12 +242,13 @@ class SafetyGate:
 
         flags = self.p0_flags
         return (
-            flags.real_drop_protection_verified
-            and flags.unpowered_hold_verified
-            and flags.bms_regen_verified
-            and flags.stop_margin_verified
-            and not flags.flat_ground_test
-            and not flags.ground_beyond_panel_supported
+            flags.real_drop_protection_verified is True
+            and flags.unpowered_hold_verified is True
+            and flags.bms_regen_verified is True
+            and flags.stop_margin_verified is True
+            and flags.flat_ground_test is False
+            and flags.ground_beyond_panel_supported is False
+            and type(flags.derived_tof_deadline_ms) in (int, float)
             and math.isfinite(flags.derived_tof_deadline_ms)
             and flags.derived_tof_deadline_ms > 0.0
         )
@@ -258,8 +259,8 @@ class SafetyGate:
         return (
             self.p0_drive_ready()
             and self.remaining_reverse_budget_mm > 0.0
-            and self.p0_flags.rear_drop_protection_verified
-            and self.p0_flags.bridge_and_guides_verified
+            and self.p0_flags.rear_drop_protection_verified is True
+            and self.p0_flags.bridge_and_guides_verified is True
         )
 
     def evaluate_tof(
@@ -270,6 +271,9 @@ class SafetyGate:
     ) -> tuple[bool, str]:
         """Validate all configured ToF channels, freshness, windows, and advancement."""
 
+        if type(now_ns) is not int or not 0 <= now_ns < 2**64:
+            self.consecutive_tof_sets = 0
+            return False, "INVALID_CLOCK"
         eff_ms = self.effective_tof_max_age_ms
         if eff_ms <= 0.0:
             self.consecutive_tof_sets = 0
@@ -284,7 +288,8 @@ class SafetyGate:
                 return False, f"TOF_MISSING:{name}"
 
             if (
-                type(reading.seq) is not int or not 0 <= reading.seq < 2**32
+                type(reading.range_mm) is not int or type(reading.status) not in (int, TofStatus)
+                or type(reading.seq) is not int or not 0 <= reading.seq < 2**32
                 or type(reading.acq_monotonic_ns) is not int
                 or not 0 <= reading.acq_monotonic_ns < 2**64
             ):
@@ -372,8 +377,8 @@ class SafetyGate:
         if (
             self.mode != RunMode.AUTONOMY
             or self.state != SafetyStateCode.SELF_TEST
-            or not is_live_snapshot
-            or not operator_confirmed
+            or is_live_snapshot is not True
+            or operator_confirmed is not True
             or not math.isfinite(snapshot_age_ms)
             or not 0.0 <= snapshot_age_ms <= eff_ms
             or self.consecutive_tof_sets < self.required_consecutive_tof_sets
@@ -392,7 +397,21 @@ class SafetyGate:
             self.first_fault_code = code
             self.first_fault_reason = reason
 
-    def _stop_decision(self) -> SafetyDecision:
+    def trip(self, code: int, reason: str) -> SafetyDecision:
+        self._latch_fault(code, reason)
+        return self.stopped()
+
+    def disarm(self) -> None:
+        if self.state == SafetyStateCode.FAULT_LATCHED:
+            return
+        if self.session_id == 2**64 - 1:
+            self._latch_fault(307, "SESSION_EXHAUSTED")
+            return
+        self.state = SafetyStateCode.DISARMED
+        self.session_id += 1
+        self.consecutive_tof_sets = self.last_cmd_seq = 0
+
+    def stopped(self) -> SafetyDecision:
         """Build a stop decision using the current state and fault information."""
 
         return SafetyDecision(
@@ -419,63 +438,66 @@ class SafetyGate:
         """Validate prerequisites, sensors, and command envelope before output."""
 
         if self.mode != RunMode.AUTONOMY:
-            return self._stop_decision()
+            return self.stopped()
 
         if self.state == SafetyStateCode.FAULT_LATCHED:
-            return self._stop_decision()
+            return self.stopped()
 
         if self.state != SafetyStateCode.ARMED:
-            return self._stop_decision()
+            return self.stopped()
 
         if not self.p0_drive_ready():
             self._latch_fault(103, "P0_PREREQUISITE_LOST")
-            return self._stop_decision()
+            return self.stopped()
 
         if tof_readings is None:
             self._latch_fault(101, "TOF_MISSING_SET")
-            return self._stop_decision()
+            return self.stopped()
 
         ok, reason = self.evaluate_tof(tof_readings, now_ns)
         if not ok:
             self._latch_fault(102, reason)
-            return self._stop_decision()
+            return self.stopped()
 
         if cmd is None:
             self._latch_fault(201, "CMD_MISSING")
-            return self._stop_decision()
+            return self.stopped()
 
         if cmd.emergency_stop or cmd.source == "safety_stop":
             self._latch_fault(202, "EMERGENCY_STOP")
-            return self._stop_decision()
+            return self.stopped()
 
         if cmd.source not in ("control", "docking"):
             self._latch_fault(207, "INVALID_SOURCE")
-            return self._stop_decision()
+            return self.stopped()
 
-        if cmd.session_id != self.session_id:
+        if type(cmd.session_id) is not int or cmd.session_id != self.session_id:
             self._latch_fault(203, "SESSION_MISMATCH")
-            return self._stop_decision()
+            return self.stopped()
 
-        if cmd.seq <= self.last_cmd_seq:
+        if type(cmd.seq) is not int or not self.last_cmd_seq < cmd.seq < 2**64:
             self._latch_fault(204, "NON_MONOTONIC_SEQ")
-            return self._stop_decision()
+            return self.stopped()
 
         if (
-            cmd.ttl_ms <= 0
+            type(cmd.ttl_ms) is not int
+            or type(cmd.stamp_monotonic_ns) is not int
+            or cmd.stamp_monotonic_ns < 0
+            or cmd.ttl_ms <= 0
             or cmd.ttl_ms > self.max_command_ttl_ms
             or cmd.stamp_monotonic_ns > now_ns
             or now_ns - cmd.stamp_monotonic_ns > cmd.ttl_ms * 1_000_000
         ):
             self._latch_fault(205, "COMMAND_TTL_EXPIRED")
-            return self._stop_decision()
+            return self.stopped()
 
         if not (math.isfinite(cmd.linear_x_mps) and math.isfinite(cmd.angular_z_rps)):
             self._latch_fault(208, "NONFINITE_COMMAND")
-            return self._stop_decision()
+            return self.stopped()
 
         if not (_is_valid_drive_code(cmd.left_code) and _is_valid_drive_code(cmd.right_code)):
             self._latch_fault(209, "INVALID_DRIVE_CODE")
-            return self._stop_decision()
+            return self.stopped()
 
         if (
             cmd.linear_x_mps == 0.0
@@ -483,22 +505,22 @@ class SafetyGate:
             and (cmd.left_code != 0 or cmd.right_code != 0)
         ):
             self._latch_fault(210, "ZERO_VEL_NONZERO_CODE")
-            return self._stop_decision()
+            return self.stopped()
 
-        if cmd.source == "docking" and not dock_entry_permitted:
+        if cmd.source == "docking" and dock_entry_permitted is not True:
             self._latch_fault(211, "DOCK_ENTRY_NOT_PERMITTED")
-            return self._stop_decision()
+            return self.stopped()
 
-        is_reverse = (cmd.linear_x_mps < 0.0) or (cmd.left_code < 0 and cmd.right_code < 0)
+        is_reverse = cmd.linear_x_mps < 0.0 or min(cmd.left_code, cmd.right_code) < 0
         if is_reverse:
             if (
                 not self.reverse_ready()
                 or not math.isfinite(reverse_step_mm)
-                or reverse_step_mm < 0.0
+                or reverse_step_mm <= 0.0
                 or reverse_step_mm > self.remaining_reverse_budget_mm
             ):
                 self._latch_fault(206, "REVERSE_FORBIDDEN")
-                return self._stop_decision()
+                return self.stopped()
             self.remaining_reverse_budget_mm -= reverse_step_mm
 
         self.last_cmd_seq = cmd.seq
@@ -510,7 +532,7 @@ class SafetyGate:
             and not is_reverse
             and has_active_codes
         )
-        roller_out = bool(cmd.roller_enable and roller_allowed)
+        roller_out = cmd.roller_enable is True and roller_allowed
 
         return SafetyDecision(
             state=self.state,
@@ -534,15 +556,14 @@ class SafetyGate:
         """Clear a latched fault, rotate session_id against replay, and return to DISARMED."""
 
         if self.state != SafetyStateCode.FAULT_LATCHED or not (
-            fault_cleared and operator_confirmed
+            fault_cleared is True and operator_confirmed is True
         ):
             return False
-        if new_session_id is not None:
-            if new_session_id <= self.session_id:
-                return False
-            self.session_id = new_session_id
-        else:
-            self.session_id += 1
+        if new_session_id is None:
+            new_session_id = self.session_id + 1
+        if type(new_session_id) is not int or not self.session_id < new_session_id < 2**64:
+            return False
+        self.session_id = new_session_id
 
         self.state = SafetyStateCode.DISARMED
         self.consecutive_tof_sets = 0
