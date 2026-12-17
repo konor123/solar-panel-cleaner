@@ -30,6 +30,13 @@
 
 ### 0B 격리 재생과 독립 수집
 
+- [ ] 저장소 루트에서 `pytest -q tests/test_ai_cr02_replay.py`를 실행한다. 관측 ToF 응답 3종의 단일 비트 손상(각 64건), 혼합 진단문·명령 에코, 청크 분할과 세션 단절을 검사한다. 양방향 소켓으로 혼합 입력을 넣었을 때 재생기가 입력 채널로 돌려보낸 바이트는 0이어야 한다.
+- [ ] 펌웨어별 원시 RX 기록을 확보하면 연결 세션마다 파일 하나로 나누어 다음 명령을 실행한다. JSON Lines의 `frame_hex` 순서를 기대 프레임과 대조하고, 마지막 줄의 CRC·프레이밍 오류 수와 EOF 폐기 바이트 수를 기록한다.
+
+  ```bash
+  PYTHONPATH=src/spc_hw_bridge python3 -m spc_hw_bridge.replay < session.rx.bin
+  ```
+
 - [ ] 실물 장치·명령 경로가 없는 격리 환경에서 합성 영상·IMU와 손상 직렬 데이터를 재생한다. 의도치 않은 출력과 자동 무장이 모두 0건이어야 한다.
 - [ ] [비구동 수집기](01-system-interfaces.md) 구현·검증 후 전방·후방 장치 매핑을 확인하고 수집기만 카메라 2대와 IMU를 열도록 한다. `/dev/ttyS5`는 계속 미점유 상태여야 한다. 수집기 미구현 시 실측 판정은 보류한다.
 - [ ] [빌드·실행 절차](../../README.md)에 따라 `ros2 launch spc_bringup bringup.launch.py mode:=shadow`를 별도로 실행한다. 세 센서 토픽 각각의 발행자가 독립 수집기 하나인지 확인한다.

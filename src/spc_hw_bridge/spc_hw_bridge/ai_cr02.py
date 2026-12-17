@@ -62,12 +62,13 @@ class AiCr02Frame:
 class AiCr02StreamParser:
     """Incrementally separate AI-CR02 frames from interleaved text."""
 
-    def __init__(self) -> None:
+    def __init__(self, *, capture_text: bool = True) -> None:
         self.crc_errors: int = 0
         self.framing_errors: int = 0
         self.text_lines: list[str] = []
         self._buf: bytearray = bytearray()
         self._text_buf: bytearray = bytearray()
+        self._capture_text = capture_text
 
     def feed(self, chunk: bytes) -> list[AiCr02Frame]:
         """Consume a byte chunk and return all frames completed by it."""
@@ -111,7 +112,8 @@ class AiCr02StreamParser:
             calc_crc = crc16_modbus(bytes(self._buf[2 : 3 + length]))
             if wire_crc != calc_crc:
                 self.crc_errors += 1
-                del self._buf[:total_len]
+                consumed = self._crc_error_boundary(total_len)
+                del self._buf[:consumed]
                 continue
 
             raw = bytes(self._buf[:total_len])
@@ -121,8 +123,29 @@ class AiCr02StreamParser:
 
         return frames
 
+    def _crc_error_boundary(self, total_len: int) -> int:
+        """Recognize a shorter packet whose length byte alone was corrupted."""
+        start = 7  # Smallest complete packet before a second header.
+        while (end := self._buf.find(FRAME_HEADER, start, total_len)) != -1:
+            length = end - 6
+            if self._buf[end - 1] == FRAME_TAIL:
+                prefix_crc = int.from_bytes(self._buf[end - 3:end - 1], "little")
+                if crc16_modbus(bytes([length]) + self._buf[3:end - 3]) == prefix_crc:
+                    return end
+            start = end + len(FRAME_HEADER)
+        return total_len
+
+    def end_of_stream(self) -> int:
+        """Discard partial input at EOF/disconnect and return the pending frame byte count."""
+        discarded = len(self._buf)
+        self._buf.clear()
+        self._text_buf.clear()
+        return discarded
+
     def _consume_text(self, data: bytes) -> None:
         """Accumulate bytes and emit complete non-empty UTF-8 text lines."""
+        if not self._capture_text:
+            return
         self._text_buf.extend(data)
         while True:
             idx = self._text_buf.find(b"\n")
