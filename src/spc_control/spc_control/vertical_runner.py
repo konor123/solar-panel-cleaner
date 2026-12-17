@@ -1,0 +1,1573 @@
+"""Standalone AI-CR02 + IMU760 runner for the 3 m x 2 m vertical N-shape trial."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import json
+import math
+import os
+import re
+import signal
+import struct
+import sys
+import threading
+import time
+from dataclasses import asdict, dataclass
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Callable, Sequence
+
+try:
+    import serial  # type: ignore
+except ImportError:  # pragma: no cover - optional on non-hardware hosts
+    serial = None  # type: ignore
+
+_HERE = Path(__file__).resolve()
+for _candidate in (_HERE.parent.parent, _HERE.parents[2] / "spc_hw_bridge" if len(_HERE.parents) > 2 else None):
+    if _candidate is not None and _candidate.is_dir():
+        _cand_str = str(_candidate)
+        if _cand_str not in sys.path:
+            sys.path.insert(0, _cand_str)
+
+from spc_control.vertical_route import Leg, vertical_route
+
+try:
+    from spc_hw_bridge.ai_cr02 import (
+        CMD_BRAKE_ENGAGE,
+        CMD_BRAKE_RELEASE,
+        CMD_DRIVER_BUS4,
+        CMD_DRIVER_BUS5,
+        CMD_M1_DIR,
+        CMD_M1_EN,
+        CMD_M1_SPD,
+        CMD_M2_DIR,
+        CMD_M2_EN,
+        CMD_MOTORS_STOP,
+        CMD_ROLLER_START,
+        CMD_ROLLER_STOP,
+        CMD_TOF2_QUERY,
+        CMD_TOF3_QUERY,
+        CMD_TOF4_QUERY,
+        AiCr02StreamParser,
+        decode_tof_distance_mm,
+        encode_frame,
+    )
+except ImportError:  # pragma: no cover - flat bundle fallback
+    from ai_cr02 import (  # type: ignore
+        CMD_BRAKE_ENGAGE,
+        CMD_BRAKE_RELEASE,
+        CMD_DRIVER_BUS4,
+        CMD_DRIVER_BUS5,
+        CMD_M1_DIR,
+        CMD_M1_EN,
+        CMD_M1_SPD,
+        CMD_M2_DIR,
+        CMD_M2_EN,
+        CMD_MOTORS_STOP,
+        CMD_ROLLER_START,
+        CMD_ROLLER_STOP,
+        CMD_TOF2_QUERY,
+        CMD_TOF3_QUERY,
+        CMD_TOF4_QUERY,
+        AiCr02StreamParser,
+        decode_tof_distance_mm,
+        encode_frame,
+    )
+
+CMD_M2_SPD = 0x54
+STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
+DEFAULT_COUNTS_PER_METER = 9_000_000.0
+
+_RE_POS = re.compile(r"Pos=(-?\d+)")
+_RE_VOLT = re.compile(r"V=(-?\d+)V")
+_RE_CURR = re.compile(r"I=(-?\d+)mA")
+_RE_SPD = re.compile(r"Spd=(-?\d+)erpm")
+_RE_FAULT = re.compile(r"Fault:\s*(\d+)")
+_RE_TOF_TEXT = re.compile(r"TOF([234]):\s*(\d+)\s*mm")
+
+_TOF_CMDS = {
+    "tof2": CMD_TOF2_QUERY,
+    "tof3": CMD_TOF3_QUERY,
+    "tof4": CMD_TOF4_QUERY,
+}
+
+
+def wrap_deg(angle_deg: float) -> float:
+    """Wrap *angle_deg* into (-180, 180]."""
+    wrapped = math.remainder(angle_deg, 360.0)
+    if wrapped <= -180.0:
+        wrapped += 360.0
+    if wrapped == -0.0:
+        return 0.0
+    return wrapped
+
+
+def clamp_code(code: int, min_code: int = 12, max_code: int = 16) -> int:
+    """Clamp discrete AI-CR02 speed code."""
+    return max(min_code, min(max_code, int(code)))
+
+
+def compute_leg_target_counts(
+    leg: Leg,
+    prev_xy: tuple[float, float],
+    counts_per_meter: float,
+    uphill_scale: float,
+    downhill_scale: float,
+    horizontal_scale: float = 1.0,
+) -> int:
+    """Return signed-magnitude target encoder counts for a straight leg."""
+    if not math.isfinite(counts_per_meter) or counts_per_meter <= 0:
+        raise ValueError("counts_per_meter must be finite and positive")
+    dist_m = math.hypot(leg.x_m - prev_xy[0], leg.y_m - prev_xy[1])
+    if leg.action == "uphill":
+        scale = uphill_scale
+    elif leg.action == "downhill":
+        scale = downhill_scale
+    else:
+        scale = horizontal_scale
+    if not math.isfinite(scale) or scale <= 0:
+        raise ValueError(f"invalid scale {scale} for {leg.action}")
+    return round(dist_m * counts_per_meter * scale)
+
+
+def compute_straight_codes(
+    yaw_err_deg: float,
+    base_code: int,
+    reverse: bool = False,
+    deadband_deg: float = 1.5,
+    min_code: int = 12,
+    max_code: int = 16,
+) -> tuple[int, int]:
+    """Compute (m1_right_code, m2_left_code) differential steering trim."""
+    base = clamp_code(base_code, min_code, max_code)
+    if abs(yaw_err_deg) <= deadband_deg:
+        return (base, base)
+
+    # M1 is physical RIGHT, M2 is physical LEFT.
+    # +yaw_err means we need CCW (+yaw, nose LEFT):
+    #   forward -> M1 faster than M2
+    #   reverse -> M2 backward faster than M1
+    need_m1_faster = (yaw_err_deg > 0.0) if not reverse else (yaw_err_deg < 0.0)
+    if base > min_code:
+        if need_m1_faster:
+            return (base, clamp_code(base - 1, min_code, max_code))
+        return (clamp_code(base - 1, min_code, max_code), base)
+    if need_m1_faster:
+        return (clamp_code(base + 1, min_code, max_code), base)
+    return (base, clamp_code(base + 1, min_code, max_code))
+
+
+def x_leg_uphill_motor(leg: Leg) -> str | None:
+    """Return the uphill track motor ('m1' right, 'm2' left) for X-axis legs, else None."""
+    if leg.action in ("exit_dock", "shift_lane", "reverse_to_dock"):
+        return "m1"
+    if leg.action == "return_to_staging":
+        return "m2"
+    return None
+
+
+def compute_x_differential_codes(
+    uphill_motor: str,
+    uphill_counts: int,
+    downhill_counts: int,
+    yaw_deg: float,
+    target_yaw_deg: float,
+    base_code: int,
+    *,
+    ratio: float = 0.95,
+    reverse: bool = False,
+    deadband_counts: int = 45_000,
+    downhill_tilt_limit_deg: float = -2.0,
+    uphill_tilt_cap_deg: float = 10.0,
+    min_code: int = 12,
+    max_code: int = 16,
+) -> tuple[int, int]:
+    """Compute (m1_right_code, m2_left_code) holding an uphill-wheel drive ratio on X legs."""
+    base = clamp_code(base_code, min_code, max_code)
+    if ratio >= 1.0:
+        return compute_straight_codes(
+            wrap_deg(target_yaw_deg - yaw_deg),
+            base,
+            reverse=reverse,
+            min_code=min_code,
+            max_code=max_code,
+        )
+
+    dyaw = wrap_deg(yaw_deg - target_yaw_deg)
+    if uphill_motor == "m1" and not reverse:
+        path_uphill_deg = -dyaw
+    elif uphill_motor == "m2" and not reverse:
+        path_uphill_deg = dyaw
+    elif uphill_motor == "m1" and reverse:
+        path_uphill_deg = dyaw
+    elif uphill_motor == "m2" and reverse:
+        path_uphill_deg = -dyaw
+    else:
+        raise ValueError(f"invalid uphill_motor: {uphill_motor}")
+
+    downhill_motor = "m2" if uphill_motor == "m1" else "m1"
+
+    def _apply(slow_side: str | None) -> tuple[int, int]:
+        if slow_side is None:
+            return (base, base)
+        if slow_side == "m1":
+            if base > min_code:
+                return (clamp_code(base - 1, min_code, max_code), base)
+            return (base, clamp_code(base + 1, min_code, max_code))
+        if base > min_code:
+            return (base, clamp_code(base - 1, min_code, max_code))
+        return (clamp_code(base + 1, min_code, max_code), base)
+
+    if path_uphill_deg < downhill_tilt_limit_deg:
+        return _apply(uphill_motor)
+    if path_uphill_deg > uphill_tilt_cap_deg + 3.0:
+        return _apply(downhill_motor)
+    if path_uphill_deg > uphill_tilt_cap_deg:
+        return _apply(None)
+
+    err_c = abs(uphill_counts) - ratio * abs(downhill_counts)
+    if err_c > deadband_counts:
+        return _apply(uphill_motor)
+    if err_c < -3 * deadband_counts:
+        return _apply(downhill_motor)
+    return _apply(None)
+
+
+def compute_turn_command(
+    yaw_err_deg: float,
+    turn_code: int = 14,
+    slow_turn_code: int = 13,
+    slow_band_deg: float = 18.0,
+) -> tuple[int, int, int, int]:
+    """Return (m1_dir, m1_code, m2_dir, m2_code) for in-place yaw correction."""
+    code = slow_turn_code if abs(yaw_err_deg) <= slow_band_deg else turn_code
+    if yaw_err_deg < 0.0:
+        # CW / RIGHT turn (-yaw): LEFT (M2) forward, RIGHT (M1) reverse
+        return (0, code, 1, code)
+    # CCW / LEFT turn (+yaw): RIGHT (M1) forward, LEFT (M2) reverse
+    return (1, code, 0, code)
+
+
+def tof_edge_triggered(
+    distances_mm: dict[str, int | None],
+    threshold_mm: int,
+    consecutive_counts: dict[str, int],
+    required_consecutive: int,
+    active_channels: Sequence[str] = ("tof2", "tof3", "tof4"),
+) -> str | None:
+    """Update consecutive edge counters and return fault reason if triggered."""
+    for ch in active_channels:
+        if ch not in distances_mm:
+            continue
+        val = distances_mm[ch]
+        if val is None:
+            continue
+        if val == 0xFFFF or val > threshold_mm:
+            consecutive_counts[ch] = consecutive_counts.get(ch, 0) + 1
+            if consecutive_counts[ch] >= required_consecutive:
+                return f"TOF_EDGE:{ch.upper()}={val}"
+        else:
+            consecutive_counts[ch] = 0
+    return None
+
+
+@dataclass(frozen=True)
+class ImuPacket:
+    """Decoded RION IMU760 binary frame."""
+
+    tid: int
+    acc_mps2: tuple[float, float, float] | None
+    gyro_dps: tuple[float, float, float] | None
+    euler_pry_deg: tuple[float, float, float] | None
+    sample_us: int | None
+
+
+@dataclass(frozen=True)
+class ImuSnapshot:
+    """Thread-safe snapshot of integrated IMU state."""
+
+    yaw_deg: float
+    gyro_z_dps: float
+    acc_mps2: tuple[float, float, float]
+    sample_count: int
+    age_s: float
+
+
+@dataclass(frozen=True)
+class DriverStatus:
+    """Parsed reply from 0x66 (M1 right) or 0x67 (M2 left) driver query."""
+
+    bus_cmd: int
+    pos: int | None
+    voltage_v: int | None
+    current_ma: int | None
+    speed_erpm: int | None
+    fault: int | None
+    ack: bool
+
+
+class Imu760Parser:
+    """Incremental parser for RION IMU760 0x59 0x53 binary packets."""
+
+    def __init__(self) -> None:
+        self._buf = bytearray()
+        self.crc_errors = 0
+
+    def feed(self, chunk: bytes) -> list[ImuPacket]:
+        """Consume bytes and return all valid IMU760 packets."""
+        if not chunk:
+            return []
+        self._buf.extend(chunk)
+        packets: list[ImuPacket] = []
+        i = 0
+        n = len(self._buf)
+        while i + 5 <= n:
+            if self._buf[i] != 0x59 or self._buf[i + 1] != 0x53:
+                i += 1
+                continue
+            plen = self._buf[i + 4]
+            total = 5 + plen + 2
+            if i + total > n:
+                break
+            ck1 = 0
+            ck2 = 0
+            for b in self._buf[i + 2 : i + 5 + plen]:
+                ck1 = (ck1 + b) & 0xFF
+                ck2 = (ck2 + ck1) & 0xFF
+            if ck1 != self._buf[i + 5 + plen] or ck2 != self._buf[i + 6 + plen]:
+                self.crc_errors += 1
+                i += 1
+                continue
+            tid = self._buf[i + 2] | (self._buf[i + 3] << 8)
+            acc = None
+            gyro = None
+            euler = None
+            sample_us = None
+            j = i + 5
+            end = i + 5 + plen
+            while j + 2 <= end:
+                did = self._buf[j]
+                dlen = self._buf[j + 1]
+                if j + 2 + dlen > end:
+                    break
+                data = bytes(self._buf[j + 2 : j + 2 + dlen])
+                if did == 0x10 and dlen == 12:
+                    ax, ay, az = struct.unpack("<iii", data)
+                    acc = (ax * 1e-6, ay * 1e-6, az * 1e-6)
+                elif did == 0x20 and dlen == 12:
+                    gx, gy, gz = struct.unpack("<iii", data)
+                    gyro = (gx * 1e-6, gy * 1e-6, gz * 1e-6)
+                elif did == 0x40 and dlen == 12:
+                    p, r, y = struct.unpack("<iii", data)
+                    euler = (p * 1e-6, r * 1e-6, y * 1e-6)
+                elif did == 0x51 and dlen == 4:
+                    sample_us = struct.unpack("<I", data)[0]
+                j += 2 + dlen
+            packets.append(ImuPacket(tid, acc, gyro, euler, sample_us))
+            i += total
+        if i > 0:
+            del self._buf[:i]
+        return packets
+
+
+class Imu760Reader:
+    """Background IMU760 reader integrating FLU yaw (+CCW / -CW)."""
+
+    def __init__(self, port: str = "/dev/imu760", baud: int = 460800) -> None:
+        if serial is None:
+            raise RuntimeError("pyserial is required for hardware IMU760")
+        self._port_path = port
+        self._baud = baud
+        self._ser = serial.Serial(port, baud, timeout=0.05)
+        self._ser.reset_input_buffer()
+        self._parser = Imu760Parser()
+        self._lock = threading.Lock()
+        self._stop_evt = threading.Event()
+        self._thread: threading.Thread | None = None
+
+        self._bias_z_dps = 0.0
+        self._yaw_deg = 0.0
+        self._gyro_z_dps = 0.0
+        self._acc = (0.0, 0.0, 0.0)
+        self._sample_count = 0
+        self._last_rx_mono = 0.0
+        self._prev_sample_us: int | None = None
+        self._prev_pkt_mono: float | None = None
+        self._cal_samples: list[float] | None = None
+
+    def start(self) -> None:
+        """Start background serial reading."""
+        if self._thread is not None:
+            return
+        self._stop_evt.clear()
+        self._thread = threading.Thread(target=self._run, name="imu760-reader", daemon=True)
+        self._thread.start()
+
+    def close(self) -> None:
+        """Stop reader thread and close serial port."""
+        self._stop_evt.set()
+        if self._thread is not None:
+            self._thread.join(timeout=1.0)
+            self._thread = None
+        if self._ser is not None:
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+
+    def calibrate(self, duration_s: float = 0.6) -> tuple[float, float, int]:
+        """Collect stationary samples, set gyro Z bias, and zero yaw."""
+        with self._lock:
+            self._cal_samples = []
+        time.sleep(duration_s)
+        with self._lock:
+            samples = list(self._cal_samples or [])
+            self._cal_samples = None
+            if len(samples) < 30:
+                raise RuntimeError(f"insufficient IMU samples during calibration: {len(samples)}")
+            mean = sum(samples) / len(samples)
+            var = sum((x - mean) ** 2 for x in samples) / len(samples)
+            std = math.sqrt(var)
+            if abs(mean) > 5.0 or std > 1.0:
+                raise RuntimeError(f"IMU not stationary during calibration: mean={mean:.3f} std={std:.3f}")
+            self._bias_z_dps = mean
+            self._yaw_deg = 0.0
+            self._prev_sample_us = None
+            self._prev_pkt_mono = None
+            return mean, std, len(samples)
+
+    def snapshot(self) -> ImuSnapshot:
+        """Return latest integrated yaw, gyro_z, accel, count, and age."""
+        now = time.monotonic()
+        with self._lock:
+            age = (now - self._last_rx_mono) if self._last_rx_mono > 0 else 999.0
+            return ImuSnapshot(
+                yaw_deg=wrap_deg(self._yaw_deg),
+                gyro_z_dps=self._gyro_z_dps,
+                acc_mps2=self._acc,
+                sample_count=self._sample_count,
+                age_s=age,
+            )
+
+    def _run(self) -> None:
+        while not self._stop_evt.is_set():
+            try:
+                waiting = self._ser.in_waiting
+                chunk = self._ser.read(max(1, min(waiting or 1, 2048)))
+            except Exception:
+                time.sleep(0.01)
+                continue
+            if not chunk:
+                continue
+            now = time.monotonic()
+            packets = self._parser.feed(chunk)
+            if not packets:
+                continue
+            with self._lock:
+                for pkt in packets:
+                    self._last_rx_mono = now
+                    self._sample_count += 1
+                    if pkt.acc_mps2 is not None:
+                        ax0, ay0, az0 = self._acc
+                        if ax0 == 0.0 and ay0 == 0.0 and az0 == 0.0:
+                            self._acc = pkt.acc_mps2
+                        else:
+                            alpha = 0.2
+                            self._acc = (
+                                ax0 * (1 - alpha) + pkt.acc_mps2[0] * alpha,
+                                ay0 * (1 - alpha) + pkt.acc_mps2[1] * alpha,
+                                az0 * (1 - alpha) + pkt.acc_mps2[2] * alpha,
+                            )
+                    if pkt.gyro_dps is not None:
+                        gz = pkt.gyro_dps[2]
+                        if self._cal_samples is not None:
+                            self._cal_samples.append(gz)
+                        dt_s = 0.0
+                        if pkt.sample_us is not None and self._prev_sample_us is not None:
+                            du = (pkt.sample_us - self._prev_sample_us) & 0xFFFFFFFF
+                            if 0 < du <= 200_000:
+                                dt_s = du * 1e-6
+                        if dt_s <= 0.0 and self._prev_pkt_mono is not None:
+                            dm = now - self._prev_pkt_mono
+                            if 0.0 < dm <= 0.2:
+                                dt_s = dm
+                        if pkt.sample_us is not None:
+                            self._prev_sample_us = pkt.sample_us
+                        self._prev_pkt_mono = now
+                        rate = gz - self._bias_z_dps
+                        self._gyro_z_dps = rate
+                        if dt_s > 0.0:
+                            self._yaw_deg = wrap_deg(self._yaw_deg + rate * dt_s)
+
+
+class AiCr02Controller:
+    """Direct /dev/ttyS5 serial controller using AI_CR02_v1.0 binary framing."""
+
+    def __init__(self, port: str = "/dev/ttyS5", baud: int = 115200) -> None:
+        if serial is None:
+            raise RuntimeError("pyserial is required for hardware AI-CR02")
+        self._ser = serial.Serial(port, baud, timeout=0.04)
+        self._ser.reset_input_buffer()
+        self._parser = AiCr02StreamParser(capture_text=True)
+        self._last_m1_dir: int | None = None
+        self._last_m1_spd: int | None = None
+        self._last_m2_dir: int | None = None
+        self._last_m2_spd: int | None = None
+
+    def close(self) -> None:
+        """Close serial port."""
+        if self._ser is not None:
+            try:
+                self._ser.close()
+            except Exception:
+                pass
+            self._ser = None
+
+    def _send(self, payload: bytes, pace_s: float = 0.018) -> None:
+        self._ser.write(encode_frame(payload))
+        self._ser.flush()
+        if pace_s > 0.0:
+            time.sleep(pace_s)
+
+    def _drain_into_parser(self, max_wait_s: float = 0.0) -> list[Any]:
+        frames: list[Any] = []
+        deadline = time.monotonic() + max_wait_s
+        while True:
+            waiting = self._ser.in_waiting
+            chunk = self._ser.read(waiting if waiting > 0 else (1 if max_wait_s > 0 else 0))
+            if chunk:
+                frames.extend(self._parser.feed(chunk))
+            if time.monotonic() >= deadline:
+                break
+        return frames
+
+    def prepare_drive(self) -> None:
+        """Ensure roller brush is stopped and brake is released."""
+        self._send(bytes([CMD_ROLLER_STOP, 0x00]))
+        self._send(bytes([CMD_ROLLER_START, 0x00]))
+        self._send(bytes([CMD_BRAKE_RELEASE]))
+        self._last_m1_dir = None
+        self._last_m1_spd = None
+        self._last_m2_dir = None
+        self._last_m2_spd = None
+
+    def send_stop(self, disable: bool = False) -> None:
+        """Stop drive motors immediately; optionally disable outputs, engage brake, and stop roller."""
+        self._send(bytes([CMD_MOTORS_STOP]), pace_s=0.018)
+        if disable:
+            self._send(bytes([CMD_M1_EN, 0x00]))
+            self._send(bytes([CMD_M2_EN, 0x00]))
+            self._send(bytes([CMD_ROLLER_STOP, 0x00]))
+            self._send(bytes([CMD_ROLLER_START, 0x00]))
+            self._send(bytes([CMD_BRAKE_ENGAGE]))
+        self._last_m1_dir = None
+        self._last_m1_spd = None
+        self._last_m2_dir = None
+        self._last_m2_spd = None
+
+    def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
+        """Send changed direction/speed commands and refresh both motor enables."""
+        if m1_dir != self._last_m1_dir:
+            self._send(bytes([CMD_M1_DIR, m1_dir]))
+            self._last_m1_dir = m1_dir
+        if m1_code != self._last_m1_spd:
+            self._send(bytes([CMD_M1_SPD, m1_code]))
+            self._last_m1_spd = m1_code
+        if m2_dir != self._last_m2_dir:
+            self._send(bytes([CMD_M2_DIR, m2_dir]))
+            self._last_m2_dir = m2_dir
+        if m2_code != self._last_m2_spd:
+            self._send(bytes([CMD_M2_SPD, m2_code]))
+            self._last_m2_spd = m2_code
+        self._send(bytes([CMD_M1_EN, 0x01]))
+        self._send(bytes([CMD_M2_EN, 0x01]))
+
+    def query_driver(self, bus_cmd: int, timeout_s: float = 0.28) -> DriverStatus:
+        """Query 0x66 (M1 right) or 0x67 (M2 left) and parse ASCII telemetry."""
+        self._drain_into_parser(0.0)
+        self._parser.text_lines.clear()
+        self._send(bytes([bus_cmd]), pace_s=0.0)
+        expected_rx = f"cmd=0x{bus_cmd:02x}"
+        lines: list[str] = []
+        ack = False
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            chunk = self._ser.read(max(1, self._ser.in_waiting))
+            if chunk:
+                self._parser.feed(chunk)
+                while self._parser.text_lines:
+                    line = self._parser.text_lines.pop(0)
+                    lines.append(line)
+                    if expected_rx in line.lower():
+                        ack = True
+                if ack:
+                    break
+        text = "\n".join(lines)
+        pos_m = _RE_POS.search(text)
+        volt_m = _RE_VOLT.search(text)
+        curr_m = _RE_CURR.search(text)
+        spd_m = _RE_SPD.search(text)
+        fault_m = _RE_FAULT.search(text)
+        return DriverStatus(
+            bus_cmd=bus_cmd,
+            pos=int(pos_m.group(1)) if pos_m else None,
+            voltage_v=int(volt_m.group(1)) if volt_m else None,
+            current_ma=int(curr_m.group(1)) if curr_m else None,
+            speed_erpm=int(spd_m.group(1)) if spd_m else None,
+            fault=int(fault_m.group(1)) if fault_m else None,
+            ack=ack,
+        )
+
+    def query_tof(self, ch_name: str, timeout_s: float = 0.22) -> int | None:
+        """Query TOF2 (0x70), TOF3 (0x71), or TOF4 (0x72) distance in mm."""
+        tof_cmd = _TOF_CMDS[ch_name]
+        self._drain_into_parser(0.0)
+        self._parser.text_lines.clear()
+        self._send(bytes([tof_cmd]), pace_s=0.0)
+        expected_rx = f"cmd=0x{tof_cmd:02x}"
+        expected_ch = ch_name.replace("tof", "")
+        dist_mm: int | None = None
+        ack = False
+        deadline = time.monotonic() + timeout_s
+        while time.monotonic() < deadline:
+            chunk = self._ser.read(max(1, self._ser.in_waiting))
+            if chunk:
+                frames = self._parser.feed(chunk)
+                for fr in frames:
+                    if len(fr.payload) == 2:
+                        dist_mm = decode_tof_distance_mm(fr.payload)
+                while self._parser.text_lines:
+                    line = self._parser.text_lines.pop(0)
+                    if dist_mm is None:
+                        m = _RE_TOF_TEXT.search(line)
+                        if m and m.group(1) == expected_ch:
+                            dist_mm = int(m.group(2))
+                    if expected_rx in line.lower():
+                        ack = True
+                if dist_mm is not None and ack:
+                    break
+        return dist_mm
+
+
+def _compute_fwd_counts(pos1: int, pos1_0: int, pos2: int, pos2_0: int) -> tuple[int, int, float]:
+    """Return signed forward displacement counts for M1 (right), M2 (left), and average."""
+    fwd_m1 = pos1 - pos1_0
+    fwd_m2 = -(pos2 - pos2_0)
+    return fwd_m1, fwd_m2, 0.5 * (fwd_m1 + fwd_m2)
+
+
+class VerticalTrialRunner:
+    """Executes and records the 3 m x 2 m vertical N-shape driving trial."""
+
+    def __init__(
+        self,
+        controller: Any,
+        imu: Any,
+        *,
+        dock_exit_m: float = 0.50,
+        width_x_m: float = 3.0,
+        length_y_m: float = 2.0,
+        brush_width_m: float = 0.50,
+        counts_per_meter: float = DEFAULT_COUNTS_PER_METER,
+        uphill_scale: float = 1.00,
+        downhill_scale: float = 0.40,
+        horizontal_scale: float = 1.00,
+        cruise_code: int = 15,
+        slow_code: int = 14,
+        downhill_code: int = 14,
+        turn_code: int = 14,
+        x_uphill_wheel_ratio: float = 0.95,
+        tof_edge_mm: int = 175,
+        max_lanes: int | None = None,
+        side_tof_guard: bool = True,
+        out_dir: Path | str = "/userdata/solar_panel_cleaner_ws/trial_routes/runs",
+        stop_file: Path = STOP_FILE_PATH,
+        sleep_fn: Callable[[float], None] = time.sleep,
+        clock_fn: Callable[[], float] = time.monotonic,
+        settle_s: float = 0.5,
+    ) -> None:
+        if not math.isfinite(x_uphill_wheel_ratio) or not (0.5 < x_uphill_wheel_ratio <= 1.0):
+            raise ValueError(f"x_uphill_wheel_ratio must be in (0.5, 1.0], got {x_uphill_wheel_ratio}")
+        self.ctrl = controller
+        self.imu = imu
+        self.dock_exit_m = dock_exit_m
+        self.width_x_m = width_x_m
+        self.length_y_m = length_y_m
+        self.brush_width_m = brush_width_m
+        self.counts_per_meter = counts_per_meter
+        self.uphill_scale = uphill_scale
+        self.downhill_scale = downhill_scale
+        self.horizontal_scale = horizontal_scale
+        self.cruise_code = cruise_code
+        self.slow_code = slow_code
+        self.downhill_code = downhill_code
+        self.turn_code = turn_code
+        self.x_uphill_wheel_ratio = x_uphill_wheel_ratio
+        self.tof_edge_mm = tof_edge_mm
+        self.max_lanes = max_lanes
+        self.side_tof_guard = side_tof_guard
+        self.out_dir = Path(out_dir)
+        self.stop_file = Path(stop_file)
+        self._sleep = sleep_fn
+        self._clock = clock_fn
+        self._settle_s = settle_s
+        self._abort_reason: str | None = None
+
+    def preflight(self) -> dict[str, Any]:
+        """Run stationary sensor & motor-driver verification without commanding motion."""
+        bias_z, std_z, imu_n = self.imu.calibrate(0.6)
+        snap = self.imu.snapshot()
+        if snap.age_s > 0.5:
+            raise RuntimeError(f"IMU stream stale: age={snap.age_s:.3f}s")
+        if snap.acc_mps2[2] <= 6.0:
+            raise RuntimeError(f"unexpected IMU Z gravity: acc={snap.acc_mps2}")
+
+        drv1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+        drv2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+        for name, drv in (("DRV1(M1_right)", drv1), ("DRV2(M2_left)", drv2)):
+            if drv.pos is None or drv.fault is None:
+                raise RuntimeError(f"{name} did not report Pos/Fault: {drv}")
+            if drv.fault != 0:
+                raise RuntimeError(f"{name} fault active: Fault={drv.fault}")
+            if drv.voltage_v is not None and drv.voltage_v < 18:
+                raise RuntimeError(f"{name} low voltage: V={drv.voltage_v}V")
+
+        tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in ("tof2", "tof3", "tof4")}
+        return {
+            "imu": {
+                "samples_0p6s": imu_n,
+                "hz": round(imu_n / 0.6, 1),
+                "bias_z_dps": round(bias_z, 4),
+                "std_z_dps": round(std_z, 4),
+                "acc_mps2": [round(v, 3) for v in snap.acc_mps2],
+            },
+            "drv1": asdict(drv1),
+            "drv2": asdict(drv2),
+            "tof_mm": tofs,
+        }
+
+    def _build_route(self) -> list[Leg]:
+        full = vertical_route(
+            self.dock_exit_m,
+            width_x_m=self.width_x_m,
+            length_y_m=self.length_y_m,
+            brush_width_m=self.brush_width_m,
+        )
+        if self.max_lanes is None:
+            return full
+        out: list[Leg] = []
+        lanes_done = 0
+        for leg in full:
+            out.append(leg)
+            if leg.action in ("uphill", "downhill"):
+                lanes_done += 1
+                if lanes_done >= self.max_lanes:
+                    break
+        return out
+
+    def _check_stop(self) -> str | None:
+        if self._abort_reason:
+            return self._abort_reason
+        if self.stop_file.exists():
+            return "STOP_FILE_TRIGGERED"
+        snap = self.imu.snapshot()
+        if snap.age_s > 0.5:
+            return f"IMU_TIMEOUT:{snap.age_s:.2f}s"
+        return None
+
+    def run(self) -> dict[str, Any]:
+        """Execute pre-flight and the configured vertical route with continuous logging."""
+        run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        jsonl_path = self.out_dir / f"vertical_{run_id}.jsonl"
+        csv_path = self.out_dir / f"vertical_{run_id}_legs.csv"
+        summary_path = self.out_dir / f"vertical_{run_id}_summary.json"
+
+        def _sig_handler(signum: int, _frame: Any) -> None:
+            self._abort_reason = f"SIGNAL_{signum}"
+
+        old_int = signal.getsignal(signal.SIGINT)
+        old_term = signal.getsignal(signal.SIGTERM)
+        if threading.current_thread() is threading.main_thread():
+            signal.signal(signal.SIGINT, _sig_handler)
+            signal.signal(signal.SIGTERM, _sig_handler)
+
+        pre = self.preflight()
+        print(f"PREFLIGHT OK: {json.dumps(pre)}", flush=True)
+
+        route = self._build_route()
+        leg_rows: list[dict[str, Any]] = []
+        overall_status = "COMPLETED"
+        abort_reason: str | None = None
+        prev_xy = (0.0, 0.0)
+        run_t0 = self._clock()
+
+        with (
+            open(jsonl_path, "w", encoding="utf-8") as jf,
+            open(csv_path, "w", encoding="utf-8", newline="") as cf,
+        ):
+            fieldnames = [
+                "leg_idx",
+                "action",
+                "target_x_m",
+                "target_y_m",
+                "target_yaw_imu_deg",
+                "cmd_dist_cm",
+                "scale_used",
+                "x_wheel_ratio",
+                "target_counts",
+                "enc_dist_m1_cm",
+                "enc_dist_m2_cm",
+                "enc_dist_avg_cm",
+                "coast_cm",
+                "elapsed_s",
+                "yaw_start_deg",
+                "yaw_end_deg",
+                "acc_x_end",
+                "tilt_end_deg",
+                "tof2_min_mm",
+                "tof2_max_mm",
+                "tof3_min_mm",
+                "tof3_max_mm",
+                "tof4_min_mm",
+                "tof4_max_mm",
+                "status",
+            ]
+            writer = csv.DictWriter(cf, fieldnames=fieldnames)
+            writer.writeheader()
+            cf.flush()
+
+            try:
+                self.ctrl.prepare_drive()
+                for idx, leg in enumerate(route):
+                    target_yaw_imu = wrap_deg(leg.yaw_deg - 180.0)
+                    if leg.turn_deg != 0:
+                        row, status, reason = self._execute_turn_leg(
+                            idx, leg, target_yaw_imu, prev_xy, run_t0, jf
+                        )
+                    else:
+                        row, status, reason = self._execute_straight_leg(
+                            idx, leg, target_yaw_imu, prev_xy, run_t0, jf
+                        )
+                    prev_xy = (leg.x_m, leg.y_m)
+                    leg_rows.append(row)
+                    writer.writerow(row)
+                    cf.flush()
+                    jf.flush()
+                    print(
+                        f"LEG {idx:02d} {leg.action:18s} status={status} "
+                        f"cmd={row['cmd_dist_cm']}cm enc={row['enc_dist_avg_cm']}cm "
+                        f"coast={row['coast_cm']}cm yaw={row['yaw_start_deg']}->{row['yaw_end_deg']} "
+                        f"t={row['elapsed_s']}s",
+                        flush=True,
+                    )
+                    if status != "OK":
+                        overall_status = "ABORTED"
+                        abort_reason = reason or status
+                        break
+            finally:
+                try:
+                    self.ctrl.send_stop(disable=True)
+                except Exception as exc:  # pragma: no cover - hardware emergency fallback
+                    print(f"WARN send_stop(disable=True) failed: {exc}", flush=True)
+                if threading.current_thread() is threading.main_thread():
+                    signal.signal(signal.SIGINT, old_int)
+                    signal.signal(signal.SIGTERM, old_term)
+
+        summary = {
+            "run_id": run_id,
+            "status": overall_status,
+            "abort_reason": abort_reason,
+            "params": {
+                "dock_exit_m": self.dock_exit_m,
+                "width_x_m": self.width_x_m,
+                "length_y_m": self.length_y_m,
+                "brush_width_m": self.brush_width_m,
+                "counts_per_meter": self.counts_per_meter,
+                "uphill_scale": self.uphill_scale,
+                "downhill_scale": self.downhill_scale,
+                "horizontal_scale": self.horizontal_scale,
+                "cruise_code": self.cruise_code,
+                "slow_code": self.slow_code,
+                "downhill_code": self.downhill_code,
+                "turn_code": self.turn_code,
+                "x_uphill_wheel_ratio": self.x_uphill_wheel_ratio,
+                "tof_edge_mm": self.tof_edge_mm,
+                "max_lanes": self.max_lanes,
+            },
+            "preflight": pre,
+            "legs_completed": sum(1 for r in leg_rows if r["status"] == "OK"),
+            "legs_total": len(route),
+            "legs": leg_rows,
+            "files": {
+                "jsonl": str(jsonl_path),
+                "legs_csv": str(csv_path),
+                "summary_json": str(summary_path),
+            },
+        }
+        summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
+        return summary
+
+    def _execute_turn_leg(
+        self,
+        idx: int,
+        leg: Leg,
+        target_yaw_imu: float,
+        prev_xy: tuple[float, float],
+        run_t0: float,
+        jf: Any,
+    ) -> tuple[dict[str, Any], str, str | None]:
+        t0 = self._clock()
+        snap0 = self.imu.snapshot()
+        yaw_start = snap0.yaw_deg
+        tof_hist: dict[str, list[int]] = {"tof2": [], "tof3": [], "tof4": []}
+        consec: dict[str, int] = {}
+        active_tof: tuple[str, ...] = ("tof4",) if not self.side_tof_guard else ("tof2", "tof3", "tof4")
+        # Keep 180-deg turns from chattering across +-180 boundary.
+        locked_180_sign: float | None = None
+        if abs(leg.turn_deg) >= 170:
+            locked_180_sign = 1.0 if leg.turn_deg > 0 else -1.0
+
+        status = "OK"
+        reason: str | None = None
+        cycle = 0
+        while True:
+            stop_reason = self._check_stop()
+            if stop_reason:
+                status, reason = "ABORTED", stop_reason
+                break
+            now = self._clock()
+            elapsed = now - t0
+            if elapsed > 35.0:
+                status, reason = "ABORTED", f"TURN_TIMEOUT:{leg.action}"
+                break
+
+            snap = self.imu.snapshot()
+            yaw_err = wrap_deg(target_yaw_imu - snap.yaw_deg)
+            if locked_180_sign is not None and abs(yaw_err) > 155.0:
+                yaw_err = math.copysign(abs(yaw_err), locked_180_sign)
+
+            if leg.action == "turn_uphill":
+                if elapsed > 3.5 and snap.yaw_deg > 5.0:
+                    status, reason = "ABORTED", f"WRONG_TURN_DIRECTION_GRAVITY:yaw={snap.yaw_deg:.1f}"
+                    break
+                if snap.yaw_deg < -45.0 and snap.acc_mps2[0] < -1.2:
+                    status, reason = (
+                        "ABORTED",
+                        f"WRONG_TURN_DIRECTION_GRAVITY:acc_x={snap.acc_mps2[0]:.2f}",
+                    )
+                    break
+
+            if abs(yaw_err) <= 2.5:
+                break
+
+            m1_dir, m1_code, m2_dir, m2_code = compute_turn_command(
+                yaw_err,
+                turn_code=self.turn_code,
+                slow_turn_code=max(12, self.turn_code - 1),
+            )
+            self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+
+            tof_sample: dict[str, int | None] = {}
+            if cycle % 3 == 0:
+                tof_sample["tof4"] = self.ctrl.query_tof("tof4")
+            elif cycle % 3 == 1 and self.side_tof_guard:
+                tof_sample["tof2"] = self.ctrl.query_tof("tof2")
+            elif self.side_tof_guard:
+                tof_sample["tof3"] = self.ctrl.query_tof("tof3")
+            else:
+                tof_sample["tof4"] = self.ctrl.query_tof("tof4")
+
+            for ch, val in tof_sample.items():
+                if val is not None and val != 0xFFFF:
+                    tof_hist[ch].append(val)
+
+            edge = tof_edge_triggered(tof_sample, self.tof_edge_mm, consec, 2, active_tof)
+            if edge:
+                status, reason = "ABORTED", edge
+                break
+
+            jf.write(
+                json.dumps(
+                    {
+                        "t_s": round(now - run_t0, 3),
+                        "leg_idx": idx,
+                        "action": leg.action,
+                        "yaw_deg": round(snap.yaw_deg, 2),
+                        "target_yaw_deg": round(target_yaw_imu, 2),
+                        "acc": [round(v, 3) for v in snap.acc_mps2],
+                        "cmd": [m1_dir, m1_code, m2_dir, m2_code],
+                        "tof_mm": tof_sample,
+                    }
+                )
+                + "\n"
+            )
+            cycle += 1
+            self._sleep(0.05)
+
+        self.ctrl.send_stop(disable=False)
+        self._sleep(self._settle_s)
+        snap_end = self.imu.snapshot()
+        tilt_deg = math.degrees(
+            math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))
+        )
+        row = self._format_leg_row(
+            idx=idx,
+            leg=leg,
+            target_yaw_imu=target_yaw_imu,
+            cmd_dist_cm=0.0,
+            scale_used=1.0,
+            x_wheel_ratio="",
+            target_counts=0,
+            m1_cm=0.0,
+            m2_cm=0.0,
+            avg_cm=0.0,
+            coast_cm=0.0,
+            elapsed_s=self._clock() - t0,
+            yaw_start=yaw_start,
+            yaw_end=snap_end.yaw_deg,
+            acc_x=snap_end.acc_mps2[0],
+            tilt_deg=tilt_deg,
+            tof_hist=tof_hist,
+            status=status if status == "OK" else (reason or "ABORTED"),
+        )
+        return row, status, reason
+
+    def _poll_both_drivers(
+        self, m_dir: int, m1_code: int, m2_code: int, cycle: int
+    ) -> tuple[DriverStatus, DriverStatus]:
+        """Query both motor drivers with alternating order while refreshing watchdog."""
+        self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+        t_q = self._clock()
+        if cycle % 2 == 0:
+            d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+            if self._clock() - t_q > 0.14:
+                self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+        else:
+            d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+            if self._clock() - t_q > 0.14:
+                self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+        return d1, d2
+
+    def _execute_straight_leg(
+        self,
+        idx: int,
+        leg: Leg,
+        target_yaw_imu: float,
+        prev_xy: tuple[float, float],
+        run_t0: float,
+        jf: Any,
+    ) -> tuple[dict[str, Any], str, str | None]:
+        t0 = self._clock()
+        snap0 = self.imu.snapshot()
+        yaw_start = snap0.yaw_deg
+
+        drv1_0 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+        drv2_0 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+        if drv1_0.pos is None or drv2_0.pos is None:
+            raise RuntimeError(f"missing initial encoder Pos on leg {idx} ({leg.action})")
+        pos1_0, pos2_0 = drv1_0.pos, drv2_0.pos
+        pos1, pos2 = pos1_0, pos2_0
+
+        dist_m = math.hypot(leg.x_m - prev_xy[0], leg.y_m - prev_xy[1])
+        if leg.action == "uphill":
+            scale = self.uphill_scale
+        elif leg.action == "downhill":
+            scale = self.downhill_scale
+        else:
+            scale = self.horizontal_scale
+        target_counts = compute_leg_target_counts(
+            leg,
+            prev_xy,
+            self.counts_per_meter,
+            self.uphill_scale,
+            self.downhill_scale,
+            self.horizontal_scale,
+        )
+        sign_dir = -1 if leg.reverse else 1
+        signed_target = sign_dir * target_counts
+        m_dir = 0 if leg.reverse else 1
+        short_leg = dist_m < 1.0 or leg.reverse
+        slow_counts = round(0.30 * self.counts_per_meter)
+        near_counts = round(0.35 * self.counts_per_meter)
+        dock_gap_counts = round(self.dock_exit_m * self.counts_per_meter)
+
+        if leg.reverse:
+            active_tof: tuple[str, ...] = ("tof4",)
+            required_consec = 3
+        elif leg.action == "exit_dock":
+            active_tof = ("tof4",)
+            required_consec = 3
+        elif self.side_tof_guard:
+            active_tof = ("tof2", "tof3", "tof4")
+            required_consec = 2
+        else:
+            active_tof = ("tof4",)
+            required_consec = 2
+
+        tof_hist: dict[str, list[int]] = {"tof2": [], "tof3": [], "tof4": []}
+        consec: dict[str, int] = {}
+        status = "OK"
+        reason: str | None = None
+        cycle = 0
+        stop_cmd_avg = 0.0
+        timeout_s = max(35.0, dist_m * 40.0 + 15.0)
+        checked_first_motion = leg.action != "exit_dock"
+        uphill_motor = x_leg_uphill_motor(leg)
+        use_x_diff = uphill_motor is not None and self.x_uphill_wheel_ratio < 1.0
+
+        while True:
+            stop_reason = self._check_stop()
+            if stop_reason:
+                status, reason = "ABORTED", stop_reason
+                break
+            now = self._clock()
+            elapsed = now - t0
+            if elapsed > timeout_s:
+                status, reason = "ABORTED", f"LEG_TIMEOUT:{leg.action}"
+                break
+
+            fwd_m1, fwd_m2, fwd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+            progress = sign_dir * fwd_avg
+            remaining = target_counts - progress
+
+            if not checked_first_motion and elapsed >= 3.0:
+                checked_first_motion = True
+                if abs(fwd_m1) <= 10_000 or abs(fwd_m2) <= 10_000:
+                    status, reason = "ABORTED", f"NO_ENCODER_MOTION:m1={fwd_m1},m2={fwd_m2}"
+                    break
+                if fwd_m1 <= 0 or fwd_m2 <= 0:
+                    status, reason = "ABORTED", f"ENCODER_SIGN_MISMATCH:m1={fwd_m1},m2={fwd_m2}"
+                    break
+
+            if remaining <= 0:
+                stop_cmd_avg = fwd_avg
+                break
+
+            if leg.action == "downhill":
+                base_code = (
+                    min(self.downhill_code, self.slow_code)
+                    if (short_leg or remaining <= slow_counts)
+                    else self.downhill_code
+                )
+            else:
+                base_code = (
+                    self.slow_code if (short_leg or remaining <= slow_counts) else self.cruise_code
+                )
+            snap = self.imu.snapshot()
+            if use_x_diff and uphill_motor is not None:
+                up_c = fwd_m1 if uphill_motor == "m1" else fwd_m2
+                dn_c = fwd_m2 if uphill_motor == "m1" else fwd_m1
+                m1_code, m2_code = compute_x_differential_codes(
+                    uphill_motor,
+                    up_c,
+                    dn_c,
+                    snap.yaw_deg,
+                    target_yaw_imu,
+                    base_code,
+                    ratio=self.x_uphill_wheel_ratio,
+                    reverse=leg.reverse,
+                )
+            else:
+                yaw_err = wrap_deg(target_yaw_imu - snap.yaw_deg)
+                m1_code, m2_code = compute_straight_codes(
+                    yaw_err, base_code, reverse=leg.reverse
+                )
+            self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+
+            tof_sample: dict[str, int | None] = {}
+            if not leg.reverse or remaining > dock_gap_counts:
+                if leg.reverse:
+                    tof_sample["tof4"] = self.ctrl.query_tof("tof4")
+                elif leg.action == "downhill":
+                    tof_sample["tof4"] = self.ctrl.query_tof("tof4")
+                    if self.side_tof_guard and cycle % 4 == 3:
+                        self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+                        tof_sample["tof2"] = self.ctrl.query_tof("tof2")
+                        self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+                        tof_sample["tof3"] = self.ctrl.query_tof("tof3")
+                elif cycle % 3 == 2 and self.side_tof_guard and leg.action != "exit_dock":
+                    tof_sample["tof2"] = self.ctrl.query_tof("tof2")
+                    tof_sample["tof3"] = self.ctrl.query_tof("tof3")
+                else:
+                    tof_sample["tof4"] = self.ctrl.query_tof("tof4")
+
+                for ch, val in tof_sample.items():
+                    if val is not None and val != 0xFFFF:
+                        tof_hist[ch].append(val)
+                edge = tof_edge_triggered(
+                    tof_sample, self.tof_edge_mm, consec, required_consec, active_tof
+                )
+                if edge:
+                    status, reason = "ABORTED", edge
+                    break
+            else:
+                consec.clear()
+
+            if remaining <= near_counts or use_x_diff:
+                d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle)
+                if d1.pos is not None:
+                    pos1 = d1.pos
+                if d2.pos is not None:
+                    pos2 = d2.pos
+                if d1.fault not in (None, 0) or d2.fault not in (None, 0):
+                    status, reason = "ABORTED", f"DRIVER_FAULT:m1={d1.fault},m2={d2.fault}"
+                    break
+            elif cycle % 3 == 0:
+                d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+                if d1.pos is not None:
+                    pos1 = d1.pos
+                if d1.fault not in (None, 0):
+                    status, reason = "ABORTED", f"DRIVER_FAULT:m1={d1.fault}"
+                    break
+            elif cycle % 3 == 1:
+                d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+                if d2.pos is not None:
+                    pos2 = d2.pos
+                if d2.fault not in (None, 0):
+                    status, reason = "ABORTED", f"DRIVER_FAULT:m2={d2.fault}"
+                    break
+
+            fwd_m1, fwd_m2, fwd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+            jf.write(
+                json.dumps(
+                    {
+                        "t_s": round(self._clock() - run_t0, 3),
+                        "leg_idx": idx,
+                        "action": leg.action,
+                        "yaw_deg": round(snap.yaw_deg, 2),
+                        "target_yaw_deg": round(target_yaw_imu, 2),
+                        "acc": [round(v, 3) for v in snap.acc_mps2],
+                        "cmd": [m_dir, m1_code, m_dir, m2_code],
+                        "pos": [pos1, pos2],
+                        "fwd_counts": [fwd_m1, fwd_m2, round(fwd_avg, 1)],
+                        "target_counts": signed_target,
+                        "tof_mm": tof_sample,
+                    }
+                )
+                + "\n"
+            )
+            cycle += 1
+            if sign_dir * fwd_avg >= target_counts:
+                stop_cmd_avg = fwd_avg
+                break
+            self._sleep(0.02)
+
+        if stop_cmd_avg == 0.0:
+            _, _, stop_cmd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+
+        self.ctrl.send_stop(disable=False)
+        self._sleep(self._settle_s)
+        d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+        d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+        if d1_end.pos is not None:
+            pos1 = d1_end.pos
+        if d2_end.pos is not None:
+            pos2 = d2_end.pos
+        fwd_m1_end, fwd_m2_end, fwd_avg_end = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+        coast_counts = sign_dir * (fwd_avg_end - stop_cmd_avg)
+
+        snap_end = self.imu.snapshot()
+        tilt_deg = math.degrees(
+            math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))
+        )
+        to_cm = 100.0 / self.counts_per_meter
+        x_wheel_ratio: float | str = ""
+        if uphill_motor is not None:
+            up_c_end = abs(fwd_m1_end) if uphill_motor == "m1" else abs(fwd_m2_end)
+            dn_c_end = abs(fwd_m2_end) if uphill_motor == "m1" else abs(fwd_m1_end)
+            if dn_c_end > 0:
+                x_wheel_ratio = round(up_c_end / dn_c_end, 4)
+        row = self._format_leg_row(
+            idx=idx,
+            leg=leg,
+            target_yaw_imu=target_yaw_imu,
+            cmd_dist_cm=dist_m * 100.0,
+            scale_used=scale,
+            x_wheel_ratio=x_wheel_ratio,
+            target_counts=target_counts,
+            m1_cm=fwd_m1_end * to_cm,
+            m2_cm=fwd_m2_end * to_cm,
+            avg_cm=fwd_avg_end * to_cm,
+            coast_cm=coast_counts * to_cm,
+            elapsed_s=self._clock() - t0,
+            yaw_start=yaw_start,
+            yaw_end=snap_end.yaw_deg,
+            acc_x=snap_end.acc_mps2[0],
+            tilt_deg=tilt_deg,
+            tof_hist=tof_hist,
+            status=status if status == "OK" else (reason or "ABORTED"),
+        )
+        return row, status, reason
+
+    @staticmethod
+    def _format_leg_row(
+        *,
+        idx: int,
+        leg: Leg,
+        target_yaw_imu: float,
+        cmd_dist_cm: float,
+        scale_used: float,
+        x_wheel_ratio: float | str,
+        target_counts: int,
+        m1_cm: float,
+        m2_cm: float,
+        avg_cm: float,
+        coast_cm: float,
+        elapsed_s: float,
+        yaw_start: float,
+        yaw_end: float,
+        acc_x: float,
+        tilt_deg: float,
+        tof_hist: dict[str, list[int]],
+        status: str,
+    ) -> dict[str, Any]:
+        def _mm(vals: list[int], fn: Callable[[list[int]], int]) -> int | str:
+            return fn(vals) if vals else ""
+
+        return {
+            "leg_idx": idx,
+            "action": leg.action,
+            "target_x_m": round(leg.x_m, 3),
+            "target_y_m": round(leg.y_m, 3),
+            "target_yaw_imu_deg": round(target_yaw_imu, 1),
+            "cmd_dist_cm": round(cmd_dist_cm, 1),
+            "scale_used": round(scale_used, 4),
+            "x_wheel_ratio": x_wheel_ratio,
+            "target_counts": target_counts,
+            "enc_dist_m1_cm": round(m1_cm, 1),
+            "enc_dist_m2_cm": round(m2_cm, 1),
+            "enc_dist_avg_cm": round(avg_cm, 1),
+            "coast_cm": round(coast_cm, 1),
+            "elapsed_s": round(elapsed_s, 2),
+            "yaw_start_deg": round(yaw_start, 2),
+            "yaw_end_deg": round(yaw_end, 2),
+            "acc_x_end": round(acc_x, 3),
+            "tilt_end_deg": round(tilt_deg, 2),
+            "tof2_min_mm": _mm(tof_hist["tof2"], min),
+            "tof2_max_mm": _mm(tof_hist["tof2"], max),
+            "tof3_min_mm": _mm(tof_hist["tof3"], min),
+            "tof3_max_mm": _mm(tof_hist["tof3"], max),
+            "tof4_min_mm": _mm(tof_hist["tof4"], min),
+            "tof4_max_mm": _mm(tof_hist["tof4"], max),
+            "status": status,
+        }
+
+
+class MockImuReader:
+    """Deterministic in-memory IMU simulator for --dry-run and unit tests."""
+
+    def __init__(self, *, invert_turn_sign: bool = False) -> None:
+        self.yaw_deg = 0.0
+        self.gyro_z_dps = 0.0
+        self.acc_mps2 = (-0.35, -3.35, 9.20)
+        self.sample_count = 0
+        self.invert_turn_sign = invert_turn_sign
+
+    def start(self) -> None:
+        return
+
+    def close(self) -> None:
+        return
+
+    def calibrate(self, _duration_s: float = 0.6) -> tuple[float, float, int]:
+        self.yaw_deg = 0.0
+        return (0.01, 0.02, 120)
+
+    def step_motion(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int, dt: float) -> None:
+        v1 = (1 if m1_dir == 1 else -1) * (m1_code - 10) * 0.02
+        v2 = (1 if m2_dir == 1 else -1) * (m2_code - 10) * 0.02
+        # M1 = right, M2 = left -> CCW rate proportional to (v1 - v2)
+        rate = (v1 - v2) * 180.0
+        if self.invert_turn_sign:
+            rate = -rate
+        self.gyro_z_dps = rate
+        self.yaw_deg = wrap_deg(self.yaw_deg + rate * dt)
+        rad = math.radians(self.yaw_deg)
+        # Facing -90 (uphill) => acc_x = +3.35; facing +90 (downhill) => acc_x = -3.35
+        g_slope = 3.35
+        ax = -g_slope * math.sin(rad)
+        ay = -g_slope * math.cos(rad)
+        self.acc_mps2 = (ax, ay, 9.20)
+        self.sample_count += 20
+
+    def snapshot(self) -> ImuSnapshot:
+        return ImuSnapshot(
+            yaw_deg=self.yaw_deg,
+            gyro_z_dps=self.gyro_z_dps,
+            acc_mps2=self.acc_mps2,
+            sample_count=self.sample_count,
+            age_s=0.005,
+        )
+
+
+class MockAiCr02Controller:
+    """Deterministic in-memory AI-CR02 motor/ToF simulator for --dry-run and unit tests."""
+
+    def __init__(self, imu: MockImuReader, counts_per_step: int = 300_000) -> None:
+        self.imu = imu
+        self.counts_per_step = counts_per_step
+        self.pos1 = 0
+        self.pos2 = 0
+        self.m1_dir = 1
+        self.m1_code = 0
+        self.m2_dir = 1
+        self.m2_code = 0
+        self.enabled = False
+        self.stopped_cleanly = False
+        self.tof_values = {"tof2": 80, "tof3": 120, "tof4": 98}
+
+    def close(self) -> None:
+        return
+
+    def prepare_drive(self) -> None:
+        self.enabled = False
+
+    def send_stop(self, disable: bool = False) -> None:
+        self.m1_code = 0
+        self.m2_code = 0
+        if disable:
+            self.enabled = False
+            self.stopped_cleanly = True
+
+    def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
+        self.enabled = True
+        self.m1_dir = m1_dir
+        self.m1_code = m1_code
+        self.m2_dir = m2_dir
+        self.m2_code = m2_code
+        if m1_dir != m2_dir:
+            self.imu.step_motion(m1_dir, m1_code, m2_dir, m2_code, 0.1)
+        else:
+            s1 = 1 if m1_dir == 1 else -1
+            s2 = 1 if m2_dir == 1 else -1
+            step1 = round(self.counts_per_step * max(1, m1_code - 10) / 4.0)
+            step2 = round(self.counts_per_step * max(1, m2_code - 10) / 4.0)
+            self.pos1 += s1 * step1
+            self.pos2 -= s2 * step2
+            if m1_code != m2_code:
+                self.imu.step_motion(m1_dir, m1_code, m2_dir, m2_code, 0.04)
+
+    def query_driver(self, bus_cmd: int) -> DriverStatus:
+        pos = self.pos1 if bus_cmd == CMD_DRIVER_BUS4 else self.pos2
+        return DriverStatus(
+            bus_cmd=bus_cmd,
+            pos=pos,
+            voltage_v=24,
+            current_ma=100 if self.enabled else 0,
+            speed_erpm=0,
+            fault=0,
+            ack=True,
+        )
+
+    def query_tof(self, ch_name: str, timeout_s: float = 0.22) -> int | None:
+        return self.tof_values[ch_name]
+
+
+def build_arg_parser() -> argparse.ArgumentParser:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--check-only", action="store_true", help="Read sensors/drivers only and exit")
+    parser.add_argument("--dry-run", action="store_true", help="Simulate full route without hardware")
+    parser.add_argument("--dock-exit-m", type=float, default=0.50)
+    parser.add_argument("--width-x-m", type=float, default=3.0)
+    parser.add_argument("--length-y-m", type=float, default=2.0)
+    parser.add_argument("--brush-width-m", type=float, default=0.50)
+    parser.add_argument("--counts-per-meter", type=float, default=DEFAULT_COUNTS_PER_METER)
+    parser.add_argument("--uphill-scale", type=float, default=1.00)
+    parser.add_argument("--downhill-scale", type=float, default=0.40)
+    parser.add_argument("--horizontal-scale", type=float, default=1.00)
+    parser.add_argument("--cruise-code", type=int, default=15)
+    parser.add_argument("--slow-code", type=int, default=14)
+    parser.add_argument("--downhill-code", type=int, default=14)
+    parser.add_argument("--turn-code", type=int, default=14)
+    parser.add_argument("--x-uphill-wheel-ratio", type=float, default=0.95)
+    parser.add_argument("--tof-edge-mm", type=int, default=175)
+    parser.add_argument("--max-lanes", type=int, default=None)
+    parser.add_argument("--no-side-tof-guard", action="store_true")
+    parser.add_argument("--serial-port", default="/dev/ttyS5")
+    parser.add_argument("--imu-port", default="/dev/imu760")
+    parser.add_argument(
+        "--out-dir",
+        default="/userdata/solar_panel_cleaner_ws/trial_routes/runs",
+    )
+    return parser
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    args = build_arg_parser().parse_args(argv)
+    if args.dry_run:
+        imu: Any = MockImuReader()
+        ctrl: Any = MockAiCr02Controller(imu)
+        fake_t = [0.0]
+
+        def _fake_sleep(dt: float) -> None:
+            fake_t[0] += dt
+
+        def _fake_clock() -> float:
+            fake_t[0] += 0.05
+            return fake_t[0]
+
+        sleep_fn = _fake_sleep
+        clock_fn = _fake_clock
+        settle_s = 0.05
+    else:
+        imu = Imu760Reader(port=args.imu_port)
+        ctrl = AiCr02Controller(port=args.serial_port)
+        imu.start()
+        sleep_fn = time.sleep
+        clock_fn = time.monotonic
+        settle_s = 0.5
+
+    try:
+        runner = VerticalTrialRunner(
+            ctrl,
+            imu,
+            dock_exit_m=args.dock_exit_m,
+            width_x_m=args.width_x_m,
+            length_y_m=args.length_y_m,
+            brush_width_m=args.brush_width_m,
+            counts_per_meter=args.counts_per_meter,
+            uphill_scale=args.uphill_scale,
+            downhill_scale=args.downhill_scale,
+            horizontal_scale=args.horizontal_scale,
+            cruise_code=args.cruise_code,
+            slow_code=args.slow_code,
+            downhill_code=args.downhill_code,
+            turn_code=args.turn_code,
+            x_uphill_wheel_ratio=args.x_uphill_wheel_ratio,
+            tof_edge_mm=args.tof_edge_mm,
+            max_lanes=args.max_lanes,
+            side_tof_guard=not args.no_side_tof_guard,
+            out_dir=args.out_dir,
+            sleep_fn=sleep_fn,
+            clock_fn=clock_fn,
+            settle_s=settle_s,
+        )
+        if args.check_only:
+            info = runner.preflight()
+            print(json.dumps(info, indent=2), flush=True)
+            return 0
+        summary = runner.run()
+        print(
+            f"SUMMARY status={summary['status']} reason={summary['abort_reason']} "
+            f"legs={summary['legs_completed']}/{summary['legs_total']} "
+            f"csv={summary['files']['legs_csv']}",
+            flush=True,
+        )
+        return 0 if summary["status"] == "COMPLETED" else 1
+    finally:
+        try:
+            if not args.check_only:
+                ctrl.send_stop(disable=True)
+        except Exception:
+            pass
+        ctrl.close()
+        imu.close()
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
