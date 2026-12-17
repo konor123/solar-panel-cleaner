@@ -10,7 +10,7 @@
 
 | 항목 | 사양 및 실기 기준 | 근거 구분 | 비고 |
 |---|---|---|---|
-| **SoC / CPU** | Rockchip `RK3576` (8코어 64비트: `4 × Cortex-A72 + 4 × Cortex-A53`, 최대 `2.2 GHz`) | `[사양]` | 유휴 기존 서비스 CPU 점유 약 290% |
+| **SoC / CPU** | Rockchip `RK3576` (8코어 64비트: `4 × Cortex-A72 + 4 × Cortex-A53`, 최대 `2.2 GHz`) | `[사양]` | 기존 서비스 중지 전 유휴 CPU 점유 약 290% |
 | **NPU** | `6 TOPS` (`INT4 / INT8 / INT16 / FP16 / BF16 / TF32` 혼합 연산) | `[사양]` | `rknnlite` Python 바인딩은 보드 기본환경에 미설치 |
 | **메모리** | `LPDDR4 / LPDDR5` (`4 / 8 / 16 GB` 옵션, 실기 `7.7 GiB` / 유휴 가용 `6.5 GiB`) | `[사양/관측]` | — |
 | **스토리지** | `eMMC 16–256 GB` 또는 `UFS 3.1`, `M.2 2242 PCIe NVMe/SATA SSD`, `TF Card` | `[사양]` | 실기 `/`는 `overlayroot`, `/userdata` `46 GB` 여유 |

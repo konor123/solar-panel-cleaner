@@ -7,7 +7,7 @@
 | 파일 | 범위 |
 |---|---|
 | [01-system-interfaces.md](01-system-interfaces.md) | 3모드 운용(`vendor`/`shadow`/`autonomy`), 9개 ROS 2 패키지 경계, `panel_map` REP-105 TF 트리, QoS·토픽·`.msg`/`.srv`·`config/spc_params.yaml` 계약 |
-| [02-hardware-protocol-and-safety.md](02-hardware-protocol-and-safety.md) | `AI_CR02_v1.0` 직렬 프레임/CRC 명세, `IMU760` 프레임 규격, `/dev/ttyS5` 스케줄링, 2A/2B 게이트, P0 상태 전이·명령 무결성·정지거리 `D`·ToF/롤러/후진/전장 차단 계약 |
+| [02-hardware-protocol-and-safety.md](02-hardware-protocol-and-safety.md) | `AI_CR02_v1.0` 직렬 프레임/CRC 명세, `IMU760` 프레임 규격, `/dev/ttyS5` 스케줄링, 독립 브리지(2B) 전환 조건, P0 상태 전이·명령 무결성·정지거리 `D`·ToF/롤러/후진/전장 차단 계약 |
 | [03-vision-localization-control-docking.md](03-vision-localization-control-docking.md) | P1 전 화각 재보정·IPM·16 cm 격자+40–60 mm 이음매·5상태 EKF/`E < 80 mm` 게이트·VO 감시, 수평(`X`) 커버리지/`+Y` 차선 이동 가드/`Y` 방향 제한·2행 도크 회피·LUT, P2 수평 후진 도킹(`TOF1`/`tag36h11`/포획/충전 분리), P3 교집합 매핑 |
 | [04-field-test-runbook.md](04-field-test-runbook.md) | 장비 현장 상주 시험자용 Stage 0–4 단계별 실측·검증 런북 및 합격 판정표 |
 

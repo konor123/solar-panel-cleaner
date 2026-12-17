@@ -17,7 +17,7 @@
 | **상위 제어기 (SBC)** | Firefly AIO-3576Q (Rockchip RK3576, 8코어 ARM64, RAM 7.7 GiB / 유휴 가용 6.5 GiB, RKNPU 0.9.8) | `[관측]` | 별도 냉각 팬 없음(`[사양]`) |
 | **OS / 커널** | Ubuntu 22.04.5 LTS, Linux `6.1.141` aarch64, NTP 시계 동기화 활성(UTC) | `[관측]` | 시각 정렬 기준 확보 |
 | **스토리지 구조** | `/`는 `overlayroot`(하위 `/root-ro` 읽기 전용, 상위 `/userdata/rootfs_overlay`), `/userdata`(`/dev/mmcblk0p7`) 총 51 GB 중 **46 GB 여유** | `[관측]` | 신규 코드는 `/userdata/solar_panel_cleaner_ws`에 영구 격리 배포, `/opt/sc_robot` 불변 보존 |
-| **유휴 CPU 및 온도** | 기존 서비스 유휴 점유율 약 **290%**(`aio_dual_camera_node` 99%, `sc_dirt_rear` 71%, `sc_dirt_front` 59%, `platform_runtime` 63%). 열영역 **61.9–69.3 °C** (`npu` 61.9, `ddr` 62.8, `soc` 64.7, `gpu` 66.5, `bigcore` 68.4, `little-core` 69.3 °C) | `[관측]` | 무팬 구조에서 고온·스로틀링 위험, 불필요한 상시 NPU 추론 분리 필수 |
+| **비활성화 전 유휴 CPU 및 온도** | 기존 서비스 유휴 점유율 약 **290%**(`aio_dual_camera_node` 99%, `sc_dirt_rear` 71%, `sc_dirt_front` 59%, `platform_runtime` 63%). 열영역 **61.9–69.3 °C** (`npu` 61.9, `ddr` 62.8, `soc` 64.7, `gpu` 66.5, `bigcore` 68.4, `little-core` 69.3 °C) | `[관측]` | 무팬 구조에서 고온·스로틀링 위험, 불필요한 상시 NPU 추론 분리 필수 |
 | **카메라 실효 발행 주기** | 전방 `/camera/cam1/image_raw` 평균 **7.393 Hz**(최소 `0.044 s`, **최대 `0.593 s`**), 후방 `/camera/sync/cam2/image_raw` 평균 **6.476 Hz**(최소 `0.045 s`, **최대 `0.510 s`**) | `[관측]` | 설정상 15 fps이나 CPU 포화로 6.5–7.4 Hz 및 0.59 s 공백 발생 |
 
 ---
@@ -30,7 +30,7 @@
   - 미설치 라이브러리: `scipy`, `pupil_apriltags`, `apriltag`, `rknnlite`.
 - **설치된 주요 ROS 2 패키지**: `rosbag2`(`zstd` 압축 포함), `robot_localization`, `cv_bridge`, `image_transport`, `tf2_ros`, `tf2_ros_py`, `imu_filter_madgwick`, `apriltag_msgs`, `aruco_msgs`, `nav2_*`, `cartographer_ros`.
 
-### 2.2 기존 상주 서비스 및 주요 ROS 2 토픽 (`[관측]`)
+### 2.2 비활성화 전 상주 서비스 및 주요 ROS 2 토픽 (`[관측]`)
 - **상주 systemd 서비스**: `sc-robot-core.service`(ROS 코어·카메라·NPU·베이스 어댑터), `sc-robot-api.service`(HTTP API 포트 `8090`), `sc-robot-v63r1-web.service`, `sc-robot-v63r2-web.service`.
 - **작업 시 온디맨드 구동 서비스**: `sc-robot-c1-encoder.service`(부팅 시 `disabled`), `sc-robot-c1-imu.service`(`static`), `sc-robot-c1-scan.service`(`static`).
 - **기존 런타임 수정 불가 제약**: `/opt/sc_robot/experiments/*` 내 실행 파일(`sc5_runtime`, `flat5precision_web.so`, `platform_runtime`, `pv_motion_base_adapter`)은 CPython 3.10 바이트코드 내장 ELF 및 컴파일 바이너리(`read_only_compiled_policy: true`, `source_files_installed: 0`)로 원본 제어 소스가 보드에 없다. 따라서 기존 경로를 수정하지 않고 별도 ROS 2 워크스페이스(`/userdata/solar_panel_cleaner_ws`)에서 모드 전환(`vendor` / `shadow` / `autonomy`) 구조로 통합한다.
@@ -55,9 +55,9 @@
 | 장치 FD | 코어의 `pv_motion_base_adapter`가 `/dev/ttyS5`, `aio_dual_camera_node`가 `/dev/video49`와 `/dev/video47`을 열고 있었다. `/dev/imu760`의 열린 FD는 없었다. |
 | 명령 경로 | `pv_motion_base_adapter`가 구독하는 `/cmd_vel`에 제어·안전 노드의 발행 엔드포인트 2개, `/pv_hw/mcu/command`에 `sc_web_gateway` 이름의 발행 엔드포인트 3개가 있었다. `/spc/cmd_candidate`와 `/spc/cmd_safe`의 발행자는 없었다. |
 
-**브리지 결정** — 기존 경로의 단독 명령권이 입증되지 않아 `2A`는 `shadow` 관측으로 제한한다. `2B`는 [실기 전환 조건](spec/02-hardware-protocol-and-safety.md)을 충족할 때까지 격리 오프라인 재생으로 개발한다. 엔드포인트 수만으로 실제 송신 여부나 독립 프로세스 수를 판정할 수 없다. 서비스 중단·재시작 시험은 미실시 상태다.
+**중지 전 판정** — 기존 경로의 단독 명령권은 입증되지 않았다. 엔드포인트 수만으로 실제 송신 여부나 독립 프로세스 수를 판정할 수 없다.
 
-**도메인 42의 비구동 관측** — `shadow` 시작 후 15초 시점의 누적 수신 통계다. 최대 공백은 첫 수신 대기를 포함한다.
+**서비스 중지 전 도메인 42의 비구동 관측** — `shadow` 시작 후 15초 시점의 누적 수신 통계다. 최대 공백은 첫 수신 대기를 포함한다.
 
 | 토픽 | 수신 수 | 수신율 | 최대 공백 | QoS |
 |---|---:|---:|---:|---|
@@ -66,6 +66,14 @@
 | `/imu/data` | 0 | 0 Hz | 관측 전 구간 | 발행자 없음 |
 
 종료 직후 CPU 대형·소형 코어 온도는 각각 71.2 °C, 70.2 °C였다. 예정된 TF 10개는 관측되지 않았다. IMU 100 Hz, 동기 rosbag의 노출 시각 대조 및 지속 부하 검증은 미완료다.
+
+### 2.4 기존 코어 중지 후 상태 (2026-12-17)
+
+기존 코어와 API, 두 웹 서비스의 실행 파일·설정·보정값을 로봇 내부 영구 저장소에 백업했다. 원본 실행 파일은 보존하고 4개 서비스의 자동 시작·재시작을 차단했다. 웹 서비스 하나는 종료 코드 1, API는 신호 6으로 종료됐다. 코어와 나머지 웹 서비스는 정상 종료됐다.
+
+- 중지 후 두 차례 조회에서 4개 서비스 모두 `inactive`, `disabled`, `Restart=no`, `MainPID=0`이었다. 기존 프로세스 23개는 남아 있지 않았다.
+- `/dev/ttyS5`, `/dev/video49`, `/dev/video47`, `/dev/imu760`의 열린 FD와 [감사 대상](../tools/stage0_audit.py) 10개 토픽의 발행자는 모두 0개였다. 재부팅 후 상태는 미확인이다.
+- 기존 안전 정지·ToF 감시와 영상 발행도 종료됐다. [독립 브리지](PLAN.md)에서 새로 수집한 데이터로 성능과 안전을 다시 검증한다. 이전 측정치는 비교용으로만 사용한다.
 
 ---
 

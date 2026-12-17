@@ -17,12 +17,14 @@
 
 ## Stage 0: 온보드 빌드 및 비구동 `shadow` 관측
 
-- [x] [`spc_bringup`](src/spc_bringup/) Stage 0 런치 구현 및 Humble 격리 시험 (기본 `shadow`, `vendor` 서비스 유지, `autonomy` 거부, 설정 검증, 센서 수신 통계, TF 발행자 충돌 검출)
+- [x] [`spc_bringup`](src/spc_bringup/) Stage 0 런치 구현 및 Humble 격리 시험 (기본 `shadow`, `vendor` 선택 시 서비스 변경 없음, `autonomy` 거부, 설정 검증, 센서 수신 통계, TF 발행자 충돌 검출)
 - [x] 온보드 ARM64의 `/userdata/solar_panel_cleaner_ws`에서 ROS 2 Humble 패키지 `spc_interfaces`·`spc_bringup` 격리 빌드 및 시험 통과
-- [x] [서비스·자식 프로세스·장치 FD·재시작 정책과 명령 토픽 감사](docs/HARDWARE_AND_SYSTEM_AUDIT.md#stage-0) 완료. `2A`는 `shadow` 전용, `2B`는 오프라인 개발로 한정
+- [x] [서비스·자식 프로세스·장치 FD·재시작 정책과 명령 토픽 감사](docs/HARDWARE_AND_SYSTEM_AUDIT.md#stage-0) 완료. 독립 브리지(`2B`)로 개발 경로 확정
+- [x] 기존 코어·API·웹 2개 백업 및 자동 시작·재시작 차단. 기존 프로세스 23개 종료와 장치 4개 점유 해제 확인
+- [ ] 차단·고정 상태에서 별도 승인된 전원 재인가 후 기존 서비스·장치 점유·명령 발행자 부재 재검증
 - [ ] `2B` 직렬 프레임·CRC·손상 패킷 재동기화 재생 시험에서 의도치 않은 출력 0건 입증 ([전환 조건](docs/spec/02-hardware-protocol-and-safety.md))
-- [ ] `spc_bringup`의 실측 정적 TF·승인 지도 배포와 [`autonomy` 진입 5단계](docs/spec/01-system-interfaces.md) 연동
-- [ ] 트랙 구동원 차단 상태에서 `shadow` 모드 rosbag 수집 및 `cam1`/`cam2` 실효 주기(`Hz`), 최대 프레임 공백, `IMU760` `100 Hz`, QoS 일치, CPU 온도 기준선 확인
+- [ ] `spc_hw_bridge`에 V4L2 양안·IMU 전용 수집 실행 파일 구현. MCU 포트와 구동 명령 경로를 제외하고 전후방 매핑·취득 시각·QoS 검증
+- [ ] 트랙·롤러 전원 차단 및 차체 고정 후 독립 수집기와 `shadow`로 동기 rosbag 수집 및 `cam1`/`cam2` 실효 주기(`Hz`), 최대 프레임 공백, `IMU760` `100 Hz`, QoS 일치, CPU 온도 기준선 확인
 
 ---
 
@@ -51,6 +53,8 @@
 - [ ] 전체 정지 여유 부등식 `L > 1.5 * max(D, 외부 실측 변위) + 오차 상한 + 유지 여유` 실측 통과 확인
 
 ### P0 ROS 2 노드 구현
+- [ ] `spc_bringup`의 실측 정적 TF·승인 지도 배포와 [`autonomy` 진입 5단계](docs/spec/01-system-interfaces.md) 연동
+- [ ] 기존 웹·API 없이 현장 상태·최초 정지 원인 표시, 수동 래치 복구, 통신·전원 복귀 후 자동 재무장 0건 확인
 - [ ] `spc_hw_bridge` 노드 구현 (`AI_CR02_v1.0` 비차단 직렬 스케줄러, `IMU760` 파서, V4L2 캡처, `2B` 4대 게이트 및 롤러 기본 OFF 강제)
 - [ ] `spc_safety` 노드 구현 (`SafetyGate` 상태 머신, `/spc/set_arm_state`·`/spc/reset_safety_latch` 서비스, `20 Hz` 명령 중재, 소프트 지오펜스 및 래치)
 

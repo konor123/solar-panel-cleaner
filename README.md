@@ -26,7 +26,7 @@
 ```text
 src/
 ├── spc_interfaces/     # 원시 타임스탬프·seq·status, 세션 ID·TTL·정지 사유 등 메시지 정의
-├── spc_hw_bridge/      # 유일한 하드웨어 출력 및 단일 센서 소유자 (2A 어댑터 / 2B 직렬·V4L2)
+├── spc_hw_bridge/      # 독립 브리지(2B), 직렬·V4L2·IMU 단독 소유
 ├── spc_safety/         # P0 다중 채널 낙하 감시, 후보 명령 중재, 소프트 지오펜스 및 정지 래치
 ├── spc_vision/         # 전 화각 보정·IPM·16 cm 셀/프레임 이음매·AprilTag·엣지 검출
 ├── spc_localization/   # 5상태 패널 평면 EKF, E < 80 mm 셀 점프 무결성 게이트, 이상감지 VO
@@ -46,7 +46,9 @@ src/
 
 ## Stage 0 관측
 
-ROS 2 Humble에서 저장소 루트를 워크스페이스로 사용합니다. 온보드에서는 트랙 구동원을 물리적으로 차단한 뒤 [Stage 0 절차](docs/spec/04-field-test-runbook.md)에 따라 실행합니다.
+기존 코어·API·웹 서비스는 비활성화했습니다. 기존 안전 정지·ToF 감시와 카메라 발행도 중지됐습니다. [독립 브리지 개발 계획](docs/PLAN.md)에 따라 먼저 격리 재생으로 검증하고, 카메라·IMU 전용 수집기를 구현한 뒤 실측합니다. 현재 `shadow`만 실행하면 실물 센서 데이터는 들어오지 않습니다.
+
+ROS 2 Humble에서 저장소 루트를 워크스페이스로 사용합니다. 온보드에서는 트랙·롤러 구동 전원을 물리적으로 차단하고 차체를 고정한 뒤 [Stage 0 절차](docs/spec/04-field-test-runbook.md)에 따라 실행합니다.
 
 ```bash
 source /opt/ros/humble/setup.bash
@@ -57,7 +59,7 @@ colcon test-result --verbose
 ros2 launch spc_bringup bringup.launch.py mode:=shadow
 ```
 
-기본 `shadow` 모드는 기존 카메라·IMU·TF 토픽을 구독하고 5초마다 수신 통계와 TF 관측 상태를 기록합니다. `mode:=vendor`는 기존 서비스를 그대로 두고 신규 노드 없이 종료합니다. `mode:=autonomy`는 P0 미통과로 기동을 거부합니다.
+기본 `shadow` 모드는 카메라·IMU·TF 토픽을 구독하고 5초마다 수신 통계와 TF 관측 상태를 기록합니다. `mode:=vendor`는 서비스를 복원하거나 노드를 시작하지 않고 종료합니다. `mode:=autonomy`는 P0 미통과로 기동을 거부합니다.
 
 ## 최소 계약 테스트
 
