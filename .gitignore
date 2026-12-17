@@ -1,0 +1,51 @@
+# ROS 2 / colcon
+build/
+install/
+log/
+.colcon/
+
+# Python
+__pycache__/
+*.py[cod]
+*$py.class
+*.egg-info/
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+.venv/
+venv/
+
+# C++ / CMake
+CMakeFiles/
+CMakeCache.txt
+cmake_install.cmake
+Makefile
+*.o
+*.so
+*.a
+
+# Rosbag & large media / calibration artifacts
+*.db3
+*.db3-*
+*.mcap
+*.bag
+*.mp4
+*.avi
+*.mov
+*.mkv
+metadata.yaml
+*.npy
+*.npz
+
+# Logs / temporary files
+*.log
+*.tmp
+*.bak
+*~
+
+# IDE / OS
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.swp
