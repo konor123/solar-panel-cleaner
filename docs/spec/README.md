@@ -28,3 +28,39 @@ pytest -v
 ```
 
 `pytest -v`는 순수 Python 계약과 ROS 2 메시지·설정 스키마 정합성만 빠르게 검증한다. ROS 2 Humble `colcon build`, 노드 기동, TF/QoS 통합 검사와 `/dev/ttyS5`·UVC·IMU·구동 하드웨어 검증은 온보드 SBC에서 `ROS_DOMAIN_ID=42`, `rmw_fastrtps_cpp` 환경으로 별도 수행한다. 실기 검증은 [04-field-test-runbook.md](04-field-test-runbook.md)의 선행 게이트와 보호 조건을 충족한 경우에만 진행한다.
+
+## P0 ToF 마감 계산과 기록 검사
+
+### 정지거리로 마감 계산
+
+저장소 루트에서 [정지거리 부등식](02-hardware-protocol-and-safety.md)에 시험 조건별 실측값을 대입한다. 아래는 유효 거리 30 mm, 속도 0.015 m/s에서 실측 변위·오차·유지 여유·기타 지연을 모두 0으로 둔 계산 예다.
+
+```bash
+PYTHONPATH=src/spc_safety python3 -m spc_safety.tof_budget \
+  --effective-l-m 0.030 --v-mps 0.015 --a-down-mps2 3.355 --b-brake-mps2 1.0 \
+  --measured-disp-m 0 --measurement-error-m 0 --hold-margin-m 0 --other-delays-ms 0
+```
+
+[계산기](../../src/spc_safety/spc_safety/tof_budget.py)는 ToF 마감에 기타 지연을 더해 전체 지연을 구하고, 안전계수 1.5와 엄격한 부등식을 만족하는 최대 정수 밀리초를 출력한다. 예시의 결과는 `47 ms`다. 진단 상한은 `250 ms`이며 입력 범위를 벗어나거나 `1 ms`도 확보하지 못하면 `0`을 반환한다. 채널·부하·경사별 결과 중 최솟값을 사용한다. 미실측 항목이 있거나 결과가 `0`이면 운행 마감을 확정하지 않는다.
+
+### 30분 수집 기록 검사
+
+[검사기](../../src/spc_safety/spc_safety/tof_audit.py)는 한 부팅 세션에서 새로 취득한 하향 채널 표본을 수신 순서대로 읽는다. [TofArray](01-system-interfaces.md) 인덱스 1·2·3을 각각 `tof2_left`, `tof3_right`, `tof4_front`로 기록한다. 배열 재발행 시 이전 채널 값은 다시 기록하지 않는다. 채널별 원본 일련번호와 상태를 유지한다. `acq_ns`는 광학 취득 시각, `received_ns`는 수신 시각이다. 두 시각과 시험 시작·종료 시각은 같은 단조시계의 나노초 단위다.
+
+```csv
+channel,seq,acq_ns,received_ns,status
+tof2_left,101,10000000000,10001000000,0
+tof3_right,101,10000000000,10002000000,0
+tof4_front,101,10000000000,10003000000,0
+```
+
+`START_NS`와 `END_NS`에는 기록된 시험 구간 경계를, `DEADLINE_MS`에는 도출한 마감을 지정한다.
+
+```bash
+PYTHONPATH=src/spc_safety python3 -m spc_safety.tof_audit \
+  --start-ns "$START_NS" --end-ns "$END_NS" --deadline-ms "$DEADLINE_MS" < tof.csv
+```
+
+- 각 채널에서 시작부터 첫 수신까지, 이전 취득부터 다음 수신까지, 마지막 취득부터 종료까지의 최댓값이 `max_age_ns`다. 마감을 초과한 구간 수는 `deadline_misses`다.
+- `missing`은 일련번호 사이의 누락 수, `sequence_errors`는 일련번호 중복·역전 횟수, `acquisition_errors`는 취득 시각 고착·역전 횟수다.
+- 30분 이상 세 채널 모두 표본이 있고 모든 오류가 0이면 종료 코드 `0`, 기준 미달이면 `1`이다. 형식 오류, 잘못된 시각이나 마감, `STATUS_OK` 이외 상태는 종료 코드 `2`로 검사를 중단한다. 최대 부하와 드라이버 무응답 주입 여부는 [Stage 1B 시험 기록](04-field-test-runbook.md)에서 별도로 확인한다.

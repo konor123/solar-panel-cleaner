@@ -175,3 +175,92 @@ def test_reverse_budget_consumption_and_stopping_margin() -> None:
     assert not is_stopping_margin_sufficient(0.100, d_stop, measured_disp_m=math.nan)
     assert math.isinf(worst_case_stopping_distance_m(0.015, 0.050, b_brake_mps2=0.0))
     assert not is_stopping_margin_sufficient(0.100, math.inf)
+
+
+@pytest.mark.parametrize("options", [
+    {"tof_max_age_ms": 251}, {"tof_max_age_ms": math.nan},
+    {"max_command_ttl_ms": 101}, {"max_command_ttl_ms": math.inf},
+    {"required_consecutive_tof_sets": math.nan},
+])
+def test_timing_overrides_cannot_relax_limits(options):
+    with pytest.raises(ValueError):
+        SafetyGate(RunMode.AUTONOMY, 1, _verified_p0(), _tof_configs(), **options)
+
+
+def test_diagnostic_reads_do_not_advance_self_test():
+    gate = SafetyGate(RunMode.AUTONOMY, 1, _verified_p0(), _tof_configs())
+    readings = _good_tof(1)
+    assert not gate.run_self_test(readings, 1)
+    for _ in range(3):
+        assert gate.evaluate_tof(readings, 1)[0]
+    assert gate.consecutive_tof_sets == 1
+    assert not gate.arm(True, True)
+
+
+def test_loss_of_prerequisite_interrupts_self_test():
+    gate = SafetyGate(RunMode.AUTONOMY, 1, _verified_p0(), _tof_configs())
+    assert not gate.run_self_test(_good_tof(1, seq=1), 1)
+    assert not gate.run_self_test(_good_tof(2, seq=2), 2)
+    gate.p0_flags.stop_margin_verified = False
+    assert not gate.run_self_test(_good_tof(3, seq=3), 3)
+    gate.p0_flags.stop_margin_verified = True
+    assert not gate.run_self_test(_good_tof(4, seq=4), 4)
+    assert not gate.arm(True, True)
+
+
+@pytest.mark.parametrize(("seq", "stamp"), [(4, 1_100_000_000), (3, 1_110_000_000)])
+def test_partially_updated_tof_cannot_refresh_a_stuck_channel(seq, stamp):
+    gate = _armed_gate()
+    now = 1_110_000_000
+    readings = _good_tof(now, seq=4)
+    readings["tof3_right"] = TofReading(119, stamp, seq=seq)
+    cmd = DriveCommandEnvelope(7, 1, now, 100, "control", 0.05, 0.0, 14, 14, True)
+    decision = gate.arbitrate(cmd, readings, now)
+    assert decision.first_fault_reason == "TOF_STUCK:tof3_right"
+    assert not decision.motion_allowed and not decision.roller_enable
+    assert decision.left_code == decision.right_code == 0
+    recovered = gate.arbitrate(cmd, _good_tof(now + 1, seq=5), now + 1)
+    assert recovered == decision
+
+
+def test_unchanged_sample_can_be_read_until_its_deadline_but_never_retimed():
+    gate = _armed_gate()
+    acquired = 1_100_000_000
+    readings = _good_tof(acquired, seq=3)
+    now = acquired + 100_000_000
+    assert gate.evaluate_tof(readings, now)[0]
+    assert gate.evaluate_tof(readings, now + 1) == (False, "TOF_STALE:tof2_left")
+    readings["tof2_left"].range_mm += 1
+    assert gate.evaluate_tof(readings, now) == (False, "TOF_STUCK:tof2_left")
+
+
+@pytest.mark.parametrize(("seq", "stamp"), [
+    (-1, 1), (2**32, 1), (math.nan, 1), (1, -1), (1, math.nan), (1, 2**64),
+])
+def test_invalid_acquisition_metadata_cannot_start_self_test(seq, stamp):
+    gate = SafetyGate(RunMode.AUTONOMY, 1, _verified_p0(), _tof_configs())
+    assert not gate.run_self_test(_good_tof(stamp, seq=seq), 1)
+    assert gate.state == SafetyStateCode.DISARMED
+
+
+def test_arming_after_failed_prerequisite_requires_new_samples():
+    gate = SafetyGate(RunMode.AUTONOMY, 1, _verified_p0(), _tof_configs())
+    for i in range(1, 4):
+        gate.run_self_test(_good_tof(i, seq=i), i)
+    gate.p0_flags.real_drop_protection_verified = False
+    assert not gate.arm(True, True)
+    gate.p0_flags.real_drop_protection_verified = True
+    assert not gate.arm(True, True)
+    for i in range(4, 7):
+        gate.run_self_test(_good_tof(i, seq=i), i)
+    assert gate.arm(True, True)
+
+
+def test_self_test_cannot_span_an_acquisition_outage():
+    gate = SafetyGate(RunMode.AUTONOMY, 1, _verified_p0(), _tof_configs())
+    assert not gate.run_self_test(_good_tof(0, seq=1), 0)
+    assert not gate.run_self_test(_good_tof(100_000_000, seq=2), 100_000_000)
+    assert gate.consecutive_tof_sets == 2
+    assert not gate.run_self_test(_good_tof(200_000_001, seq=3), 200_000_001)
+    assert gate.consecutive_tof_sets == 1
+    assert not gate.arm(True, True)

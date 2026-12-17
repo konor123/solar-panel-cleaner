@@ -4,6 +4,9 @@ from dataclasses import dataclass
 from enum import Enum, IntEnum
 import math
 
+TOF_DIAGNOSTIC_CAP_MS = 250
+DOWNWARD_CHANNELS = ("tof2_left", "tof3_right", "tof4_front")
+
 
 class RunMode(str, Enum):
     """Operating mode for the safety gate."""
@@ -124,8 +127,8 @@ def worst_case_stopping_distance_m(
     v_peak = v_mps + a_down_mps2 * t_delay_s
     return (
         v_mps * t_delay_s
-        + 0.5 * a_down_mps2 * (t_delay_s**2)
-        + (v_peak**2) / (2.0 * b_brake_mps2)
+        + (a_down_mps2 / 2) * (t_delay_s**2)
+        + (v_peak**2) / (2 * b_brake_mps2)
     )
 
 
@@ -168,7 +171,6 @@ def is_stopping_margin_sufficient(
 class SafetyGate:
     """Evaluate sensor prerequisites and arbitrate drive commands."""
 
-    _REQUIRED_CHANNELS = ("tof2_left", "tof3_right", "tof4_front")
     _FLOOR_TRAP_MM = 276
 
     def __init__(
@@ -177,7 +179,7 @@ class SafetyGate:
         session_id: int,
         p0_flags: P0Flags,
         tof_configs: dict[str, TofChannelConfig],
-        tof_max_age_ms: int = 250,
+        tof_max_age_ms: int = TOF_DIAGNOSTIC_CAP_MS,
         required_consecutive_tof_sets: int = 3,
         max_command_ttl_ms: int = 100,
     ):
@@ -185,11 +187,18 @@ class SafetyGate:
 
         if session_id <= 0:
             raise ValueError("session_id must be positive")
-        if tof_max_age_ms <= 0 or required_consecutive_tof_sets < 3 or max_command_ttl_ms <= 0:
+        if (
+            type(tof_max_age_ms) is not int
+            or not 1 <= tof_max_age_ms <= TOF_DIAGNOSTIC_CAP_MS
+            or type(required_consecutive_tof_sets) is not int
+            or required_consecutive_tof_sets < 3
+            or type(max_command_ttl_ms) is not int
+            or not 1 <= max_command_ttl_ms <= 100
+        ):
             raise ValueError("invalid timing or streak threshold")
         if not math.isfinite(p0_flags.reverse_budget_mm) or p0_flags.reverse_budget_mm < 0.0:
             raise ValueError("reverse_budget_mm must be finite and non-negative")
-        for ch in self._REQUIRED_CHANNELS:
+        for ch in DOWNWARD_CHANNELS:
             if ch not in tof_configs:
                 raise ValueError(f"missing required downward ToF channel: {ch}")
         for name, cfg in tof_configs.items():
@@ -215,9 +224,9 @@ class SafetyGate:
 
         self._last_tof_seq: dict[str, int] = {}
         self._last_tof_acq_ns: dict[str, int] = {}
-        self._channel_names = tuple(
-            list(self._REQUIRED_CHANNELS)
-            + [name for name in tof_configs if name not in self._REQUIRED_CHANNELS]
+        self._last_tof_range: dict[str, int] = {}
+        self._channel_names = DOWNWARD_CHANNELS + tuple(
+            name for name in tof_configs if name not in DOWNWARD_CHANNELS
         )
 
     @property
@@ -274,6 +283,14 @@ class SafetyGate:
                 self.consecutive_tof_sets = 0
                 return False, f"TOF_MISSING:{name}"
 
+            if (
+                type(reading.seq) is not int or not 0 <= reading.seq < 2**32
+                or type(reading.acq_monotonic_ns) is not int
+                or not 0 <= reading.acq_monotonic_ns < 2**64
+            ):
+                self.consecutive_tof_sets = 0
+                return False, f"TOF_INVALID:{name}"
+
             if reading.status != TofStatus.OK:
                 self.consecutive_tof_sets = 0
                 if reading.status == TofStatus.OUT_OF_WINDOW:
@@ -299,17 +316,20 @@ class SafetyGate:
                 if reading.seq < prev_seq or reading.acq_monotonic_ns < prev_acq:
                     self.consecutive_tof_sets = 0
                     return False, f"TOF_REGRESSION:{name}"
-                if require_advance and not (
-                    reading.seq > prev_seq and reading.acq_monotonic_ns > prev_acq
-                ):
+                repeated = (
+                    reading.seq == prev_seq and reading.acq_monotonic_ns == prev_acq
+                    and reading.range_mm == self._last_tof_range[name]
+                )
+                advanced = reading.seq > prev_seq and reading.acq_monotonic_ns > prev_acq
+                if not advanced and (require_advance or not repeated):
                     self.consecutive_tof_sets = 0
                     return False, f"TOF_STUCK:{name}"
 
         for name in self._channel_names:
             self._last_tof_seq[name] = readings[name].seq
             self._last_tof_acq_ns[name] = readings[name].acq_monotonic_ns
+            self._last_tof_range[name] = readings[name].range_mm
 
-        self.consecutive_tof_sets += 1
         return True, ""
 
     def run_self_test(
@@ -319,15 +339,20 @@ class SafetyGate:
 
         if (
             self.mode != RunMode.AUTONOMY
-            or self.state == SafetyStateCode.FAULT_LATCHED
+            or self.state not in (SafetyStateCode.DISARMED, SafetyStateCode.SELF_TEST)
             or not self.p0_drive_ready()
         ):
+            self.consecutive_tof_sets = 0
             return False
 
+        max_age_ns = int(self.effective_tof_max_age_ms * 1_000_000)
+        if any(now_ns - stamp > max_age_ns for stamp in self._last_tof_acq_ns.values()):
+            self.consecutive_tof_sets = 0
         ok, _reason = self.evaluate_tof(readings, now_ns, require_advance=True)
         if not ok:
             return False
 
+        self.consecutive_tof_sets += 1
         if self.state == SafetyStateCode.DISARMED:
             self.state = SafetyStateCode.SELF_TEST
         return self.consecutive_tof_sets >= self.required_consecutive_tof_sets
@@ -340,11 +365,13 @@ class SafetyGate:
     ) -> bool:
         """Arm from SELF_TEST when all operator, P0, and live-snapshot checks pass."""
 
+        if not self.p0_drive_ready():
+            self.consecutive_tof_sets = 0
+            return False
         eff_ms = self.effective_tof_max_age_ms
         if (
             self.mode != RunMode.AUTONOMY
             or self.state != SafetyStateCode.SELF_TEST
-            or not self.p0_drive_ready()
             or not is_live_snapshot
             or not operator_confirmed
             or not math.isfinite(snapshot_age_ms)
