@@ -41,6 +41,34 @@
 
 ---
 
+<a id="stage-0"></a>
+
+### 2.3 Stage 0 온보드 빌드와 소유권 감사 (2026-12-17)
+
+트랙 구동원을 물리적으로 차단한 상태에서 ARM64의 `/userdata/solar_panel_cleaner_ws`에 `spc_interfaces`와 `spc_bringup`을 빌드했다. 격리 시험은 `colcon test-result` 집계 7건 모두 통과했다. 메시지 7종과 서비스 2종의 요청·응답을 합친 11개 타입에서 직렬화 전후 값이 일치했다.
+
+| 대상 | 관측 결과 |
+|---|---|
+| 상주 서비스 4개 | 코어·API·웹 2개 모두 `enabled`, `active`이며 `multi-user.target`에서 기동한다. 코어의 직접 자식 19개에 베이스 어댑터·카메라·NPU 프로세스가 포함된다. |
+| 온디맨드 서비스 3개 | 인코더는 `disabled`, IMU·스캔은 `static`이며 세 서비스 모두 `inactive`였다. |
+| 재시작 | 7개 모두 `Restart=on-failure`, 조회 시점 `NRestarts=0`이었다. |
+| 장치 FD | 코어의 `pv_motion_base_adapter`가 `/dev/ttyS5`, `aio_dual_camera_node`가 `/dev/video49`와 `/dev/video47`을 열고 있었다. `/dev/imu760`의 열린 FD는 없었다. |
+| 명령 경로 | `pv_motion_base_adapter`가 구독하는 `/cmd_vel`에 제어·안전 노드의 발행 엔드포인트 2개, `/pv_hw/mcu/command`에 `sc_web_gateway` 이름의 발행 엔드포인트 3개가 있었다. `/spc/cmd_candidate`와 `/spc/cmd_safe`의 발행자는 없었다. |
+
+**브리지 결정** — 기존 경로의 단독 명령권이 입증되지 않아 `2A`는 `shadow` 관측으로 제한한다. `2B`는 [실기 전환 조건](spec/02-hardware-protocol-and-safety.md)을 충족할 때까지 격리 오프라인 재생으로 개발한다. 엔드포인트 수만으로 실제 송신 여부나 독립 프로세스 수를 판정할 수 없다. 서비스 중단·재시작 시험은 미실시 상태다.
+
+**도메인 42의 비구동 관측** — `shadow` 시작 후 15초 시점의 누적 수신 통계다. 최대 공백은 첫 수신 대기를 포함한다.
+
+| 토픽 | 수신 수 | 수신율 | 최대 공백 | QoS |
+|---|---:|---:|---:|---|
+| `/camera/cam1/image_raw` | 189 | 12.59 Hz | 0.2593 s | 호환 |
+| `/camera/sync/cam2/image_raw` | 102 | 6.80 Hz | 0.5987 s | 호환 |
+| `/imu/data` | 0 | 0 Hz | 관측 전 구간 | 발행자 없음 |
+
+종료 직후 CPU 대형·소형 코어 온도는 각각 71.2 °C, 70.2 °C였다. 예정된 TF 10개는 관측되지 않았다. IMU 100 Hz, 동기 rosbag의 노출 시각 대조 및 지속 부하 검증은 미완료다.
+
+---
+
 ## 3. 전장·전원·통신 버스 구조
 
 ```text

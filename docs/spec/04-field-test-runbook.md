@@ -13,7 +13,16 @@
 
 **진입 조건:** 트랙 구동원 차단, 로봇 비구동.
 
-- [ ] 기존 서비스·프로세스·FD 점유를 감사한다. `2A`/`2B` 구성이 혼재하지 않는지 확인한다.
+- [ ] 워크스페이스 루트에서 [소유권 감사](../../tools/stage0_audit.py)를 실행한다. `2A`/`2B` 구성이 혼재하지 않는지 확인한다.
+
+  ```bash
+  source /opt/ros/humble/setup.bash
+  export ROS_DOMAIN_ID=42 RMW_IMPLEMENTATION=rmw_fastrtps_cpp
+  python3 tools/stage0_audit.py --ros-graph
+  ```
+
+  `services`의 의존성·`Restart`·`MainPID`와 `processes`의 부모·자식 관계, `holders`의 장치별 소유자를 대조한다. `ros_graph`는 5초간 탐색한 뒤 조회한 발행·구독 엔드포인트다. `errors`가 있거나 종료 코드가 0이 아니면 미확인으로 남긴다. 종료 코드 0은 조회 성공만 의미한다. [온보드 관측값](../HARDWARE_AND_SYSTEM_AUDIT.md#stage-0)과 비교하고, 단독 명령권은 별도로 검증한다.
+
 - [ ] [빌드·실행 절차](../../README.md)에 따라 `ros2 launch spc_bringup bringup.launch.py mode:=shadow`를 실행한다. 셸에서 rosbag을 별도로 기록할 때는 `ROS_DOMAIN_ID=42`, `RMW_IMPLEMENTATION=rmw_fastrtps_cpp`를 사용한다.
 - [ ] `shadow` rosbag 기록을 시작한다. 실제 `cam1`/`cam2` Hz, `IMU760` `100 Hz`, 발행·구독 QoS 일치 여부를 확인한다.
 - [ ] 최대 프레임 공백과 CPU 온도를 기록한다. 카메라가 명목 Hz만 맞고 실제 프레임이 누락되는지 확인한다.

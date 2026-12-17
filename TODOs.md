@@ -18,8 +18,9 @@
 ## Stage 0: 온보드 빌드 및 비구동 `shadow` 관측
 
 - [x] [`spc_bringup`](src/spc_bringup/) Stage 0 런치 구현 및 Humble 격리 시험 (기본 `shadow`, `vendor` 서비스 유지, `autonomy` 거부, 설정 검증, 센서 수신 통계, TF 발행자 충돌 검출)
-- [ ] 온보드 SBC(`ROS 2 Humble`, `ROS_DOMAIN_ID=42`)에서 `/userdata/solar_panel_cleaner_ws` 격리 빌드 확인 (`colcon build --packages-select spc_interfaces spc_bringup`)
-- [ ] 기존 systemd 서비스·자식 프로세스·열린 파일 디스크립터(FD)·`Restart` 정책 감사 및 `2A` vs `2B` 브리지 경로 확정
+- [x] 온보드 ARM64의 `/userdata/solar_panel_cleaner_ws`에서 ROS 2 Humble 패키지 `spc_interfaces`·`spc_bringup` 격리 빌드 및 시험 통과
+- [x] [서비스·자식 프로세스·장치 FD·재시작 정책과 명령 토픽 감사](docs/HARDWARE_AND_SYSTEM_AUDIT.md#stage-0) 완료. `2A`는 `shadow` 전용, `2B`는 오프라인 개발로 한정
+- [ ] `2B` 직렬 프레임·CRC·손상 패킷 재동기화 재생 시험에서 의도치 않은 출력 0건 입증 ([전환 조건](docs/spec/02-hardware-protocol-and-safety.md))
 - [ ] `spc_bringup`의 실측 정적 TF·승인 지도 배포와 [`autonomy` 진입 5단계](docs/spec/01-system-interfaces.md) 연동
 - [ ] 트랙 구동원 차단 상태에서 `shadow` 모드 rosbag 수집 및 `cam1`/`cam2` 실효 주기(`Hz`), 최대 프레임 공백, `IMU760` `100 Hz`, QoS 일치, CPU 온도 기준선 확인
 
