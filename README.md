@@ -44,6 +44,21 @@ src/
 - [TODOs.md](TODOs.md) — P0–P3 잔여 구현, 현장 실측 및 단계별 검증 작업 목록
 - [AGENTS.md](AGENTS.md) — 저장소 작업·병렬 개발·안전 및 공개 저장소 보안 지침
 
+## Stage 0 관측
+
+ROS 2 Humble에서 저장소 루트를 워크스페이스로 사용합니다. 온보드에서는 트랙 구동원을 물리적으로 차단한 뒤 [Stage 0 절차](docs/spec/04-field-test-runbook.md)에 따라 실행합니다.
+
+```bash
+source /opt/ros/humble/setup.bash
+colcon build --packages-select spc_interfaces spc_bringup
+source install/setup.bash
+colcon test --packages-select spc_bringup --return-code-on-test-failure
+colcon test-result --verbose
+ros2 launch spc_bringup bringup.launch.py mode:=shadow
+```
+
+기본 `shadow` 모드는 기존 카메라·IMU·TF 토픽을 구독하고 5초마다 수신 통계와 TF 관측 상태를 기록합니다. `mode:=vendor`는 기존 서비스를 그대로 두고 신규 노드 없이 종료합니다. `mode:=autonomy`는 P0 미통과로 기동을 거부합니다.
+
 ## 최소 계약 테스트
 
 순수 Python 안전·프로토콜·기하 계약 검증 테스트는 아래 명령으로 실행합니다.

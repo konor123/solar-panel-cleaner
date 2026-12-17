@@ -17,9 +17,10 @@
 
 ## Stage 0: 온보드 빌드 및 비구동 `shadow` 관측
 
-- [ ] 온보드 SBC(`ROS 2 Humble`, `ROS_DOMAIN_ID=42`)에서 `/userdata/solar_panel_cleaner_ws` 격리 빌드 확인 (`colcon build --packages-select spc_interfaces`)
+- [x] [`spc_bringup`](src/spc_bringup/) Stage 0 런치 구현 및 Humble 격리 시험 (기본 `shadow`, `vendor` 서비스 유지, `autonomy` 거부, 설정 검증, 센서 수신 통계, TF 발행자 충돌 검출)
+- [ ] 온보드 SBC(`ROS 2 Humble`, `ROS_DOMAIN_ID=42`)에서 `/userdata/solar_panel_cleaner_ws` 격리 빌드 확인 (`colcon build --packages-select spc_interfaces spc_bringup`)
 - [ ] 기존 systemd 서비스·자식 프로세스·열린 파일 디스크립터(FD)·`Restart` 정책 감사 및 `2A` vs `2B` 브리지 경로 확정
-- [ ] `spc_bringup` 구현 (`vendor` / `shadow` / `autonomy` 3모드 런치, 파라미터 검증, 단일 TF 발행자 무결성 검사)
+- [ ] `spc_bringup`의 실측 정적 TF·승인 지도 배포와 [`autonomy` 진입 5단계](docs/spec/01-system-interfaces.md) 연동
 - [ ] 트랙 구동원 차단 상태에서 `shadow` 모드 rosbag 수집 및 `cam1`/`cam2` 실효 주기(`Hz`), 최대 프레임 공백, `IMU760` `100 Hz`, QoS 일치, CPU 온도 기준선 확인
 
 ---
