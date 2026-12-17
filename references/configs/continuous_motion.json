@@ -1,0 +1,23 @@
+{
+  "revision": "V63R2",
+  "read_only_compiled_policy": true,
+  "normal_turn_wire_code": 13,
+  "normal_reverse_max_wire_code": 13,
+  "reverse_steering_codes": [
+    12,
+    13
+  ],
+  "intermediate_parking_wait": false,
+  "turn_end_quiet_rate_dwell": false,
+  "turn_geometry": "R1_targets_measured_moving_handoff",
+  "native_reversal_zero_and_receipt_guard": "preserved",
+  "final_endpoint_and_rear_TOF_stop": "preserved",
+  "ground_TOF_recovery": "unchanged",
+  "physical_trial_passed": false,
+  "slow_before_turn_m": 0.3,
+  "short_forward_max_wire_code": 13,
+  "native_low_speed_handover_opt_in": true,
+  "terminal_alignment_quiet_rate_dwell": true,
+  "low_after_turn_m": 0.3,
+  "post_turn_distance_source": "signed_encoder_imu_without_c1_offset"
+}

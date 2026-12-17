@@ -30,6 +30,7 @@ Makefile
 *.mcap
 *.bag
 *.mp4
+!references/media/*.mp4
 *.avi
 *.mov
 *.mkv

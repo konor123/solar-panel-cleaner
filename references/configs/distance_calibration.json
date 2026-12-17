@@ -1,0 +1,69 @@
+{
+  "schema_version": 1,
+  "build": "area_coverage_v63_tof_recovery",
+  "board_id": "<REDACTED>",
+  "wheel_revision": "2d7f0d55be21417a91347e7f7b245f62",
+  "source_job": "9493762e78124ec6a114d3f64cd0ab52",
+  "reported_first_row_m": 4.986065867431208,
+  "operator_approximate_first_row_m": 3.0,
+  "measurement_quality": "c1_scan_trajectory_regression_not_tape_verified",
+  "ground_distance_verified": false,
+  "base_translation_scale": 3.4581786176301117,
+  "base_reference_sha256": "f7adc6ff3c997d5d97775b7d5099e60f36d67f52137d865670d51063968622e5",
+  "translation_scale": 1.7709562137464248,
+  "correction_ratio": 0.5121066346075728,
+  "global_wheel_calibration_changed": false,
+  "mcu_or_driver_parameters_changed": false,
+  "c1_fit": {
+    "source_job": "9493762e78124ec6a114d3f64cd0ab52",
+    "method": "five_row_timestamp_aligned_scan_only_c1_robust_regression",
+    "c1_uses_wheel_odometry": false,
+    "ground_tape_verified": false,
+    "operator_approximate_first_row_m": 3.0,
+    "rows": [
+      {
+        "row": 1,
+        "correction_ratio": 0.5121066346075728,
+        "offset_m": 0.04960021517205049,
+        "rms_m": 0.012367498025515953,
+        "samples": 73,
+        "inliers": 69
+      },
+      {
+        "row": 2,
+        "correction_ratio": 0.510704592831554,
+        "offset_m": -0.11679939172204867,
+        "rms_m": 0.0071449314010121065,
+        "samples": 71,
+        "inliers": 71
+      },
+      {
+        "row": 3,
+        "correction_ratio": 0.5067481740660874,
+        "offset_m": 0.15085612363826884,
+        "rms_m": 0.019128696557255603,
+        "samples": 67,
+        "inliers": 67
+      },
+      {
+        "row": 4,
+        "correction_ratio": 0.5136845177720382,
+        "offset_m": -0.21115553405789034,
+        "rms_m": 0.013685237073014616,
+        "samples": 70,
+        "inliers": 70
+      },
+      {
+        "row": 5,
+        "correction_ratio": 0.5143012403318115,
+        "offset_m": 0.1573218201201061,
+        "rms_m": 0.019541718080864686,
+        "samples": 65,
+        "inliers": 65
+      }
+    ],
+    "correction_ratio": 0.5121066346075728,
+    "source": "Actual cumulative encoder displacement versus independent C1 local scan trajectory; interpolation at encoder sample time"
+  },
+  "observation_note": "Operator estimated about 3m; scan-only C1 endpoint displacements were 2.63..2.68m per row. Scale is fit at encoder sample timestamps to remove feedback delay."
+}

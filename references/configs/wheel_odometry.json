@@ -1,0 +1,19 @@
+{
+  "schema_version": 1,
+  "configured": true,
+  "revision": "2d7f0d55be21417a91347e7f7b245f62",
+  "saved_at_ms": 1792654003387,
+  "parameters": {
+    "left_wheel_diameter_m": 0.12558,
+    "left_gear_ratio": 50.0,
+    "left_encoder_counts_per_rev": 6147000,
+    "left_encoder_direction": -1,
+    "right_wheel_diameter_m": 0.12558,
+    "right_gear_ratio": 50.0,
+    "right_encoder_counts_per_rev": 6211620,
+    "right_encoder_direction": 1,
+    "wheel_base_m": 0.41,
+    "encoder_location": "output",
+    "counter_bits": 32
+  }
+}

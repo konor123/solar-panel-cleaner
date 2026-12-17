@@ -1,0 +1,1 @@
+{"state": "STOPPED_FAULT", "error": "MOTION_PROGRESS_TIMEOUT: measured stroke exceeded its time budget", "exit_code": 1, "finished_at": 1797475693.9802818}
