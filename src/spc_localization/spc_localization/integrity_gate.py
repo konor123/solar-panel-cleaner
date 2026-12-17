@@ -35,6 +35,9 @@ def compute_axis_error_bound_m(
     e_projection_m: float,
 ) -> float:
     """Sum the independent terms contributing to an axis error bound."""
+    terms = (e_prev_m, e_motion_slip_m, e_angle_lever_m, v_max_mps, dt_gap_s, e_projection_m)
+    if any(not math.isfinite(value) or value < 0 for value in terms):
+        return math.inf
     return (
         e_prev_m
         + e_motion_slip_m
@@ -61,6 +64,10 @@ class CycleSlipGate:
     def __init__(
         self, pitch_min_m: float = 0.16, required_reacquire_frames: int = 3
     ) -> None:
+        if not math.isfinite(pitch_min_m) or not 0 < pitch_min_m <= 0.16:
+            raise ValueError("cell pitch must be positive and at most 0.16 m")
+        if type(required_reacquire_frames) is not int or required_reacquire_frames < 3:
+            raise ValueError("at least three consecutive landmarks required")
         self.pitch_min_m = pitch_min_m
         self.required_reacquire_frames = required_reacquire_frames
         self.latched = False
@@ -79,15 +86,6 @@ class CycleSlipGate:
         vo_anomaly: bool,
     ) -> GateEvaluation:
         """Evaluate the current localization cycle and latch any failure."""
-        if self.latched:
-            return GateEvaluation(
-                False,
-                True,
-                True,
-                self.reacquire_consensus_count,
-                "REACQUIRE_REQUIRED",
-            )
-
         reason = None
         if (
             not math.isfinite(error_bound_x_m)
@@ -98,9 +96,9 @@ class CycleSlipGate:
             or error_bound_y_m >= self.limit_m
         ):
             reason = "ERROR_BOUND_EXCEEDED"
-        elif candidate_count != 1:
+        elif type(candidate_count) is not int or candidate_count != 1:
             reason = "AMBIGUOUS_OR_MISSING_CANDIDATE"
-        elif vo_anomaly:
+        elif vo_anomaly is not False:
             reason = "VO_ANOMALY"
 
         if reason is not None:
@@ -108,6 +106,9 @@ class CycleSlipGate:
             self.reacquire_consensus_count = 0
             return GateEvaluation(False, True, True, 0, reason)
 
+        if self.latched:
+            return GateEvaluation(False, True, True, self.reacquire_consensus_count,
+                                  "REACQUIRE_REQUIRED")
         return GateEvaluation(True, False, False, 0, "OK")
 
     def submit_reacquire_frame(
@@ -119,14 +120,14 @@ class CycleSlipGate:
                 True, False, False, self.reacquire_consensus_count, "OK"
             )
 
-        if unique_landmark_ok:
+        if unique_landmark_ok is True:
             self.reacquire_consensus_count += 1
         else:
             self.reacquire_consensus_count = 0
 
         if (
             self.reacquire_consensus_count >= self.required_reacquire_frames
-            and operator_manual_resume
+            and operator_manual_resume is True
         ):
             self.latched = False
             return GateEvaluation(
