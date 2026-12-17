@@ -1,0 +1,82 @@
+system:
+  mode: shadow  # vendor | shadow | autonomy
+  workspace_root: /userdata/solar_panel_cleaner_ws
+  ros_domain_id: 42
+  rmw_implementation: rmw_fastrtps_cpp
+
+p0_gates:
+  real_drop_protection_verified: false
+  unpowered_hold_verified: false
+  bms_regen_verified: false
+  stop_margin_verified: false
+  rear_drop_protection_verified: false
+  bridge_and_guides_verified: false
+  flat_ground_test: false
+  ground_beyond_panel_supported: false
+  reverse_budget_mm: 0.0
+  derived_tof_deadline_ms: 0.0
+  roller_default_enabled: false
+  required_consecutive_valid_tof_sets: 3
+  min_hold_duration_s: 600.0
+  max_hold_creep_mm: 2.0
+
+timing_and_qos:
+  control_rate_hz: 20.0
+  control_deadline_ms: 50
+  command_ttl_ms: 100
+  tof_diag_max_age_ms: 250
+  mcu_watchdog_ms: 500
+  serial_device: /dev/ttyS5
+  serial_baud: 115200
+
+tof_windows_mm:
+  # Provisional bench defaults; all downward upper bounds strictly < 276 mm floor trap.
+  calibrated: false
+  tof2_left:
+    min_mm: 40
+    max_mm: 150
+    nominal_mm: 76
+    outboard_m: 0.030
+  tof3_right:
+    min_mm: 70
+    max_mm: 180
+    nominal_mm: 119
+  tof4_front:
+    min_mm: 45
+    max_mm: 165
+    nominal_mm: 98
+
+kinematics_and_stopping:
+  worst_case_downslope_accel_mps2: 3.355
+  min_net_braking_decel_mps2: 1.0
+  safety_factor: 1.5
+  panel_tilt_nominal_deg: 19.30
+  cleaning_tool_width_m: 0.60
+
+localization:
+  cell_pitch_x_m: 0.16
+  cell_pitch_y_m: 0.16
+  cycle_slip_limit_m: 0.08
+  min_reacquire_consensus_frames: 3
+  camera_min_rate_hz: 10.0
+  vision_p95_budget_ms: 80.0
+  max_ground_sampling_mm_per_px: 1.5
+
+control:
+  primary_sweep_axis: x
+  auto_vertical_fallback_allowed: false
+  lane_spacing_m: 0.50
+  dock_exclusion_clearance_m: 0.60
+  max_lateral_p95_m: 0.020
+  max_yaw_error_deg: 3.0
+  max_crab_trim_ratio: 0.80
+
+docking:
+  tof1_inset_m: 0.05
+  camera_to_rear_m: 0.10
+  rear_cam_fx_px: 658.5
+  far_tag_size_m: 0.12
+  near_tag_size_m: 0.04
+  dock_final_max_speed_mps: 0.015
+  target_alignment_mm: 10.0
+  auto_retry_limit: 0

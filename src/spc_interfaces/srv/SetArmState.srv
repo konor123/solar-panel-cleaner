@@ -1,0 +1,8 @@
+uint64 session_id
+bool arm
+bool operator_confirmed
+string reason
+---
+bool accepted
+uint8 resulting_state
+string message

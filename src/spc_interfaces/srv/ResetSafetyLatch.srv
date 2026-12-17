@@ -1,0 +1,8 @@
+uint64 session_id
+bool fault_cleared
+bool operator_confirmed
+string note
+---
+bool reset
+uint8 resulting_state
+string message

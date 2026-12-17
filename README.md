@@ -36,8 +36,17 @@ src/
 └── spc_bringup/        # vendor / shadow / autonomy 3모드 런치, 설정·단일 TF 발행자 검증
 ```
 
-## 문서 안내
+## 문서 및 명세 안내
 
 - [docs/HARDWARE_AND_SYSTEM_AUDIT.md](docs/HARDWARE_AND_SYSTEM_AUDIT.md) — 실물 로봇·전장·센서·테스트베드 및 현장 로그 감사 보고서
 - [docs/PLAN.md](docs/PLAN.md) — P0–P3 상세 자율주행 개발 계획서 (v0.2)
+- [docs/spec/README.md](docs/spec/README.md) — ROS 2 인터페이스, 직렬 프로토콜, P0–P3 상세 기술 명세 및 현장 테스트 런북
 - [AGENTS.md](AGENTS.md) — 저장소 작업·병렬 개발·안전 및 공개 저장소 보안 지침
+
+## 최소 계약 테스트
+
+순수 Python 안전·프로토콜·기하 계약 검증 테스트는 아래 명령으로 실행합니다.
+
+```bash
+pytest -v
+```

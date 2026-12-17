@@ -1,0 +1,19 @@
+uint8 PHASE_IDLE=0
+uint8 PHASE_STAGING=1
+uint8 PHASE_ALIGN_FAR=2
+uint8 PHASE_ALIGN_NEAR=3
+uint8 PHASE_CAPTURE=4
+uint8 PHASE_CAPTURED=5
+uint8 PHASE_FAULT=6
+
+std_msgs/Header header
+uint8 phase
+bool contacts_deenergized_verified
+bool bridge_verified
+bool far_tag_visible
+bool near_tag_visible
+float32 tof1_raw_m
+float32 rear_gap_m
+float32 lateral_error_m
+float32 yaw_error_rad
+uint8 retry_count

@@ -1,0 +1,8 @@
+std_msgs/Header header
+float32 error_bound_x_m
+float32 error_bound_y_m
+float32 cycle_slip_limit_m
+bool cycle_slip_gate_ok
+bool vo_anomaly
+uint8 reacquire_consensus_count
+bool manual_resume_required

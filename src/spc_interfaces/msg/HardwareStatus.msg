@@ -1,0 +1,10 @@
+std_msgs/Header header
+uint64 monotonic_ns
+bool serial_connected
+bool brake_commanded
+bool physical_brake_confirmed
+bool roller_running
+uint32 serial_crc_errors
+uint32 serial_timeout_count
+float32 battery_voltage_v
+bool bms_verified

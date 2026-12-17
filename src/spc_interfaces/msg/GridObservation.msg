@@ -1,0 +1,11 @@
+std_msgs/Header header
+uint64 exposure_monotonic_ns
+bool x_valid
+bool y_valid
+float32 phase_x_m
+float32 phase_y_m
+float32 yaw_grid_rad
+bool frame_seam_detected
+uint8 candidate_count
+float32 quality_score
+float32 glare_ratio
