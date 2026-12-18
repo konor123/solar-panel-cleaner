@@ -31,6 +31,7 @@ if str(_HERE.parent.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent.parent))
 
 from spc_control.dock_return import valid_rear_range
+from spc_control.run_video import CameraPreview
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, compute_even_lane_count, vertical_route
 from spc_control.vertical_runner import (
     AiCr02Controller,
@@ -534,6 +535,7 @@ class VerticalApiController:
         self._plans: dict[str, StoredPlan] = {}
         self._receipts: dict[str, str] = {}
         self._current_job: JobRecord | None = None
+        self.preview = CameraPreview()
         self._estop_latched = False
 
         if launcher is not None:
@@ -716,6 +718,13 @@ class VerticalApiController:
             },
         }
 
+    def camera_frame(self, side: str) -> bytes | None:
+        with self._lock:
+            job = self._current_job
+            if job is not None and job.finished_state is None:
+                return self.preview.snapshot(side, job.job_id)
+            return self.preview.snapshot(side, None)
+
     def start_job(self, body: dict[str, Any]) -> tuple[int, dict[str, Any]]:
         plan_id = body.get("plan_id")
         if not _is_hex(plan_id, 64):
@@ -754,6 +763,7 @@ class VerticalApiController:
             if self._tof_keeper is not None:
                 self._tof_keeper.pause_and_wait(timeout_s=8.0)
             try:
+                self.preview.stop()
                 self._launcher(job_id, plan, run_dir, log_path)
             except Exception as exc:
                 if self._tof_keeper is not None:
@@ -1407,7 +1417,8 @@ def make_handler(
         def _send_bytes(self, code: int, content_type: str, data: bytes) -> None:
             self.send_response(code)
             self.send_header("Content-Type", content_type)
-            self.send_header("Content-Length", str(len(data)))
+            if code != 204:
+                self.send_header("Content-Length", str(len(data)))
             self.send_header("Cache-Control", "no-store")
             self.end_headers()
             try:
@@ -1444,6 +1455,10 @@ def make_handler(
         def do_GET(self) -> None:  # noqa: N802
             parsed = urllib.parse.urlparse(self.path)
             path = parsed.path
+            if path in ("/api/v1/preview/front.jpg", "/api/v1/preview/rear.jpg"):
+                jpeg = controller.camera_frame(Path(path).stem)
+                self._send_bytes(200 if jpeg else 204, "image/jpeg", jpeg or b"")
+                return
             for prefix in _PROXY_GET_PREFIXES:
                 if path == prefix.rstrip("/") or path.startswith(prefix):
                     code, ctype, data = _forward_get(upstream_url, self.path)
@@ -1579,6 +1594,7 @@ def main(argv: Sequence[str] | None = None) -> int:
     finally:
         if tof_keeper is not None:
             tof_keeper.stop()
+        controller.preview.stop()
         server.server_close()
     return 0
 

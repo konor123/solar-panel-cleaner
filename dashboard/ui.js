@@ -102,6 +102,7 @@ function buttons(){
  txt('notice',!ok?'실시간 연결 필요':!live.enabled?'관제 PC에서 10분간 제어를 허용할 수 있습니다.':live.active?'진행 중인 작업을 확인하세요.':'청소 계획만 확인해도 로봇은 움직이지 않습니다.')
  for(const id of ['length','width','uphillScale','downhillScale','xRatio','dockExit'])if($(id))$(id).disabled=busy||!!live.active
 }
+const lastTilt={}
 let attitudeTimer
 function renderInstruments(d){
  clearTimeout(attitudeTimer)
@@ -111,11 +112,13 @@ function renderInstruments(d){
  for(const axis of ['roll','pitch']){
   const value=d.attitude?.[axis+'_deg']
   const valid=d.online&&remaining>0&&Number.isFinite(value)
+  if(valid)lastTilt[axis]=value
+  const reading=lastTilt[axis],available=Number.isFinite(reading)
   const card=document.querySelector('.tilt.'+axis)
-  card.classList.toggle('available',valid)
-  card.style.setProperty('--angle',(valid?-value:0)+'deg')
-  txt(axis+'Value',valid?value.toFixed(1)+'°':'—')
-  txt(axis+'Source',valid?'IMU 추정':'측정 대기')
+  card.classList.toggle('available',available)
+  card.style.setProperty('--angle',(available?-reading:0)+'deg')
+  txt(axis+'Value',available?reading.toFixed(1)+'°':'—')
+  txt(axis+'Source',valid?'IMU 추정':available?'이전값':'측정 대기')
  }
  const coverage=d.coverage
  const pct=coverage?.percent

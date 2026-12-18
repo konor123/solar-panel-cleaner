@@ -47,7 +47,7 @@ for _candidate in _source_dirs:
 
 from spc_control.dock_return import (DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_STOP_MM, DockReturnGuide,
                                      RearDockFeed, stationary_view, valid_rear_range)
-from spc_control.run_video import RunVideo
+from spc_control.run_video import RecordingPreview, RunVideo
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, vertical_route
 from spc_control.vision_lane import (
     LiveVisionFeed,
@@ -1385,6 +1385,9 @@ class VerticalTrialRunner:
                 print(f"WARN dock camera unavailable: {exc}", flush=True)
         source = self.dock_source if self.dock_source is not None else dock_feed
         callbacks = [feed.on_jpeg for feed in (live_feed, dock_feed) if feed is not None]
+
+        if record_video:
+            callbacks.append(RecordingPreview(self.out_dir.name))
 
         def on_frame(side, jpeg, stamp):
             for callback in callbacks:
