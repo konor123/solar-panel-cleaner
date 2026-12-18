@@ -368,3 +368,85 @@ def test_serial_tof_keeper_defaults_cover_mcu_fail_latency():
     assert keeper.tof_query_timeout_s >= 1.2
     assert keeper.fail_backoff_s == 10.0
     assert keeper.poll_interval_s == 2.0
+
+
+def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path):
+    class UpstreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            data = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    running = {"flag": True}
+    job_runs: dict[str, Path] = {}
+
+    def launcher(_job_id: str, _plan, run_dir: Path, _log_path: Path) -> None:
+        job_runs["dir"] = run_dir
+        (run_dir / "vertical_20261218T000000Z.jsonl").write_text(
+            json.dumps(
+                {
+                    "leg_idx": 24,
+                    "yaw_deg": 0.5,
+                    "target_yaw_deg": 0.0,
+                    "fwd_counts": [-27000000, -27000000, -27000000.0],
+                    "target_counts": -27000000,
+                    "tof_mm": {"tof4": 90},
+                }
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+
+    controller = VerticalApiController(
+        board_id="aio3576q-test",
+        runs_dir=tmp_path / "runs",
+        stop_file=tmp_path / "stop_flag",
+        launcher=launcher,
+        is_unit_active=lambda: running["flag"],
+        stopper=lambda: running.__setitem__("flag", False),
+    )
+    api = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(controller, f"http://127.0.0.1:{up_port}"))
+    port = api.server_address[1]
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+
+    try:
+        code, pl = _http_json(
+            port, "POST", "/api/v1/multisensor/area-coverage-v63r3/coverage-plan", {"length_m": 2.0, "width_m": 3.0}
+        )
+        assert code == 200
+        code, _ = _http_json(
+            port,
+            "POST",
+            "/api/v1/multisensor/area-coverage-v63r3/coverage-start",
+            {"plan_id": pl["plan"]["plan_id"], "request_id": "aaaaaaaabbbbbbbbccccccccdddddddd"},
+        )
+        assert code == 200
+
+        running["flag"] = False
+        (job_runs["dir"] / "vertical_20261218T000000Z_summary.json").write_text(
+            json.dumps({"status": "COMPLETED", "abort_reason": None}),
+            encoding="utf-8",
+        )
+
+        for _poll in range(2):
+            code, st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r3/status")
+            assert code == 200
+            assert st["square_job"]["active"] is False
+            assert st["square_job"]["state"] == "COMPLETED"
+            assert st["square_job"]["result"]["coverage_status"] == "COMPLETED"
+            assert st["square_job"]["result"]["outcome"] == "RETURNED"
+    finally:
+        api.shutdown()
+        api.server_close()
+        upstream.shutdown()
+        upstream.server_close()

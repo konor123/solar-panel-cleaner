@@ -259,7 +259,7 @@ def compute_x_differential_codes(
 
     if path_uphill_deg < downhill_tilt_limit_deg:
         return _apply(uphill_motor)
-    if path_uphill_deg > uphill_tilt_cap_deg + 3.0:
+    if path_uphill_deg > uphill_tilt_cap_deg + 1.5:
         return _apply(downhill_motor)
     if path_uphill_deg > uphill_tilt_cap_deg:
         return _apply(None)
@@ -1484,7 +1484,7 @@ class VerticalTrialRunner:
                 up_c = fwd_m1 if uphill_motor == "m1" else fwd_m2
                 dn_c = fwd_m2 if uphill_motor == "m1" else fwd_m1
                 x_downhill_tilt = -1.0 if leg.action == "exit_dock" else -2.0
-                x_uphill_cap = 5.0 if leg.action == "exit_dock" else 3.5
+                x_uphill_cap = 5.0 if leg.action == "exit_dock" else (2.0 if leg.reverse else 3.5)
                 m1_code, m2_code = compute_x_differential_codes(
                     uphill_motor,
                     up_c,

@@ -151,6 +151,19 @@ def test_x_leg_uphill_motor_and_differential_codes():
     assert compute_x_differential_codes("m1", 1_740_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (14, 13)
     assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, -4.0, 0.0, 13, ratio=0.99) == (13, 13)
     assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, -7.0, 0.0, 13, ratio=0.99) == (14, 13)
+    assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, -5.2, 0.0, 13, ratio=0.99) == (14, 13)
+    assert (
+        compute_x_differential_codes(
+            "m1", 2_000_000, 2_000_000, 2.5, 0.0, 13, ratio=0.988, reverse=True, uphill_tilt_cap_deg=2.0
+        )
+        == (13, 13)
+    )
+    assert (
+        compute_x_differential_codes(
+            "m1", 2_000_000, 2_000_000, 3.6, 0.0, 13, ratio=0.988, reverse=True, uphill_tilt_cap_deg=2.0
+        )
+        == (14, 13)
+    )
 
 
 def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):

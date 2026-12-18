@@ -162,6 +162,8 @@ class JobRecord:
     estop_triggered: bool = False
     finished_state: str | None = None
     finished_error: str | None = None
+    finished_coverage_status: str | None = None
+    finished_outcome: str | None = None
 
 
 def build_plan_segments(route: Sequence[Leg]) -> list[dict[str, Any]]:
@@ -735,6 +737,8 @@ class VerticalApiController:
             if self._current_job is not None and not self._is_active_locked():
                 self._current_job.finished_state = "STOPPED"
                 self._current_job.finished_error = None
+                self._current_job.finished_coverage_status = "STOPPED"
+                self._current_job.finished_outcome = "STOPPED"
         return 200, {"ok": True, "reset": True}
 
     def _trigger_stop(self) -> None:
@@ -918,6 +922,8 @@ class VerticalApiController:
             if job.finished_state is not None:
                 state = job.finished_state
                 error = job.finished_error
+                coverage_status = job.finished_coverage_status
+                outcome = job.finished_outcome
             elif summary_data is not None:
                 s_status = summary_data.get("status")
                 abort_reason = summary_data.get("abort_reason")
@@ -958,6 +964,8 @@ class VerticalApiController:
             if not active and job.finished_state is None:
                 job.finished_state = state
                 job.finished_error = error
+                job.finished_coverage_status = coverage_status
+                job.finished_outcome = outcome
 
         if not active and self._tof_keeper is not None:
             self._tof_keeper.resume()
