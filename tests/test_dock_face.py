@@ -47,3 +47,12 @@ def test_pale_contacts_and_panel_grid():
     for y in range(0, image.shape[0], 40):
         image[y:y+2] = 180
     assert detect_dock_face(image) is None
+
+
+def test_backlit_enclosure_needs_strong_pad_contrast():
+    image = scene(0)
+    image[65:153, 80:281] = 109
+    for brightness, expected in ((220, True), (150, False)):
+        for x in (164, 197):
+            cv2.ellipse(image, (x, 121), (11, 7), 0, 0, 360, (100, brightness, brightness + 20), -1)
+        assert (detect_dock_face(image) is not None) == expected

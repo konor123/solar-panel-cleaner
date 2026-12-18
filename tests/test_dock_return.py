@@ -70,6 +70,8 @@ class ReturnPlant(MockAiCr02Controller):
         self.forward = 0.
         self.outbound_legs = 0
         self.exit_observations = 0
+        self.exit_moving_reports = 0
+        self.return_moving_reports = 0
 
     def route(self, exit_distance):
         return [Leg("exit_dock", -exit_distance, 0., 180.),
@@ -109,6 +111,17 @@ class ReturnPlant(MockAiCr02Controller):
                 self.returning = True
                 if self.fault_mode == "late_dock":
                     self.depth += .2
+
+    def query_driver(self, bus_cmd, timeout_s=.45):
+        report = super().query_driver(bus_cmd, timeout_s)
+        if self.outbound_legs == 1 and self.forward == pytest.approx(.35) and self.exit_observations == 0:
+            if self.fault_mode == "rolling" or (self.fault_mode == "settling" and self.exit_moving_reports < 2):
+                self.exit_moving_reports += 1
+                return replace(report, speed_erpm=4)
+        if self.final_stop and self.fault_mode == "return_settling" and self.return_moving_reports < 2:
+            self.return_moving_reports += 1
+            return replace(report, speed_erpm=-4)
+        return report
 
     def query_tof(self, ch_name, timeout_s=.22):
         if ch_name != "tof1":
@@ -178,6 +191,25 @@ def test_closed_loop_return_from_both_sides(tmp_path, offset):
     first = next(s for s in samples if s["dock"]["phase"] == "guide")
     assert (first["cmd"][1] - first["cmd"][3]) * offset > 0
     assert all(abs(s["dock"]["trim_deg"]) <= 3. for s in samples)
+
+
+def test_braked_reference_waits_for_zero_speed(tmp_path):
+    plant, summary = run_approach(tmp_path, 0., "settling")
+    assert summary["status"] == "COMPLETED" and plant.exit_moving_reports == 2
+    assert summary["dock_return"]["exit_stop_speed_erpm"] == [0, 0]
+
+
+def test_return_stop_waits_for_zero_speed(tmp_path):
+    plant, summary = run_approach(tmp_path, 0., "return_settling")
+    assert summary["status"] == "COMPLETED" and plant.return_moving_reports == 2
+    assert summary["dock_return"]["return_stop_speed_erpm"] == [0, 0]
+    assert summary["dock_return"]["tof1_confirmed"]
+
+
+def test_no_reference_or_turn_while_rolling(tmp_path):
+    plant, summary = run_approach(tmp_path, 0., "rolling")
+    assert summary["abort_reason"] == "DOCK_STOP_UNVERIFIED"
+    assert plant.exit_observations == 0 and not plant.commands
 
 
 @pytest.mark.parametrize("fault,reason", [

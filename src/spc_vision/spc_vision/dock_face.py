@@ -63,7 +63,9 @@ def _face_at(gray, a, b):
     # Most of the face must be dark, with both pads brighter than the face.
     surface = np.percentile(patch[top + 2:bottom - 1, left + 2:right - 1], 80)
     contacts = min(np.median(patch[70:75, col - 2:col + 3]) for col in (84, 108))
-    if surface > 90 or contacts < surface + 27:
+    # Backlight lifts the black enclosure in close-up; require stronger pad
+    # contrast for these brighter surfaces.
+    if surface > max(90, .58 * contacts) or contacts < surface + 27:
         return None
     outline = [[left, top], [right, top], [96, bottom]]
     for column, inward in ((left, 1), (right, -1)):

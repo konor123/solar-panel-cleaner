@@ -1203,10 +1203,13 @@ class VerticalTrialRunner:
                         heading = self.imu.snapshot().yaw_deg
                         if not math.isfinite(heading):
                             reason = "DOCK_INVALID_HEADING"
+                        if not reason:
+                            exit_range = self.ctrl.query_tof("tof1")
+                            reason = self._check_stop()
                         if reason:
                             status, row["status"] = "ABORTED", reason
                         else:
-                            exit_range = self.ctrl.query_tof("tof1")
+                            self.ctrl.prepare_drive()
                             self._dock_guide = DockReturnGuide(reference, heading, self.dock_exit_m, exit_range)
                             self._dock_stats.update(reference=asdict(reference), reference_yaw_deg=heading,
                                                     reference_stage="after_exit", reference_tof1_mm=exit_range)
@@ -1861,10 +1864,25 @@ class VerticalTrialRunner:
         if stop_cmd_avg == 0.0:
             _, _, stop_cmd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
 
-        self.ctrl.send_stop(disable=returning)
+        capture_exit = leg.action == "exit_dock" and dock_source is not None
+        self.ctrl.send_stop(disable=returning or capture_exit)
         self._sleep(self._settle_s)
         d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
         d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+        if (returning or capture_exit) and status == "OK":
+            deadline = self._clock() + 2.
+            while any(d.speed_erpm != 0 or d.fault != 0 for d in (d1_end, d2_end)):
+                if any(d.fault not in (0, None) for d in (d1_end, d2_end)) or self._clock() >= deadline:
+                    break
+                reason = self._check_stop()
+                if reason:
+                    status = "ABORTED"
+                    break
+                self._sleep(.1)
+                d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+                d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+            key = "return_stop_speed_erpm" if returning else "exit_stop_speed_erpm"
+            self._dock_stats[key] = [d1_end.speed_erpm, d2_end.speed_erpm]
         if d1_end.pos is not None:
             pos1 = d1_end.pos
         if d2_end.pos is not None:
@@ -1872,7 +1890,6 @@ class VerticalTrialRunner:
         fwd_m1_end, fwd_m2_end, fwd_avg_end = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
         coast_counts = sign_dir * (fwd_avg_end - stop_cmd_avg)
 
-        capture_exit = leg.action == "exit_dock" and dock_source is not None
         if (returning or capture_exit) and status == "OK" and any(
             drv.speed_erpm != 0 or drv.fault != 0 for drv in (d1_end, d2_end)
         ):
