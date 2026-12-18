@@ -201,6 +201,17 @@ def compute_leg_target_counts(
     return round(dist_m * counts_per_meter * scale)
 
 
+def downhill_trim_counts(m1: int, m2: int, target: int, counts_per_meter: float) -> int:
+    """Limit the contribution of the faster track at the nominal downhill stop."""
+    slow, fast = sorted((m1, m2))
+    if slow <= 0 or fast > 2 * slow:
+        return 0
+    # Tolerate a 10% lag on the slower track. A steering correction can
+    # otherwise bring the mean to target well before both tracks get there.
+    shortfall = round(0.90 * target) - slow
+    return max(0, min(shortfall, target // 10, round(0.08 * counts_per_meter)))
+
+
 def compute_straight_codes(
     yaw_err_deg: float,
     base_code: int,
@@ -414,6 +425,7 @@ def should_align_x_on_abort(abort_reason: str | None) -> bool:
     return not abort_reason.startswith(
         (
             "TOF_TIMEOUT:",
+            "DOWNHILL_TOF_UNVERIFIED",
             "DRIVER_FAULT",
             "IMU_TIMEOUT",
             "WRONG_TURN_DIRECTION_GRAVITY",
@@ -1993,7 +2005,8 @@ class VerticalTrialRunner:
         )
         cleaning = leg.action in ("uphill", "downhill") and not leg.reverse
         sign_dir = -1 if leg.reverse else 1
-        signed_target = sign_dir * target_counts
+        nominal_counts = target_counts
+        downhill = leg.action == "downhill" and not leg.reverse
         m_dir = 0 if leg.reverse else 1
         short_leg = dist_m < 1.0 or leg.reverse
         slow_counts = round(0.40 * self.counts_per_meter)
@@ -2256,6 +2269,9 @@ class VerticalTrialRunner:
                 now_s=self._clock(),
                 hold_s=self.tof_edge_hold_s,
             )
+            tof_pending = downhill and any(self._tof_counts.get(ch) for ch in active_tof)
+            if target_counts > nominal_counts and tof_pending:
+                edge = "DOWNHILL_TOF_UNVERIFIED"
             if edge:
                 status, reason = "ABORTED", edge
                 fault_sample = {
@@ -2297,7 +2313,19 @@ class VerticalTrialRunner:
                     status, reason = "ABORTED", f"DRIVER_FAULT:m2={d2.fault}"
                     break
 
+            prev_m1, prev_m2 = fwd_m1, fwd_m2
             fwd_m1, fwd_m2, fwd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+            if downhill and remaining <= near_counts:
+                advancing = (
+                    all(d.ack and d.pos is not None and d.fault == 0 for d in (last_drv1, last_drv2))
+                    and fwd_m1 > prev_m1 and fwd_m2 > prev_m2
+                )
+                if target_counts > nominal_counts and not advancing:
+                    status, reason = "ABORTED", "NO_ENCODER_MOTION:downhill_trim"
+                    break
+                if target_counts == nominal_counts and fwd_avg >= nominal_counts and advancing and not tof_pending:
+                    # Freeze the adjusted target once, even if the tracks diverge further.
+                    target_counts += downhill_trim_counts(fwd_m1, fwd_m2, nominal_counts, self.counts_per_meter)
             sample_doc: dict[str, Any] = {
                 "t_s": round(self._clock() - run_t0, 3),
                 "leg_idx": idx,
@@ -2314,11 +2342,13 @@ class VerticalTrialRunner:
                     "m2": [last_drv2.voltage_v, last_drv2.current_ma, last_drv2.speed_erpm, last_drv2.fault],
                 },
                 "fwd_counts": [fwd_m1, fwd_m2, round(fwd_avg, 1)],
-                "target_counts": signed_target,
+                "target_counts": sign_dir * target_counts,
                 "tof_mm": tof_sample,
             }
             if returning:
                 sample_doc["tof1_active"] = rear_active
+            if downhill:
+                sample_doc["downhill_trim_counts"] = target_counts - nominal_counts
             if rear_active:
                 sample_doc["tof_mm"]["tof1"] = rear_mm
                 sample_doc["tof1_mono_s"] = rear_stamp
