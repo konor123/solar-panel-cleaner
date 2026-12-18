@@ -40,7 +40,7 @@
 
 ## 세로(`Y`축) N자 주행 MVP 및 격리 제어 (`:8091`)
 
-- [x] `3 m × 2 m` 세로 N자 6차선 경로 생성기 구현 ([`vertical_route.py`](src/spc_control/spc_control/vertical_route.py), 도크 좌측 이탈 `0.50 m` → 우회전 90° → 세로 왕복 → 도크 앞 정렬 및 직선 후진 복귀)
+- [x] `3 m × 2 m` 세로 N자 6차선 경로 생성기 구현 ([`vertical_route.py`](src/spc_control/spc_control/vertical_route.py), 도크 좌측 이탈 `0.35 m` → 우회전 90° → 세로 왕복 → 도크 앞 정렬 및 직선 후진 복귀)
 - [x] 온보드 독립 주행 실행기 및 1·2차 현장 시험 반영 보정 구현 ([`vertical_runner.py`](src/spc_control/spc_control/vertical_runner.py): 업힐 배율 `0.90`, 다운힐 배율 `0.40`, `X`축 상측 바퀴 1% 차동 기본값 `0.99` + IMU 수평 보정, 저속 주행·회전 스톨 복구 및 직렬 교차 프로세스 락)
 - [x] AI-CR02 ToF 모드·시작·정지 opcode(`0x10`–`0x42`) 확장 ([`ai_cr02.py`](src/spc_hw_bridge/spc_hw_bridge/ai_cr02.py)) 및 부팅·대기 중 ToF 상시 활성화 유지 (`SerialTofKeeper`, 실패 백오프·UART 절단 방지)
 - [x] 온보드 `/userdata/solar_panel_cleaner_ws/trial_routes/` 격리 HTTP 제어 API(`:8091`, [`vertical_api.py`](src/spc_control/spc_control/vertical_api.py)) 배포 및 `spc-vertical-api` 서비스 기동

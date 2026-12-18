@@ -8,6 +8,16 @@ from statistics import median
 from threading import Lock
 
 
+# Docked measurements were 112–113 mm. Allow 5 mm for stopped confirmation.
+DOCK_STOP_MM = 113
+DOCK_RANGE_MIN_MM = 112 - 5
+DOCK_RANGE_MAX_MM = DOCK_STOP_MM + 5
+
+
+def valid_rear_range(mm: object) -> bool:
+    return type(mm) is int and 0 < mm <= 2000
+
+
 @dataclass(frozen=True)
 class DockView:
     stamp: float

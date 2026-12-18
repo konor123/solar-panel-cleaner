@@ -45,9 +45,10 @@ for _candidate in _source_dirs:
         if _cand_str not in sys.path:
             sys.path.insert(0, _cand_str)
 
-from spc_control.dock_return import DockReturnGuide, RearDockFeed, stationary_view
+from spc_control.dock_return import (DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_STOP_MM, DockReturnGuide,
+                                     RearDockFeed, stationary_view, valid_rear_range)
 from spc_control.run_video import RunVideo
-from spc_control.vertical_route import Leg, vertical_route
+from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, vertical_route
 from spc_control.vision_lane import (
     LiveVisionFeed,
     VisionControlDecision,
@@ -72,6 +73,7 @@ try:
         CMD_ROLLER_START,
         CMD_ROLLER_STOP,
         CMD_TOF1_MODE,
+        CMD_TOF1_QUERY,
         CMD_TOF1_START,
         CMD_TOF2_MODE,
         CMD_TOF2_QUERY,
@@ -101,6 +103,7 @@ except ImportError:  # pragma: no cover - flat bundle fallback
         CMD_ROLLER_START,
         CMD_ROLLER_STOP,
         CMD_TOF1_MODE,
+        CMD_TOF1_QUERY,
         CMD_TOF1_START,
         CMD_TOF2_MODE,
         CMD_TOF2_QUERY,
@@ -130,9 +133,10 @@ _RE_VOLT = re.compile(r"V=(-?\d+)V")
 _RE_CURR = re.compile(r"I=(-?\d+)mA")
 _RE_SPD = re.compile(r"Spd=(-?\d+)erpm")
 _RE_FAULT = re.compile(r"Fault:\s*(\d+)")
-_RE_TOF_TEXT = re.compile(r"TOF([234]):\s*(\d+)\s*mm")
+_RE_TOF_TEXT = re.compile(r"TOF([1-4]):\s*(\d+)\s*mm")
 
 _TOF_CMDS = {
+    "tof1": CMD_TOF1_QUERY,
     "tof2": CMD_TOF2_QUERY,
     "tof3": CMD_TOF3_QUERY,
     "tof4": CMD_TOF4_QUERY,
@@ -809,34 +813,43 @@ class AiCr02Controller:
         )
 
     def query_tof(self, ch_name: str, timeout_s: float = 0.22) -> int | None:
-        """Query TOF2 (0x70), TOF3 (0x71), or TOF4 (0x72) distance in mm."""
-        tof_cmd = _TOF_CMDS[ch_name]
+        """Read a distance correlated with the requested MCU channel."""
+        cmd = _TOF_CMDS[ch_name]
         self._drain_into_parser(0.0)
         self._parser.text_lines.clear()
-        self._send(bytes([tof_cmd]), pace_s=0.0)
-        expected_rx = f"cmd=0x{tof_cmd:02x}"
-        expected_ch = ch_name.replace("tof", "")
-        dist_mm: int | None = None
+        self._send(bytes([cmd]), pace_s=0.0)
         ack = False
+        tagged = None
+        other_channel = False
+        distances: set[int] = set()
         deadline = time.monotonic() + timeout_s
         while time.monotonic() < deadline:
-            chunk = self._ser.read(max(1, self._ser.in_waiting))
-            if chunk:
-                frames = self._parser.feed(chunk)
-                for fr in frames:
-                    if len(fr.payload) == 2:
-                        dist_mm = decode_tof_distance_mm(fr.payload)
-                while self._parser.text_lines:
-                    line = self._parser.text_lines.pop(0)
-                    if dist_mm is None:
-                        m = _RE_TOF_TEXT.search(line)
-                        if m and m.group(1) == expected_ch:
-                            dist_mm = int(m.group(2))
-                    if expected_rx in line.lower():
-                        ack = True
-                if dist_mm is not None and ack:
-                    break
-        return dist_mm
+            frames = self._drain_into_parser(.005)
+            distances.update(decode_tof_distance_mm(f.payload) for f in frames if len(f.payload) == 2)
+            for line in self._parser.text_lines:
+                if f"cmd=0x{cmd:02x}" in line.lower():
+                    ack = True
+                match = _RE_TOF_TEXT.search(line)
+                if match and match[1] == ch_name[-1]:
+                    tagged = int(match[2])
+                elif match:
+                    other_channel = True
+                elif f"TOF{ch_name[-1]}: FAIL" in line:
+                    tagged = 0xFFFF
+            self._parser.text_lines.clear()
+            if ch_name != "tof1":
+                # Downward channels also support labelled diagnostics on their own.
+                if tagged is not None:
+                    return tagged
+                if 0xFFFF in distances:
+                    return 0xFFFF
+            if ack and tagged is not None and tagged in distances:
+                return tagged
+        if ch_name != "tof1" and distances:
+            if ack and not other_channel and len(distances) == 1:
+                return distances.pop()
+            return 0xFFFF
+        return None
 
 
 def _compute_fwd_counts(pos1: int, pos1_0: int, pos2: int, pos2_0: int) -> tuple[int, int, float]:
@@ -854,7 +867,7 @@ class VerticalTrialRunner:
         controller: Any,
         imu: Any,
         *,
-        dock_exit_m: float = 0.50,
+        dock_exit_m: float = DEFAULT_DOCK_EXIT_M,
         width_x_m: float = 3.0,
         length_y_m: float = 2.0,
         brush_width_m: float = 0.50,
@@ -984,6 +997,7 @@ class VerticalTrialRunner:
             "drv1": asdict(drv1),
             "drv2": asdict(drv2),
             "tof_mm": tofs,
+            "rear_tof1_mm": self.ctrl.query_tof("tof1", timeout_s=0.4),
             "tof_reinitialized": tof_reinitialized,
         }
 
@@ -1081,6 +1095,12 @@ class VerticalTrialRunner:
         dock_feed = None
         self._dock_guide = None
         self._dock_stats = {"required": guided, "visual_pose_verified": False, "guided_samples": 0}
+        self._dock_stats["tof1_confirmed"] = False
+        departure_mm = pre.get("rear_tof1_mm")
+        self._dock_stop_mm = DOCK_STOP_MM
+        if valid_rear_range(departure_mm) and DOCK_RANGE_MIN_MM <= departure_mm <= DOCK_RANGE_MAX_MM:
+            self._dock_stop_mm = departure_mm
+        self._dock_stats["stop_threshold_mm"] = self._dock_stop_mm
         if guided and self.dock_source is None and record_video:
             try:
                 dock_feed = RearDockFeed()
@@ -1542,7 +1562,6 @@ class VerticalTrialRunner:
         slow_counts = round(0.40 * self.counts_per_meter)
         downhill_slow_counts = round(0.25 * self.counts_per_meter)
         near_counts = round(0.35 * self.counts_per_meter)
-        dock_gap_counts = round(self.dock_exit_m * self.counts_per_meter)
 
         if leg.reverse:
             active_tof: tuple[str, ...] = ("tof4",)
@@ -1580,7 +1599,11 @@ class VerticalTrialRunner:
         if self._active_vision_ctrl is not None:
             self._active_vision_ctrl.reset_leg(leg.action, reverse=leg.reverse)
 
-        dock = self._dock_guide if leg.reverse and leg.action == "reverse_to_dock" else None
+        returning = leg.reverse and leg.action == "reverse_to_dock"
+        dock = self._dock_guide if returning else None
+        saw_clear = False
+        if returning:
+            self._dock_stats["extra_reverse_m"] = self.dock_exit_m
         while True:
             stop_reason = self._check_stop()
             if stop_reason:
@@ -1622,18 +1645,40 @@ class VerticalTrialRunner:
             vis_dec: VisionControlDecision | None = None
             obs_map: dict[str, Any] = {}
             dock_dec = None
+            rear_mm = None
+            if returning:
+                # The extra distance is a limit beyond the old dock origin.
+                remaining_m = remaining / (self.counts_per_meter * scale)
+                to_origin = remaining_m - self.dock_exit_m
+                rear_mm = self.ctrl.query_tof("tof1")
+                rear_stamp = self._clock()
+                self._dock_stats["approach_tof1_mm"] = rear_mm
+                if valid_rear_range(rear_mm):
+                    if rear_mm <= self._dock_stop_mm:
+                        if rear_mm < DOCK_RANGE_MIN_MM or to_origin > .25 or not saw_clear:
+                            status, reason = "ABORTED", "DOCK_REAR_OBSTACLE"
+                        break
+                    if rear_mm > DOCK_RANGE_MAX_MM:
+                        saw_clear = True
+                elif to_origin <= 0:
+                    status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
+                    break
             if dock is not None:
                 view = dock_source.latest()
                 now = self._clock()
-                remaining_m = remaining / self.counts_per_meter
-                dock_dec = dock.update(view, now, remaining_m, t0, snap.yaw_deg)
+                dock_dec = dock.update(view, now, to_origin, t0, snap.yaw_deg)
                 self._dock_stats["last_decision"] = asdict(dock_dec)
                 if dock_dec.fault:
                     status, reason = "ABORTED", dock_dec.fault
                     break
                 if dock_dec.phase == "verify":
-                    break
-            guiding = dock_dec is not None and dock_dec.phase == "guide"
+                    if not valid_rear_range(rear_mm):
+                        status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
+                        break
+                    if dock_dec.span_ratio > 1.05 or rear_mm > DOCK_RANGE_MAX_MM + 25:
+                        status, reason = "ABORTED", "DOCK_RANGE_DISAGREEMENT"
+                        break
+            guiding = dock_dec is not None and dock_dec.phase in ("guide", "verify")
             if not guiding and self._active_vision_ctrl is not None and self._active_vision_source is not None:
                 obs_map = self._active_vision_source.latest_observations()
                 remaining_m = max(0.0, float(remaining) / self.counts_per_meter)
@@ -1691,7 +1736,7 @@ class VerticalTrialRunner:
                 m1_code, m2_code = compute_straight_codes(
                     yaw_err, base_code, reverse=leg.reverse, deadband_deg=deadband
                 )
-            if dock is not None:
+            if returning:
                 stop_reason = self._check_stop()
                 if stop_reason:
                     status, reason = "ABORTED", stop_reason
@@ -1702,39 +1747,37 @@ class VerticalTrialRunner:
             self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
 
             tof_sample: dict[str, int | None] = {}
-            if not leg.reverse or remaining > dock_gap_counts:
-                if leg.reverse:
-                    tof_sample["tof4"] = self.ctrl.query_tof("tof4")
-                elif leg.action == "downhill":
-                    tof_sample["tof4"] = self.ctrl.query_tof("tof4")
-                    if self.side_tof_guard and cycle % 4 == 3:
-                        self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
-                        tof_sample["tof2"] = self.ctrl.query_tof("tof2")
-                        self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
-                        tof_sample["tof3"] = self.ctrl.query_tof("tof3")
-                elif cycle % 3 == 2 and self.side_tof_guard and leg.action != "exit_dock":
+            if leg.reverse:
+                distance = self.ctrl.query_tof("tof4")
+                tof_sample["tof4"] = distance if distance is not None else 0xFFFF
+            elif leg.action == "downhill":
+                tof_sample["tof4"] = self.ctrl.query_tof("tof4")
+                if self.side_tof_guard and cycle % 4 == 3:
+                    self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
                     tof_sample["tof2"] = self.ctrl.query_tof("tof2")
                     self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
                     tof_sample["tof3"] = self.ctrl.query_tof("tof3")
-                else:
-                    tof_sample["tof4"] = self.ctrl.query_tof("tof4")
-
-                for ch, val in tof_sample.items():
-                    if val is not None and val != 0xFFFF:
-                        tof_hist[ch].append(val)
-                edge = tof_edge_triggered(
-                    tof_sample, self.tof_edge_mm, consec, required_consec, active_tof
-                )
-                if edge:
-                    status, reason = "ABORTED", edge
-                    break
+            elif cycle % 3 == 2 and self.side_tof_guard and leg.action != "exit_dock":
+                tof_sample["tof2"] = self.ctrl.query_tof("tof2")
+                self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+                tof_sample["tof3"] = self.ctrl.query_tof("tof3")
             else:
-                consec.clear()
+                tof_sample["tof4"] = self.ctrl.query_tof("tof4")
 
-            if dock is not None or remaining <= near_counts or use_x_diff:
-                # Refresh the normal route command between reads only when dock steering is inactive.
-                d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle, refresh=not guiding)
-                if dock is not None and any(d.pos is None or d.fault is None for d in (d1, d2)):
+            for ch, val in tof_sample.items():
+                if val is not None and val != 0xFFFF:
+                    tof_hist[ch].append(val)
+            edge = tof_edge_triggered(
+                tof_sample, self.tof_edge_mm, consec, required_consec, active_tof
+            )
+            if edge:
+                status, reason = "ABORTED", edge
+                break
+
+            if returning or remaining <= near_counts or use_x_diff:
+                # Each reverse command uses a new rear range measurement.
+                d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle, refresh=not returning)
+                if returning and any(d.pos is None or d.fault is None for d in (d1, d2)):
                     status, reason = "ABORTED", "DOCK_ENCODER_UNAVAILABLE"
                     break
                 last_drv1, last_drv2 = d1, d2
@@ -1783,6 +1826,9 @@ class VerticalTrialRunner:
                 "target_counts": signed_target,
                 "tof_mm": tof_sample,
             }
+            if returning:
+                sample_doc["tof_mm"]["tof1"] = rear_mm
+                sample_doc["tof1_mono_s"] = rear_stamp
             if dock_dec is not None:
                 sample_doc["dock"] = {**asdict(dock_dec), "target_yaw_deg": effective_target_yaw,
                                       "frame_stamp": view.stamp if view is not None else None}
@@ -1809,7 +1855,7 @@ class VerticalTrialRunner:
         if stop_cmd_avg == 0.0:
             _, _, stop_cmd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
 
-        self.ctrl.send_stop(disable=dock is not None)
+        self.ctrl.send_stop(disable=returning)
         self._sleep(self._settle_s)
         d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
         d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
@@ -1820,26 +1866,40 @@ class VerticalTrialRunner:
         fwd_m1_end, fwd_m2_end, fwd_avg_end = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
         coast_counts = sign_dir * (fwd_avg_end - stop_cmd_avg)
 
-        if dock is not None and status == "OK" and any(
+        if returning and status == "OK" and any(
             drv.speed_erpm != 0 or drv.fault != 0 for drv in (d1_end, d2_end)
         ):
             status, reason = "ABORTED", "DOCK_STOP_UNVERIFIED"
+        if returning and status == "OK":
+            readings = []
+            for _ in range(3):
+                reason = self._check_stop()
+                if reason:
+                    status = "ABORTED"
+                    break
+                readings.append(self.ctrl.query_tof("tof1", timeout_s=.4))
+            self._dock_stats["stopped_tof1_mm"] = readings
+            confirmed = saw_clear and len(readings) == 3 and all(
+                valid_rear_range(mm) and DOCK_RANGE_MIN_MM <= mm <= DOCK_RANGE_MAX_MM for mm in readings)
+            self._dock_stats.update(tof1_confirmed=confirmed, completion_basis="tof1" if confirmed else "encoder")
+            if status == "OK" and any(valid_rear_range(mm) and mm < DOCK_RANGE_MIN_MM for mm in readings):
+                status, reason = "ABORTED", "DOCK_REAR_OBSTACLE"
+            elif not confirmed and status == "OK" and sign_dir * stop_cmd_avg < target_counts:
+                status, reason = "ABORTED", "DOCK_REAR_UNCONFIRMED"
         if dock is not None and status == "OK":
             final, fault = stationary_view(dock_source, self._clock, self._sleep, self._check_stop,
                                            expected=dock.reference)
-            encoder_only = fault == "DOCK_FINAL_VIEW_MISSING" and sign_dir * stop_cmd_avg >= target_counts
-            if final is not None or encoder_only:
+            range_or_limit = fault == "DOCK_FINAL_VIEW_MISSING" and (confirmed or sign_dir * stop_cmd_avg >= target_counts)
+            if final is not None or range_or_limit:
                 heading = self.imu.snapshot().yaw_deg
                 if not math.isfinite(heading) or abs(wrap_deg(heading - dock.yaw_deg)) > 2.:
                     fault = "DOCK_FINAL_HEADING"
-                elif encoder_only:
-                    self._dock_stats["completion_basis"] = "encoder"
+                elif range_or_limit:
                     fault = None
             if fault:
                 status, reason = "ABORTED", fault
             elif final is not None:
-                self._dock_stats.update(final_view=asdict(final), visual_pose_verified=True,
-                                        completion_basis="vision")
+                self._dock_stats.update(final_view=asdict(final), visual_pose_verified=True)
         snap_end = self.imu.snapshot()
         tilt_deg = math.degrees(
             math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))
@@ -1988,7 +2048,7 @@ class MockAiCr02Controller:
         self.m2_code = 0
         self.enabled = False
         self.stopped_cleanly = False
-        self.tof_values = {"tof2": 80, "tof3": 120, "tof4": 98}
+        self.tof_values = {"tof1": 600, "tof2": 80, "tof3": 120, "tof4": 98}
         self.enable_tof_calls: list[tuple[int, tuple[str, ...]]] = []
 
     def close(self) -> None:
@@ -2045,14 +2105,14 @@ class MockAiCr02Controller:
         )
 
     def query_tof(self, ch_name: str, timeout_s: float = 0.22) -> int | None:
-        return self.tof_values[ch_name]
+        return self.tof_values.get(ch_name)
 
 
 def build_arg_parser() -> argparse.ArgumentParser:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--check-only", action="store_true", help="Read sensors/drivers only and exit")
     parser.add_argument("--dry-run", action="store_true", help="Simulate full route without hardware")
-    parser.add_argument("--dock-exit-m", type=float, default=0.50)
+    parser.add_argument("--dock-exit-m", type=float, default=DEFAULT_DOCK_EXIT_M)
     parser.add_argument("--width-x-m", type=float, default=3.0)
     parser.add_argument("--length-y-m", type=float, default=2.0)
     parser.add_argument("--brush-width-m", type=float, default=0.50)

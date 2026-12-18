@@ -5,6 +5,9 @@ import json
 import math
 
 
+DEFAULT_DOCK_EXIT_M = 0.35
+
+
 @dataclass(frozen=True)
 class Leg:
     action: str
@@ -28,7 +31,7 @@ def compute_even_lane_count(width_x_m: float, brush_width_m: float = 0.50) -> in
 
 
 def vertical_route(
-    dock_exit_m: float = 0.50,
+    dock_exit_m: float = DEFAULT_DOCK_EXIT_M,
     width_x_m: float = 3.0,
     length_y_m: float = 2.0,
     brush_width_m: float = 0.50,
@@ -78,7 +81,7 @@ def vertical_route(
     # Even lanes finish downhill at (x, 0, -90 deg). Turn right 90 deg and reverse straight to dock.
     route.extend([
         Leg("turn_for_reverse", x, 0.0, 180, turn_deg=-90),
-        Leg("reverse_to_dock", 0.0, 0.0, 180, reverse=True),
+        Leg("reverse_to_dock", dock_exit_m, 0.0, 180, reverse=True),
     ])
     return route
 
@@ -88,8 +91,8 @@ def main():
     parser.add_argument(
         "--dock-exit-m",
         type=float,
-        default=0.50,
-        help="Distance from the dock origin to the first turn (default: 0.50 m)",
+        default=DEFAULT_DOCK_EXIT_M,
+        help="Distance from the dock origin to the first turn (default: 0.35 m)",
     )
     parser.add_argument("--width-x-m", type=float, default=3.0, help="Target cleaning width (default: 3.0 m)")
     parser.add_argument("--length-y-m", type=float, default=2.0, help="Target lane length (default: 2.0 m)")

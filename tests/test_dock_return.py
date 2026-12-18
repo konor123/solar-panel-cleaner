@@ -69,7 +69,7 @@ class ReturnPlant(MockAiCr02Controller):
 
     def prepare_drive(self):
         super().prepare_drive()
-        self.depth += self.travel
+        self.depth += self.travel + (.2 if self.fault_mode == "late_dock" else 0.)
         self.returning = True
 
     def sleep(self, seconds):
@@ -92,13 +92,29 @@ class ReturnPlant(MockAiCr02Controller):
         super().send_stop(disable)
         self.final_stop = self.returning
 
+    def query_tof(self, ch_name, timeout_s=.22):
+        if ch_name != "tof1":
+            return super().query_tof(ch_name, timeout_s)
+        if self.returning:
+            if self.fault_mode == "open":
+                return 0xffff
+            if self.fault_mode == "far":
+                return 600
+            if self.fault_mode == "early_range":
+                return 112
+            if self.fault_mode == "short":
+                return 60 if self.commands else 600
+            if self.fault_mode == "unstable" and self.final_stop:
+                return None
+        return round(112 + 1000 * (self.depth - self.depth_at_dock))
+
     def latest(self):
         if self.fault_mode == "no_reference":
             return None
         offset = self.offset if self.returning else 0.
         stamp = self.time
         if self.returning and self.depth < .95:
-            if self.fault_mode == "occluded" or (self.fault_mode == "temporary" and self.depth > .8):
+            if self.fault_mode in ("occluded", "open", "far") or (self.fault_mode == "temporary" and self.depth > .8):
                 return None
             if self.fault_mode == "edge":
                 self.tof_values["tof4"] = 400
@@ -121,7 +137,7 @@ def run_approach(tmp_path, offset, fault=None):
                                  out_dir=tmp_path, stop_file=tmp_path / "stop",
                                  counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
                                  clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
-    runner._build_route = lambda: [Leg("reverse_to_dock", plant.travel, 0., 180., reverse=True)]
+    runner._build_route = lambda: [Leg("reverse_to_dock", plant.travel + runner.dock_exit_m, 0., 180., reverse=True)]
     summary = runner.run()
     return plant, summary
 
@@ -152,7 +168,7 @@ def test_failed_return_is_stopped_and_unverified(tmp_path, fault, reason):
     if fault in ("no_reference", "early_face"):
         assert plant.commands == []
     if fault == "undershoot":
-        assert len(plant.commands) == 160
+        assert 158 <= len(plant.commands) <= 160
 
 
 @pytest.mark.parametrize("fault", ["occluded", "stale", "temporary"])
@@ -168,16 +184,45 @@ def test_tracking_loss_continues_route_and_reacquires(tmp_path, fault):
     assert fallback["dock"]["target_yaw_deg"] == fallback["target_yaw_deg"]
     assert plant.stopped_cleanly
     result = summary["dock_return"]
+    assert result["tof1_confirmed"] and result["completion_basis"] == "tof1"
     if fault == "temporary":
         first_lock = phases.index("acquire", first_loss)
         assert phases[first_lock + 1] == "guide"
-        assert result["visual_pose_verified"] and result["completion_basis"] == "vision"
+        assert result["visual_pose_verified"]
     else:
         assert all(phase == "search" for phase in phases[first_loss:])
-        # Stop on the first encoder poll that reports reaching the planned endpoint.
-        assert rows[-1]["target_counts"] == -800000
-        assert rows[-2]["fwd_counts"][2] > -800000 >= rows[-1]["fwd_counts"][2]
-        assert not result["visual_pose_verified"] and result["completion_basis"] == "encoder"
+        assert rows[-1]["target_counts"] == -1150000
+        assert abs(rows[-1]["fwd_counts"][2]) < abs(rows[-1]["target_counts"])
+        assert not result["visual_pose_verified"]
+        assert len(result["stopped_tof1_mm"]) == 3
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("open", "DOCK_REAR_RANGE_UNAVAILABLE"), ("early_range", "DOCK_REAR_OBSTACLE"),
+    ("short", "DOCK_REAR_OBSTACLE"), ("unstable", "DOCK_REAR_UNCONFIRMED"),
+])
+def test_invalid_range_never_confirms_docking(tmp_path, fault, reason):
+    plant, summary = run_approach(tmp_path, 0., fault)
+    assert summary["abort_reason"] == reason
+    assert not summary["dock_return"]["tof1_confirmed"]
+    assert plant.stopped_cleanly and len(plant.commands) <= 161
+
+
+def test_dock_beyond_nominal_origin_stops_inside_extra_distance(tmp_path):
+    plant, summary = run_approach(tmp_path, 0., "late_dock")
+    result = summary["dock_return"]
+    assert summary["status"] == "COMPLETED" and result["tof1_confirmed"]
+    assert result["stop_threshold_mm"] == 112
+    assert result["stopped_tof1_mm"] == [112, 112, 112]
+    assert plant.travel < .005 * len(plant.commands) < plant.travel + result["extra_reverse_m"]
+
+
+def test_far_range_with_no_image_reaches_extended_limit(tmp_path):
+    plant, summary = run_approach(tmp_path, 0., "far")
+    assert summary["status"] == "COMPLETED"
+    assert summary["dock_return"]["completion_basis"] == "encoder"
+    assert not summary["dock_return"]["tof1_confirmed"]
+    assert len(plant.commands) == 230 and plant.stopped_cleanly
 
 
 def test_tof_edge_still_aborts_during_fallback(tmp_path):

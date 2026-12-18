@@ -53,7 +53,7 @@ def test_build_plan_segments_tracks_vertical_n_route():
     assert segments[-1]["kind"] == "reverse_to_dock"
     assert segments[-1]["reverse"] is True
     assert segments[-1]["a"]["x"] == -3.0
-    assert segments[-1]["b"]["x"] == 0.0
+    assert segments[-1]["b"]["x"] == 0.50
 
 
 def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
@@ -189,6 +189,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert plan["length_m"] == 2.0
         assert plan["width_m"] == 3.0
         vp = plan["vertical_params"]
+        assert vp["dock_exit_m"] == 0.35
         assert vp["uphill_scale"] == 0.9
         assert vp["downhill_scale"] == 0.4
         assert vp["x_uphill_wheel_ratio"] == 0.988
@@ -266,7 +267,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert live_st["square_job"]["state"] == "RUNNING"
         prog = live_st["square_job"]["progress"]
         assert prog["kind"] == "uphill"
-        assert prog["vertical_pos"]["x_m"] == -0.5
+        assert prog["vertical_pos"]["x_m"] == -0.35
         assert prog["vertical_pos"]["y_m"] == 1.0
         assert prog["vision"] == {
             "cam": "front",
@@ -283,7 +284,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
 
         code, ls = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/live-state")
         assert code == 200
-        assert ls["pose"]["x"] == -0.5 and ls["pose"]["y"] == 1.0
+        assert ls["pose"]["x"] == -0.35 and ls["pose"]["y"] == 1.0
         assert len(ls["points"]) == 1 and ls["points"][0]["seq"] == 1
         code, ls_after = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/live-state?after=1")
         assert code == 200 and ls_after["points"] == []
@@ -340,7 +341,7 @@ def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
             events.append("resume")
 
         def snapshot(self):
-            return {"2": 72, "3": 126, "4": 85}, {"2": 0.4, "3": 0.4, "4": 0.4}
+            return {"1": 113, "2": 72, "3": 126, "4": 85}, dict.fromkeys("1234", 0.4)
 
     class UpstreamHandler(BaseHTTPRequestHandler):
         def log_message(self, *_args: Any) -> None:
@@ -387,6 +388,7 @@ def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
         # 1. Idle status exposes live always-on ToF values & ages
         code, st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/status")
         assert code == 200
+        assert st["rear_tof"] == {"range_mm": 113, "valid": True, "age_sec": 0.4, "clearance_m": None}
         assert st["tof"]["distances_mm"] == {"2": 72, "3": 126, "4": 85}
         assert st["tof"]["channel_ages_sec"] == {"2": 0.4, "3": 0.4, "4": 0.4}
 
@@ -433,7 +435,7 @@ def test_serial_tof_keeper_defaults_cover_mcu_fail_latency():
     assert keeper.poll_interval_s == 2.0
 
 
-@pytest.mark.parametrize("basis,expected_outcome", [("vision", "RETURNED"), ("encoder", "RETURN_UNVERIFIED")])
+@pytest.mark.parametrize("basis,expected_outcome", [("vision", "RETURNED"), ("encoder", "RETURN_UNVERIFIED"), ("tof1", "RETURNED")])
 def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path, basis, expected_outcome):
     class UpstreamHandler(BaseHTTPRequestHandler):
         def log_message(self, *_args: Any) -> None:
@@ -502,7 +504,8 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path, 
         running["flag"] = False
         (job_runs["dir"] / "vertical_20261218T000000Z_summary.json").write_text(
             json.dumps({"status": "COMPLETED", "abort_reason": None,
-                        "dock_return": {"completion_basis": basis, "visual_pose_verified": basis == "vision"}}),
+                        "dock_return": {"completion_basis": basis, "visual_pose_verified": basis == "vision",
+                                        **({"tof1_confirmed": True} if basis == "tof1" else {})}}),
             encoding="utf-8",
         )
 

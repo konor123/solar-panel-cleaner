@@ -29,12 +29,35 @@ from spc_control.vertical_runner import (
     x_leg_uphill_motor,
 )
 from spc_hw_bridge.ai_cr02 import (
+    AiCr02StreamParser,
+    encode_frame,
     CMD_M1_DIR,
     CMD_M1_EN,
     CMD_M1_SPD,
     CMD_M2_DIR,
     CMD_M2_EN,
 )
+
+
+@pytest.mark.parametrize("label,reply_opcode,binary,expected", [
+    ("TOF1: 112 mm", "69", 112, 112),
+    ("TOF1: 113 mm", "69", 113, 113),
+    ("TOF2: 112 mm", "69", 112, None),
+    ("TOF1: 112 mm", "70", 112, None),
+    ("TOF1: 112 mm", "69", 150, None),
+    ("TOF1: FAIL", "69", 65535, 65535),
+])
+def test_rear_range_correlates_opcode_channel_and_binary(label, reply_opcode, binary, expected):
+    ctrl = object.__new__(AiCr02Controller)
+    ctrl._parser = AiCr02StreamParser()
+    replies = []
+    def send(payload, pace_s):
+        assert payload == bytes([0x69])
+        replies.extend([encode_frame(binary.to_bytes(2, "big")),
+                        f"{label}\nRX flag, len=1, cmd=0x{reply_opcode}\n".encode()])
+    ctrl._send = send
+    ctrl._drain_into_parser = lambda wait: ctrl._parser.feed(replies.pop(0)) if replies else []
+    assert ctrl.query_tof("tof1", timeout_s=.01) == expected
 
 
 def _build_imu_packet(tid: int, acc: tuple[int, int, int], gyro: tuple[int, int, int]) -> bytes:
@@ -210,7 +233,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         rows = list(csv.DictReader(f))
     assert len(rows) == 25
     assert rows[0]["action"] == "exit_dock"
-    assert float(rows[0]["cmd_dist_cm"]) == pytest.approx(50.0)
+    assert float(rows[0]["cmd_dist_cm"]) == pytest.approx(35.0)
     assert 0.85 <= float(rows[0]["x_wheel_ratio"]) <= 1.02
     assert rows[1]["action"] == "turn_uphill"
     assert rows[2]["action"] == "uphill"
@@ -224,7 +247,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert float(arc_row["enc_dist_avg_cm"]) < 0.0
     rev_row = rows[-1]
     assert rev_row["action"] == "reverse_to_dock"
-    expected_rev_cm = round((3.0 - summary["reverse_arc_dx_m"]) * 100.0, 1)
+    expected_rev_cm = round((3.20 - summary["reverse_arc_dx_m"]) * 100.0, 1)
     assert float(rev_row["cmd_dist_cm"]) == pytest.approx(expected_rev_cm)
     assert 0.85 <= float(rev_row["x_wheel_ratio"]) <= 1.15
 
@@ -702,7 +725,7 @@ def test_reverse_arc_turn_command_and_credit_clamping(tmp_path):
     assert summary_arc["status"] == "COMPLETED"
     credit_m = summary_arc["reverse_arc_dx_m"]
     assert 0.0 < credit_m <= 0.80
-    assert float(summary_arc["legs"][-1]["cmd_dist_cm"]) == pytest.approx(round((3.0 - credit_m) * 100.0, 1))
+    assert float(summary_arc["legs"][-1]["cmd_dist_cm"]) == pytest.approx(round((3.20 - credit_m) * 100.0, 1))
 
     records = [json.loads(line) for line in open(summary_arc["files"]["jsonl"], encoding="utf-8") if line.strip()]
     arc_recs = [r for r in records if r["action"] == "turn_for_reverse"]
@@ -715,7 +738,7 @@ def test_reverse_arc_turn_command_and_credit_clamping(tmp_path):
     turn_up_recs = [r for r in records if r["action"] == "turn_uphill" and abs(r["target_yaw_deg"] - r["yaw_deg"]) > 10.0]
     assert turn_up_recs and any(r["cmd"] == [0, 13, 1, 14] for r in turn_up_recs)
 
-    # With reverse_arc_turn=False, turn_for_reverse rotates in place and reverse_to_dock remains 300.0 cm
+    # With reverse_arc_turn=False, turn_for_reverse rotates in place and reverse_to_dock remains 320.0 cm
     imu_in_place = MockImuReader()
     ctrl_in_place = MockAiCr02Controller(imu_in_place, counts_per_step=120_000)
     t_ip = [0.0]
@@ -732,7 +755,7 @@ def test_reverse_arc_turn_command_and_credit_clamping(tmp_path):
     summary_ip = runner_ip.run()
     assert summary_ip["status"] == "COMPLETED"
     assert summary_ip["reverse_arc_dx_m"] == 0.0
-    assert float(summary_ip["legs"][-1]["cmd_dist_cm"]) == pytest.approx(300.0)
+    assert float(summary_ip["legs"][-1]["cmd_dist_cm"]) == pytest.approx(320.0)
 
 
 def test_x_1p2_pct_default_and_exit_dock_bonus_preserved(tmp_path):

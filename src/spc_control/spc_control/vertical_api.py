@@ -30,7 +30,8 @@ _HERE = Path(__file__).resolve()
 if str(_HERE.parent.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent.parent))
 
-from spc_control.vertical_route import Leg, compute_even_lane_count, vertical_route
+from spc_control.dock_return import valid_rear_range
+from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, compute_even_lane_count, vertical_route
 from spc_control.vertical_runner import AiCr02Controller, DEFAULT_SERIAL_LOCK_PATH
 
 DEFAULT_RUNNER_PATH = Path("/userdata/solar_panel_cleaner_ws/trial_routes/vertical_runner.py")
@@ -123,7 +124,7 @@ def _strict_bool(value: Any, name: str) -> bool:
 class VerticalDefaults:
     """Default physical calibration and route geometry parameters."""
 
-    dock_exit_m: float = 0.50
+    dock_exit_m: float = DEFAULT_DOCK_EXIT_M
     brush_width_m: float = 0.50
     counts_per_meter: float = 9_000_000.0
     uphill_scale: float = 0.90
@@ -345,8 +346,8 @@ class SerialTofKeeper:
         self.tof_mode = int(tof_mode)
         self.lock_path = lock_path
         self._clock = clock or time.monotonic
-        self._distances: dict[str, int | None] = {"2": None, "3": None, "4": None}
-        self._updated_at: dict[str, float | None] = {"2": None, "3": None, "4": None}
+        self._distances: dict[str, int | None] = dict.fromkeys("1234")
+        self._updated_at: dict[str, float | None] = dict.fromkeys("1234")
         self._enabled_count = 0
         self._paused = False
         self._state_lock = threading.Lock()
@@ -465,6 +466,10 @@ class SerialTofKeeper:
                             self._updated_at[key] = now
                         else:
                             self._distances[key] = None
+                rear = ctrl.query_tof("tof1", timeout_s=0.4)
+                with self._state_lock:
+                    self._distances["1"] = rear if valid_rear_range(rear) else None
+                    self._updated_at["1"] = self._clock()
                 all_ok = all(
                     isinstance(raw.get(ch), int) and raw[ch] != 0xFFFF
                     for ch in ("tof2", "tof3", "tof4")
@@ -994,7 +999,8 @@ class VerticalApiController:
                     state = "COMPLETED"
                     coverage_status = "COMPLETED"
                     dock_result = summary_data.get("dock_return") or {}
-                    outcome = "RETURN_UNVERIFIED" if dock_result.get("completion_basis") == "encoder" else "RETURNED"
+                    verified = dock_result.get("tof1_confirmed", dock_result.get("completion_basis") != "encoder")
+                    outcome = "RETURNED" if verified else "RETURN_UNVERIFIED"
                 elif job.estop_triggered or self._estop_latched:
                     state = "STOPPED_FAULT"
                     error = "ESTOP_LATCHED"
@@ -1037,6 +1043,14 @@ class VerticalApiController:
         else:
             tof_ages = {k: (0.2 if tof[k] is not None else None) for k in ("2", "3", "4")}
 
+            if active and samples:
+                latest = samples[-1]
+                mm = latest.get("tof_mm", {}).get("tof1")
+                stamp = latest.get("tof1_mono_s")
+                if valid_rear_range(mm) and isinstance(stamp, (int, float)):
+                    tof["1"] = mm
+                    tof_ages["1"] = self._clock() - stamp
+
         return {
             "attitude": _sample_attitude(samples[-1], time.monotonic()) if active and samples else None,
             "active": active,
@@ -1077,6 +1091,9 @@ class VerticalApiController:
             plan = snap["plan"]
             tof = snap["tof"]
             ages = snap.get("tof_ages") or {k: (0.2 if tof[k] is not None else None) for k in ("2", "3", "4")}
+            rear_age = ages.get("1")
+            rear = tof.get("1")
+            rear_valid = valid_rear_range(rear) and rear_age is not None and 0 <= rear_age <= 5
             front_edge = "EDGE" if snap["error"] and "TOF_EDGE" in str(snap["error"]) else "OK"
 
             coverage_plan_doc: dict[str, Any] = {}
@@ -1148,13 +1165,13 @@ class VerticalApiController:
                     "encoder_reasons": [],
                 },
                 "tof": {
-                    "distances_mm": tof,
-                    "channel_ages_sec": ages,
+                    "distances_mm": {k: tof.get(k) for k in "234"},
+                    "channel_ages_sec": {k: ages.get(k) for k in "234"},
                 },
                 "rear_tof": {
-                    "range_mm": None,
-                    "valid": False,
-                    "age_sec": None,
+                    "range_mm": rear if rear_valid else None,
+                    "valid": rear_valid,
+                    "age_sec": rear_age,
                     "clearance_m": None,
                 },
                 "fusion": {
