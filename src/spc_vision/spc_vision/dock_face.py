@@ -65,7 +65,20 @@ def _face_at(gray, a, b):
     contacts = min(np.median(patch[70:75, col - 2:col + 3]) for col in (84, 108))
     if surface > 90 or contacts < surface + 27:
         return None
-    corners = np.array([[left, top], [right, top], [right, bottom], [left, bottom]]) @ basis.T + origin
+    outline = [[left, top], [right, top], [96, bottom]]
+    for column, inward in ((left, 1), (right, -1)):
+        corner = origin + basis @ [column, bottom]
+        local_bottom = bottom
+        if corner[1] >= gray.shape[0] - 2:
+            # At close range the wide-angle image bows the bottom edge. Require
+            # a local transition at the affected side instead of clipping the box.
+            centre = column + 7 * inward
+            profile = np.median(patch[:, centre - 4:centre + 5], axis=1)
+            local_bottom = _edge(profile, bottom - 14, bottom + 5, -1)
+            if local_bottom is None:
+                return None
+        outline.append([column, local_bottom])
+    corners = np.array(outline) @ basis.T + origin
     lo = np.floor(corners.min(axis=0)).astype(int)
     hi = np.ceil(corners.max(axis=0)).astype(int)
     if (lo <= 0).any() or (hi >= np.array(gray.shape[::-1]) - 1).any():

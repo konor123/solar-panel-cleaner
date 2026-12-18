@@ -772,7 +772,7 @@ def test_stop_during_camera_start_finalizes_recording_before_summary(tmp_path, m
     stop_file = tmp_path / "stop"
 
     class Camera:
-        def __init__(self, directory, run_id, epoch):
+        def __init__(self, directory, run_id, epoch, *, frame_callback=None):
             assert directory == tmp_path
             self.results = {}
 

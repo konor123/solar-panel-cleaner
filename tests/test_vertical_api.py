@@ -457,6 +457,7 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path):
             json.dumps(
                 {
                     "leg_idx": 24,
+                    "dock": {"phase": "guide", "trim_deg": 1.2},
                     "yaw_deg": 0.5,
                     "target_yaw_deg": 0.0,
                     "fwd_counts": [-27000000, -27000000, -27000000.0],
@@ -493,9 +494,11 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path):
         )
         assert code == 200
 
+        code, st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r3/status")
+        assert code == 200 and st["square_job"]["progress"]["dock_observation"]["phase"] == "guide"
         running["flag"] = False
         (job_runs["dir"] / "vertical_20261218T000000Z_summary.json").write_text(
-            json.dumps({"status": "COMPLETED", "abort_reason": None}),
+            json.dumps({"status": "COMPLETED", "abort_reason": None, "dock_return": {"visual_pose_verified": True}}),
             encoding="utf-8",
         )
 
@@ -506,6 +509,7 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path):
             assert st["square_job"]["state"] == "COMPLETED"
             assert st["square_job"]["result"]["coverage_status"] == "COMPLETED"
             assert st["square_job"]["result"]["outcome"] == "RETURNED"
+            assert st["square_job"]["result"]["dock_return"]["visual_pose_verified"] is True
     finally:
         api.shutdown()
         api.server_close()

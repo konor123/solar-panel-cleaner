@@ -1,0 +1,184 @@
+import json
+import math
+from dataclasses import replace
+
+import numpy as np
+import pytest
+
+from spc_control.dock_return import DockReturnGuide, DockView, RearDockFeed
+from spc_control.vertical_route import Leg
+from spc_control.vertical_runner import MockAiCr02Controller, MockImuReader, VerticalTrialRunner
+
+
+def test_rear_jpeg_and_missing_contact():
+    cv = pytest.importorskip("cv2")
+    feed = RearDockFeed()
+    frame = np.full((250, 360, 3), 160, np.uint8)
+    frame[65:153, 80:281] = 32
+    for x in (164, 197):
+        cv.ellipse(frame, (x, 121), (11, 7), 0, 0, 360, (55, 110, 149), -1)
+    def deliver(side, stamp):
+        ok, jpg = cv.imencode(".jpg", frame)
+        assert ok
+        feed.on_jpeg(side, jpg.tobytes(), stamp)
+    deliver("front", 1)
+    assert feed.latest() is None
+    deliver("rear", 2)
+    assert feed.latest().span == pytest.approx(33/360, abs=.004)
+    frame[110:132, 180:215] = 32
+    deliver("rear", 3)
+    assert feed.latest() is None
+
+
+def test_acquisition_and_observation_time():
+    ref = DockView(0., .55, .68, .12, 0.)
+    guide = DockReturnGuide(ref, 0)
+    sample = DockView(1., .55, .63, .06, 0.)
+    assert guide.update(None, 1., 1.5, 1., 0.).phase == "search"
+    assert guide.update(sample, 1., .8, 1., 0.).phase == "acquire"
+    assert guide.update(sample, 1.05, .8, 1., 0.).phase == "acquire"
+    sample = replace(sample, stamp=1.1)
+    decision = guide.update(sample, 1.1, .8, 1., 0.)
+    assert decision.phase == "guide" and -3 <= decision.trim_deg < 0
+    assert guide.update(sample, 1.5, .7, 1., 0.).fault == "DOCK_VIEW_LOST"
+    assert guide.update(replace(sample, stamp=2.), 1.6, .7, 1., 0.).fault == "DOCK_VIEW_LOST"
+
+
+class ReturnPlant(MockAiCr02Controller):
+    """Pinhole rear camera and differential tracks, sampled by the actual runner."""
+    depth_at_dock = .30
+    travel = .80
+
+    def __init__(self, imu, offset, fault):
+        super().__init__(imu)
+        self.offset = offset
+        self.fault_mode = fault
+        self.time = 0.
+        self.depth = self.depth_at_dock
+        self.returning = False
+        self.commands = []
+        self.final_stop = False
+
+    def prepare_drive(self):
+        super().prepare_drive()
+        self.depth += self.travel
+        self.returning = True
+
+    def sleep(self, seconds):
+        self.time += seconds
+
+    def set_tracks(self, d1, c1, d2, c2):
+        assert d1 == d2 == 0
+        self.commands.append((c1, c2))
+        step = .005
+        # M1 is right; faster reverse on M1 rotates clockwise.
+        self.imu.yaw_deg += .25 * (c2 - c1)
+        yaw = math.radians(self.imu.yaw_deg)
+        self.depth -= step * math.cos(yaw)
+        self.offset += step * math.sin(yaw)
+        self.pos1 -= 5000
+        self.pos2 += 5000
+        self.enabled = True
+
+    def send_stop(self, disable=False):
+        super().send_stop(disable)
+        self.final_stop = self.returning
+
+    def latest(self):
+        if self.fault_mode == "no_reference":
+            return None
+        offset = self.offset if self.returning else 0.
+        stamp = self.time
+        if self.returning and self.depth < .95:
+            if self.fault_mode == "occluded":
+                return None
+            if self.fault_mode == "stale":
+                stamp -= .5
+        if self.final_stop and self.fault_mode == "coast":
+            offset += .035
+        depth = self.depth + (.15 if self.returning and self.fault_mode == "undershoot" else 0.)
+        if self.returning and self.fault_mode == "early_face":
+            depth = self.depth_at_dock
+        return DockView(stamp, .5 + .65 * (offset / depth + math.tan(math.radians(self.imu.yaw_deg))),
+                        .68, .12 * self.depth_at_dock / depth, 0.)
+
+
+def run_approach(tmp_path, offset, fault=None):
+    imu = MockImuReader()
+    plant = ReturnPlant(imu, offset, fault)
+    runner = VerticalTrialRunner(plant, imu, dock_source=plant, vision_lane_mode="off",
+                                 out_dir=tmp_path, stop_file=tmp_path / "stop",
+                                 counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
+                                 clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
+    runner._build_route = lambda: [Leg("reverse_to_dock", plant.travel, 0., 180., reverse=True)]
+    summary = runner.run()
+    return plant, summary
+
+
+@pytest.mark.parametrize("offset", [-.016, .016])
+def test_closed_loop_return_from_both_sides(tmp_path, offset):
+    plant, summary = run_approach(tmp_path, offset)
+    assert summary["status"] == "COMPLETED", summary["abort_reason"]
+    assert summary["dock_return"]["visual_pose_verified"]
+    assert abs(plant.offset) < abs(offset) / 2
+    assert abs(plant.depth - plant.depth_at_dock) < .016
+    assert plant.stopped_cleanly and summary["dock_return"]["guided_samples"] > 5
+    with open(summary["files"]["jsonl"]) as stream:
+        samples = [json.loads(line) for line in stream]
+    first = next(s for s in samples if s["dock"]["phase"] == "guide")
+    assert (first["cmd"][1] - first["cmd"][3]) * offset > 0
+    assert all(abs(s["dock"]["trim_deg"]) <= 3. for s in samples)
+
+
+@pytest.mark.parametrize("fault,reason", [
+    ("no_reference", "DOCK_START_REFERENCE_MISSING"), ("occluded", "DOCK_VIEW_LOST"),
+    ("stale", "DOCK_VIEW_LOST"), ("coast", "DOCK_FINAL_POSE_UNVERIFIED"),
+    ("undershoot", "DOCK_FINAL_POSE_UNVERIFIED"), ("early_face", "DOCK_ENCODER_DISAGREEMENT"),
+])
+def test_failed_return_is_stopped_and_unverified(tmp_path, fault, reason):
+    plant, summary = run_approach(tmp_path, 0., fault)
+    assert summary["status"] == "ABORTED" and summary["abort_reason"] == reason
+    assert not summary["dock_return"]["visual_pose_verified"] and plant.stopped_cleanly
+    if fault in ("no_reference", "early_face"):
+        assert plant.commands == []
+    if fault == "undershoot":
+        assert len(plant.commands) == 160
+
+
+def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch):
+    cv = pytest.importorskip("cv2")
+    image = np.full((250, 360, 3), 160, np.uint8)
+    image[65:153, 80:281] = 32
+    for x in (164, 197):
+        cv.ellipse(image, (x, 121), (11, 7), 0, 0, 360, (55, 110, 149), -1)
+    ok, jpg = cv.imencode(".jpg", image)
+    assert ok
+    payload = jpg.tobytes()
+    callbacks = []
+
+    class Recording:
+        def __init__(self, directory, run_id, epoch, *, frame_callback):
+            callbacks.append(frame_callback)
+            self.results = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    monkeypatch.setattr("spc_control.vertical_runner.RunVideo", Recording)
+    imu = MockImuReader()
+    plant = ReturnPlant(imu, 0., None)
+    def sleep(dt):
+        plant.sleep(dt)
+        callbacks[0]("rear", payload, plant.time)
+
+    runner = VerticalTrialRunner(plant, imu, vision_lane_mode="off", out_dir=tmp_path,
+                                 counts_per_meter=1_000_000, stop_file=tmp_path / "stop",
+                                 clock_fn=lambda: plant.time, sleep_fn=sleep, settle_s=.1)
+    runner._build_route = lambda: [Leg("reverse_to_dock", .8, 0., 180., reverse=True)]
+    result = runner.run(record_video=True)
+    assert "reference" in result["dock_return"]
+    assert result["abort_reason"] == "DOCK_ENCODER_DISAGREEMENT"
+    assert plant.stopped_cleanly and not plant.commands

@@ -31,7 +31,7 @@ def test_transformed_face_geometry(scale, tilt, dx):
 
 
 def test_missing_partial_and_ambiguous():
-    for image in (scene(0), scene(1), scene(body=False), scene()[:, 100:],
+    for image in (scene(0), scene(1), scene(body=False), scene()[:, 100:], scene()[:145],
                   np.tile(scene(), (1, 2, 1)), np.full((80, 120, 3), 255, np.uint8)):
         assert detect_dock_face(image) is None
 

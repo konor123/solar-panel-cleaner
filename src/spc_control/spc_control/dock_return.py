@@ -1,0 +1,144 @@
+"""Visual servo for reversing to a stationary, dock-aligned departure pose."""
+
+from __future__ import annotations
+
+import math
+from dataclasses import dataclass
+from statistics import median
+from threading import Lock
+
+
+@dataclass(frozen=True)
+class DockView:
+    stamp: float
+    u: float       # Contact midpoint, as a fraction of image width and height.
+    v: float
+    span: float    # Horizontal contact separation / image width.
+    roll: float    # Contact line angle in raw image pixels (degrees).
+
+    def fresh(self, now):
+        return (all(map(math.isfinite, (self.stamp, self.u, self.v, self.span, self.roll)))
+                and 0 <= now - self.stamp <= .35 and 0 < self.u < 1 and 0 < self.v < 1
+                and 0 < self.span < 1)
+
+    def matches(self, ref):
+        return (abs(self.span / ref.span - 1) <= .05
+                and abs(self.u - ref.u) <= .10 * ref.span
+                and abs(self.v - ref.v) <= .012
+                and abs(self.roll - ref.roll) <= 3)
+
+
+class RearDockFeed:
+    """Read the latest JPEG only; the recorder's pipe thread never waits for inference."""
+
+    def __init__(self):
+        import cv2
+        from spc_vision.dock_face import detect_dock_face
+        self._cv = cv2
+        self._detect = detect_dock_face
+        self._lock = Lock()
+        self._frame = None
+        self._processed = None
+        self._view = None
+
+    def on_jpeg(self, side, jpeg, stamp):
+        if side == "rear":
+            with self._lock:
+                self._frame = (stamp, jpeg)
+
+    def latest(self):
+        import numpy as np
+        with self._lock:
+            frame = self._frame
+        if frame is None:
+            return None
+        stamp, jpeg = frame
+        if stamp != self._processed:
+            self._processed, self._view = stamp, None
+            if not jpeg:
+                return None
+            try:
+                image = self._cv.imdecode(np.frombuffer(jpeg, np.uint8), self._cv.IMREAD_COLOR)
+            except self._cv.error:
+                return None
+            if image is not None:
+                face = self._detect(image)
+                if face:
+                    h, w = image.shape[:2]
+                    x1, y1 = face.left_contact_px
+                    x2, y2 = face.right_contact_px
+                    self._view = DockView(stamp, (x1+x2)/(2*w), (y1+y2)/(2*h), (x2-x1)/w,
+                                          math.degrees(math.atan2(y2-y1, x2-x1)))
+        return self._view
+
+
+def stationary_view(source, clock, sleep, check_stop, *, expected=None):
+    """Require three different, consistent frames delivered after the robot stopped."""
+    start = clock()
+    samples = []
+    while clock() - start < 1.8:
+        reason = check_stop()
+        if reason:
+            return None, reason
+        sample = source.latest()
+        if (sample is None or not sample.fresh(clock()) or sample.stamp <= start
+                or (expected is not None and not sample.matches(expected))):
+            samples.clear()
+        elif not samples or sample.stamp != samples[-1].stamp:
+            if samples and (sample.stamp < samples[-1].stamp or not sample.matches(samples[0])):
+                samples.clear()
+            samples.append(sample)
+            if len(samples) == 3:
+                return DockView(sample.stamp, *(median(getattr(s, key) for s in samples)
+                                                for key in ("u", "v", "span", "roll"))), None
+        sleep(.025)
+    return None, "DOCK_FINAL_POSE_UNVERIFIED" if expected else "DOCK_START_REFERENCE_MISSING"
+
+
+@dataclass(frozen=True)
+class DockDecision:
+    phase: str
+    trim_deg: float = 0.
+    error_u: float | None = None
+    span_ratio: float | None = None
+    fault: str | None = None
+
+
+class DockReturnGuide:
+    def __init__(self, reference, yaw_deg):
+        self.reference = reference
+        self.yaw_deg = yaw_deg
+        self.last = None
+        self.locked = False
+
+    def update(self, sample, now, remaining_m, since, yaw_deg):
+        if not math.isfinite(yaw_deg):
+            return DockDecision("stop", fault="DOCK_INVALID_HEADING")
+        fresh = sample is not None and sample.fresh(now) and sample.stamp >= since
+        if not fresh:
+            self.last = None
+            if self.locked or remaining_m <= 1.0:
+                return DockDecision("stop", fault="DOCK_VIEW_LOST")
+            return DockDecision("search")
+        if self.last and (sample.stamp < self.last.stamp or not .70 <= sample.span/self.last.span <= 1.35
+                          or abs(sample.u - self.last.u) > .10):
+            return DockDecision("stop", fault="DOCK_VIEW_DISCONTINUITY")
+        if self.last and 0 < sample.stamp - self.last.stamp <= .35:
+            self.locked = True
+        self.last = sample
+        ratio = sample.span / self.reference.span
+        # Perspective scales the fixed lateral camera offset with the contact span.
+        error = sample.u - (.5 + (self.reference.u - .5) * ratio)
+        if ratio >= .97:
+            fault = "DOCK_ENCODER_DISAGREEMENT" if remaining_m > .25 else None
+            return DockDecision("verify", error_u=error, span_ratio=ratio, fault=fault)
+        if not self.locked:
+            return DockDecision("acquire", error_u=error, span_ratio=ratio)
+        if abs(error) > .16:
+            return DockDecision("stop", error_u=error, span_ratio=ratio, fault="DOCK_ALIGNMENT_LIMIT")
+        # In native rear-camera pixels, image right requires clockwise (negative) yaw.
+        # Blend back to departure heading on the last part of the approach.
+        limit = 3. * min(1., (.97 - ratio) / .20)
+        relative_yaw = math.remainder(yaw_deg - self.yaw_deg, 360.)
+        bearing_target = relative_yaw - 150. * error
+        return DockDecision("guide", max(-limit, min(limit, bearing_target)), error, ratio)

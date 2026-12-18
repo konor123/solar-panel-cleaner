@@ -1066,6 +1066,8 @@ class VerticalApiController:
             "session_id": job.request_id,
             "lane_spacing_m": plan.lane_spacing_m,
             "vision": last_vis,
+            "dock_return": summary_data.get("dock_return") if summary_data else None,
+            "dock_observation": samples[-1].get("dock") if active and samples else None,
         }
 
     def coverage_status(self) -> dict[str, Any]:
@@ -1177,10 +1179,12 @@ class VerticalApiController:
                         "lane_length_m": plan.length_m if plan else None,
                         "vertical_pos": snap["pos"],
                         "vision": snap.get("vision"),
+                        "dock_observation": snap.get("dock_observation"),
                     },
                     "result": {
                         "completed_scan_rows": snap["completed_rows"],
                         "scanned_m": snap["scanned_m"],
+                        "dock_return": snap.get("dock_return"),
                         "coverage_status": snap["coverage_status"],
                         "outcome": snap["outcome"],
                     },

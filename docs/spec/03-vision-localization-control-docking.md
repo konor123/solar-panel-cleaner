@@ -236,6 +236,14 @@ PYTHONPATH=src/spc_vision python3 tools/dock_face_replay.py rear.mkv > dock.json
 
 ROS 2에서 `ros2 run spc_vision dock_face`를 실행하면 `/camera/sync/cam2/image_raw`의 `rear_cam` RGB8 영상을 구독한다. 출력은 `/spc/vision/rear/dock_face`의 [DockFaceObservation](../../src/spc_interfaces/msg/DockFaceObservation.msg)이며 입력 영상의 노출 시각을 보존한다. `detected`가 참일 때만 좌표가 유효하다. 거리·차체 정렬과 진입 판정은 별도의 태그·ToF 관측을 사용한다.
 
+#### 자동 경로의 후진 복귀
+
+전체 세로 주행은 출발 전에 도크에 정렬한 상태에서 후방 카메라에 검은 전면과 두 접점이 보여야 한다. 러너는 정지 영상 3장의 접점 중심·간격·기울기 중앙값과 IMU 방위를 그 주행의 복귀 기준으로 저장한다. 기준 확보에 실패하면 구동을 준비하기 전에 중단한다.
+
+마지막 `reverse_to_dock` 구간에서는 녹화 중인 후방 카메라 영상을 사용한다. 도크를 찾기 전에는 경로 방위를 유지하고, 연속 관측 2장이 일치하면 도크 조향으로 전환한다. 접점 중심의 좌우 오차로 목표 방위를 최대 ±3° 보정하며, 도크에 가까워지면 출발 방위로 되돌린다. 남은 엔코더 거리 1 m 안에서는 도크 관측이 필수다. 추적 중 도크가 사라지거나 수신 후 350 ms를 넘긴 영상은 정지 사유다.
+
+접점 간격이 출발 기준의 97%에 도달하거나 엔코더 거리 한도에 닿으면 후진을 정지하고 브레이크를 체결한다. 모터 두 개가 정지를 보고한 뒤 새 영상 3장에서 접점 간격(기준 대비 ±5%), 중심(가로는 기준 접점 간격의 ±10%, 세로는 영상 높이의 ±1.2%), 접점선 기울기(±3°), IMU 방위(±2°)를 확인한다. 판정은 주행 결과의 `dock_return.visual_pose_verified`에 기록한다. 전기적 접촉·충전 개시는 별도 계측 대상이다.
+
 ### 4.2 이중 AprilTag 배치
 
 두 마커 모두 `DICT_APRILTAG_36h11`, `fx = 658.5 px` 기준이다.
