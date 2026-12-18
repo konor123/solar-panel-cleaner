@@ -275,6 +275,8 @@ class SerialTofKeeper:
         serial_port: str = "/dev/ttyS5",
         baud: int = 115200,
         poll_interval_s: float = 2.0,
+        fail_backoff_s: float = 10.0,
+        tof_query_timeout_s: float = 1.25,
         tof_mode: int = 0,
         lock_path: Path | None = DEFAULT_SERIAL_LOCK_PATH,
         clock: Callable[[], float] | None = None,
@@ -282,6 +284,8 @@ class SerialTofKeeper:
         self.serial_port = serial_port
         self.baud = baud
         self.poll_interval_s = max(0.5, float(poll_interval_s))
+        self.fail_backoff_s = max(self.poll_interval_s, float(fail_backoff_s))
+        self.tof_query_timeout_s = max(0.2, float(tof_query_timeout_s))
         self.tof_mode = int(tof_mode)
         self.lock_path = lock_path
         self._clock = clock or time.monotonic
@@ -366,15 +370,16 @@ class SerialTofKeeper:
         except OSError:
             pass
 
-    def _probe_once(self, *, force_enable: bool) -> None:
+    def _probe_once(self, *, force_enable: bool) -> bool:
         with self._io_lock:
             with self._state_lock:
                 if self._paused or self._stop.is_set():
-                    return
+                    return False
             acquired, lock_fd = self._acquire_flock(2.0 if force_enable else 0.0)
             if not acquired:
-                return
+                return False
             ctrl: AiCr02Controller | None = None
+            all_ok = False
             try:
                 ctrl = AiCr02Controller(port=self.serial_port, baud=self.baud, lock_path=None)
                 if force_enable:
@@ -382,13 +387,19 @@ class SerialTofKeeper:
                     self._stop.wait(0.25)
                     with self._state_lock:
                         self._enabled_count += 1
-                raw = {ch: ctrl.query_tof(ch, timeout_s=0.4) for ch in ("tof2", "tof3", "tof4")}
+                raw = {
+                    ch: ctrl.query_tof(ch, timeout_s=self.tof_query_timeout_s)
+                    for ch in ("tof2", "tof3", "tof4")
+                }
                 if not force_enable and any(val is None or val == 0xFFFF for val in raw.values()):
                     ctrl.enable_tofs(mode=self.tof_mode)
                     self._stop.wait(0.25)
                     with self._state_lock:
                         self._enabled_count += 1
-                    raw = {ch: ctrl.query_tof(ch, timeout_s=0.4) for ch in ("tof2", "tof3", "tof4")}
+                    raw = {
+                        ch: ctrl.query_tof(ch, timeout_s=self.tof_query_timeout_s)
+                        for ch in ("tof2", "tof3", "tof4")
+                    }
                 now = self._clock()
                 with self._state_lock:
                     for name, key in (("tof2", "2"), ("tof3", "3"), ("tof4", "4")):
@@ -398,17 +409,26 @@ class SerialTofKeeper:
                             self._updated_at[key] = now
                         else:
                             self._distances[key] = None
+                all_ok = all(
+                    isinstance(raw.get(ch), int) and raw[ch] != 0xFFFF
+                    for ch in ("tof2", "tof3", "tof4")
+                )
             except Exception:
-                pass
+                all_ok = False
             finally:
                 if ctrl is not None:
+                    try:
+                        ctrl.drain(0.05)
+                    except Exception:
+                        pass
                     ctrl.close()
                 self._release_flock(lock_fd)
+            return all_ok
 
     def _run(self) -> None:
-        self._probe_once(force_enable=True)
-        while not self._stop.wait(self.poll_interval_s):
-            self._probe_once(force_enable=False)
+        healthy = self._probe_once(force_enable=True)
+        while not self._stop.wait(self.poll_interval_s if healthy else self.fail_backoff_s):
+            healthy = self._probe_once(force_enable=False)
 
 
 class VerticalApiController:
@@ -605,7 +625,7 @@ class VerticalApiController:
                 self.stop_file.unlink()
 
             if self._tof_keeper is not None:
-                self._tof_keeper.pause_and_wait(timeout_s=3.0)
+                self._tof_keeper.pause_and_wait(timeout_s=8.0)
             try:
                 self._launcher(job_id, plan, run_dir, log_path)
             except Exception as exc:
@@ -1324,6 +1344,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--unit-name", default=DEFAULT_UNIT_NAME)
     parser.add_argument("--serial-port", default="/dev/ttyS5")
     parser.add_argument("--tof-poll-sec", type=float, default=2.0)
+    parser.add_argument("--tof-fail-backoff-sec", type=float, default=10.0)
     parser.add_argument("--tof-mode", type=int, default=0)
     parser.add_argument("--no-tof-keeper", action="store_true")
     return parser
@@ -1336,6 +1357,7 @@ def main(argv: Sequence[str] | None = None) -> int:
         tof_keeper = SerialTofKeeper(
             serial_port=args.serial_port,
             poll_interval_s=args.tof_poll_sec,
+            fail_backoff_s=args.tof_fail_backoff_sec,
             tof_mode=args.tof_mode,
         )
         tof_keeper.start()

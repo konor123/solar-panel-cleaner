@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from spc_control.vertical_api import VerticalApiController, build_plan_segments, make_handler
+from spc_control.vertical_api import SerialTofKeeper, VerticalApiController, build_plan_segments, make_handler
 from spc_control.vertical_route import vertical_route
 
 
@@ -340,3 +340,10 @@ def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
         api.server_close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_serial_tof_keeper_defaults_cover_mcu_fail_latency():
+    keeper = SerialTofKeeper()
+    assert keeper.tof_query_timeout_s >= 1.2
+    assert keeper.fail_backoff_s == 10.0
+    assert keeper.poll_interval_s == 2.0

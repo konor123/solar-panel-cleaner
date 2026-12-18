@@ -7,6 +7,8 @@ import pytest
 
 from spc_control.vertical_route import Leg
 from spc_control.vertical_runner import (
+    CMD_DRIVER_BUS4,
+    DriverStatus,
     Imu760Parser,
     MockAiCr02Controller,
     MockImuReader,
@@ -378,3 +380,38 @@ def test_preflight_reinitializes_tofs_only_when_unavailable(tmp_path):
     assert pre_rec["tof_reinitialized"] is True
     assert ctrl_rec.enable_tof_calls == [(0, ("tof2", "tof3", "tof4", "tof1"))]
     assert pre_rec["tof_mm"] == {"tof2": 72, "tof3": 126, "tof4": 85}
+
+
+def test_preflight_retries_driver_query_after_drain(tmp_path):
+    imu = MockImuReader()
+
+    class FlakyOnceDriverController(MockAiCr02Controller):
+        def __init__(self, imu_ref):
+            super().__init__(imu_ref)
+            self.drains: list[float] = []
+            self.drv1_attempts = 0
+
+        def drain(self, wait_s: float = 0.05) -> None:
+            self.drains.append(wait_s)
+
+        def query_driver(self, bus_cmd: int):
+            if bus_cmd == CMD_DRIVER_BUS4:
+                self.drv1_attempts += 1
+                if self.drv1_attempts == 1:
+                    return DriverStatus(bus_cmd=bus_cmd, pos=None, voltage_v=None, current_ma=None, speed_erpm=None, fault=None, ack=True)
+            return super().query_driver(bus_cmd)
+
+    ctrl = FlakyOnceDriverController(imu)
+    t = [0.0]
+    runner = VerticalTrialRunner(
+        ctrl,
+        imu,
+        out_dir=tmp_path,
+        sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+        clock_fn=lambda: (t.__setitem__(0, t[0] + 0.05) or t[0]),
+        settle_s=0.01,
+    )
+    pre = runner.preflight()
+    assert ctrl.drv1_attempts == 2
+    assert ctrl.drains == [0.05, 0.3]
+    assert pre["drv1"]["fault"] == 0 and pre["drv1"]["voltage_v"] == 24

@@ -545,7 +545,7 @@ class AiCr02Controller:
         baud: int = 115200,
         *,
         lock_path: Path | None = DEFAULT_SERIAL_LOCK_PATH,
-        lock_timeout_s: float = 3.0,
+        lock_timeout_s: float = 10.0,
     ) -> None:
         if serial is None:
             raise RuntimeError("pyserial is required for hardware AI-CR02")
@@ -620,6 +620,11 @@ class AiCr02Controller:
                 break
         return frames
 
+    def drain(self, wait_s: float = 0.05) -> None:
+        """Drain pending serial bytes and discard stale ASCII diagnostic lines."""
+        self._drain_into_parser(wait_s)
+        self._parser.text_lines.clear()
+
     def enable_tofs(
         self,
         mode: int = 0,
@@ -677,7 +682,7 @@ class AiCr02Controller:
         self._send(bytes([CMD_M1_EN, 0x01]))
         self._send(bytes([CMD_M2_EN, 0x01]))
 
-    def query_driver(self, bus_cmd: int, timeout_s: float = 0.28) -> DriverStatus:
+    def query_driver(self, bus_cmd: int, timeout_s: float = 0.45) -> DriverStatus:
         """Query 0x66 (M1 right) or 0x67 (M2 left) and parse ASCII telemetry."""
         self._drain_into_parser(0.0)
         self._parser.text_lines.clear()
@@ -821,15 +826,24 @@ class VerticalTrialRunner:
         if snap.acc_mps2[2] <= 6.0:
             raise RuntimeError(f"unexpected IMU Z gravity: acc={snap.acc_mps2}")
 
-        drv1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
-        drv2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
-        for name, drv in (("DRV1(M1_right)", drv1), ("DRV2(M2_left)", drv2)):
+        if hasattr(self.ctrl, "drain"):
+            self.ctrl.drain(0.05)
+
+        drvs: dict[str, DriverStatus] = {}
+        for bus_cmd, name in ((CMD_DRIVER_BUS4, "DRV1(M1_right)"), (CMD_DRIVER_BUS5, "DRV2(M2_left)")):
+            drv = self.ctrl.query_driver(bus_cmd)
+            if (drv.pos is None or drv.fault is None) and hasattr(self.ctrl, "drain"):
+                self.ctrl.drain(0.3)
+                drv = self.ctrl.query_driver(bus_cmd)
             if drv.pos is None or drv.fault is None:
                 raise RuntimeError(f"{name} did not report Pos/Fault: {drv}")
             if drv.fault != 0:
                 raise RuntimeError(f"{name} fault active: Fault={drv.fault}")
             if drv.voltage_v is not None and drv.voltage_v < 18:
                 raise RuntimeError(f"{name} low voltage: V={drv.voltage_v}V")
+            drvs[name] = drv
+        drv1 = drvs["DRV1(M1_right)"]
+        drv2 = drvs["DRV2(M2_left)"]
 
         tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in ("tof2", "tof3", "tof4")}
         tof_reinitialized = False
@@ -1548,6 +1562,9 @@ class MockAiCr02Controller:
         self.enable_tof_calls: list[tuple[int, tuple[str, ...]]] = []
 
     def close(self) -> None:
+        return
+
+    def drain(self, wait_s: float = 0.05) -> None:
         return
 
     def enable_tofs(
