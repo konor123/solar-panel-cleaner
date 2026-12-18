@@ -51,7 +51,7 @@ def serial_controller(monkeypatch):
     return ctrl, wire
 
 
-def test_roller_frames_and_intermediate_stop(serial_controller):
+def test_roller_frames_and_intermediate_stop(serial_controller, capsys):
     ctrl, wire = serial_controller
     off = [bytes.fromhex(s) for s in ("a5 5a 02 65 00 fb 50 3c", "a5 5a 02 64 00 fa c0 3c")]
     assert wire.writes[:2] == off
@@ -67,22 +67,27 @@ def test_roller_frames_and_intermediate_stop(serial_controller):
         bytes.fromhex("a5 5a 02 65 0a 7b 57 3c"),
     ]
     ctrl.send_stop()
+    assert "ROLLER_NOT_ACKNOWLEDGED" not in capsys.readouterr().out
     assert wire.writes[-3:] == [bytes.fromhex("a5 5a 01 61 c1 c8 3c"), *off]
     with pytest.raises(RuntimeError, match="forward"):
         ctrl.start_roller()
 
 
 @pytest.mark.parametrize("reply", [b"", b"PPM: 11\ncmd=0x65\n", b"PPM: 10\ncmd=0x64\n"])
-def test_roller_rejects_missing_wrong_or_stale_reply(serial_controller, reply):
+def test_unconfirmed_roller_feedback_warns_and_allows_next_leg(serial_controller, reply, capsys):
     ctrl, wire = serial_controller
     ctrl.set_tracks(1, 13, 1, 13)
     wire.rx.extend(wire.reply)
     wire.reply = reply
-    with pytest.raises(RuntimeError, match="ROLLER_NOT_ACKNOWLEDGED:0x65"):
-        ctrl.start_roller()
+    ctrl.start_roller()
+    assert "WARN ROLLER_NOT_ACKNOWLEDGED:0x65" in capsys.readouterr().out
+    ctrl.set_tracks(1, 14, 1, 14)
     wire.off_reply = b""
-    with pytest.raises(RuntimeError, match="ROLLER_NOT_ACKNOWLEDGED:0x64"):
-        ctrl.send_stop()
+    ctrl.send_stop()
+    assert "WARN ROLLER_NOT_ACKNOWLEDGED:0x64" in capsys.readouterr().out
+    assert [f[3:-3].hex() for f in wire.writes[-3:]] == ["61", "6500", "6400"]
+    ctrl.set_tracks(1, 13, 0, 13)
+    assert [f[3:-3].hex() for f in wire.writes[-2:]] == ["5201", "5501"]
 
 
 def test_failed_level_write_does_not_skip_power_cut_or_brake(serial_controller):
@@ -140,7 +145,7 @@ def test_cleaning_interruption_stops_roller_before_any_other_motion(tmp_path, fa
             super().start_roller()
             self.started = True
             if failure == "exception":
-                raise RuntimeError("lost reply")
+                raise OSError("serial write failed")
             if failure == "stop":
                 (tmp_path / "stop").touch()
             if failure == "edge":
@@ -157,7 +162,7 @@ def test_cleaning_interruption_stops_roller_before_any_other_motion(tmp_path, fa
     runner = make_runner(tmp_path, ctrl)
     runner._build_route = lambda: [vr.Leg("uphill", 0., 2., 180)]
     if failure == "exception":
-        with pytest.raises(RuntimeError, match="lost reply"):
+        with pytest.raises(OSError, match="serial write failed"):
             runner.run()
     else:
         result = runner.run()

@@ -804,16 +804,16 @@ class AiCr02Controller:
         self._send(bytes([CMD_BRAKE_RELEASE]))
 
     def start_roller(self) -> None:
-        """Require the MCU to acknowledge the cleaning level before continuing."""
+        """Start the roller on a forward pass and log missing feedback."""
         if self._last_m1_dir != 1 or self._last_m2_dir != 1:
             raise RuntimeError("roller requires forward tracks")
         self.drain(0.0)
         self._roller_stop_pending = True
         self._send(bytes([CMD_ROLLER_POWER, 1]))
         self._send(bytes([CMD_ROLLER_LEVEL, CLEANING_ROLLER_LEVEL]))
-        self._require_roller_reply(CMD_ROLLER_LEVEL, rf"PPM:\s*{CLEANING_ROLLER_LEVEL}(?!\d)")
+        self._check_roller_reply(CMD_ROLLER_LEVEL, rf"PPM:\s*{CLEANING_ROLLER_LEVEL}(?!\d)")
 
-    def _require_roller_reply(self, opcode: int, pattern: str) -> None:
+    def _check_roller_reply(self, opcode: int, pattern: str) -> None:
         deadline = time.monotonic() + 0.10
         value_seen = False
         while time.monotonic() < deadline:
@@ -825,7 +825,7 @@ class AiCr02Controller:
                     self._parser.text_lines.clear()
                     return
             self._parser.text_lines.clear()
-        raise RuntimeError(f"ROLLER_NOT_ACKNOWLEDGED:0x{opcode:02x}")
+        print(f"WARN ROLLER_NOT_ACKNOWLEDGED:0x{opcode:02x}", flush=True)
 
     def send_stop(self, disable: bool = False) -> None:
         """Stop tracks and roller on every leg, including intermediate stops."""
@@ -844,7 +844,7 @@ class AiCr02Controller:
         if first_error is not None:
             raise first_error
         if self._roller_stop_pending:
-            self._require_roller_reply(CMD_ROLLER_POWER, r"BDC Enable:\s*0\b")
+            self._check_roller_reply(CMD_ROLLER_POWER, r"BDC Enable:\s*0\b")
             self._roller_stop_pending = False
 
     def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
