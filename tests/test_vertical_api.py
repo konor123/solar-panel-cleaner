@@ -169,7 +169,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
             assert st["vertical_config"]["downhill_scale"] == 0.50
-            assert st["vertical_config"]["horizontal_scale"] == 0.50
+            assert st["vertical_config"]["horizontal_scale"] == 0.60
             assert st["vertical_config"]["turn_uphill_bias"] is True
             assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
@@ -197,7 +197,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert vp["dock_exit_m"] == 0.35
         assert vp["uphill_scale"] == 0.9
         assert vp["downhill_scale"] == 0.50
-        assert vp["horizontal_scale"] == 0.50
+        assert vp["horizontal_scale"] == 0.60
         assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
         assert vp["x_uphill_yaw_bias_deg"] == 0.0
@@ -224,7 +224,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200
         override = override_res["plan"]["vertical_params"]
         assert override["downhill_scale"] == 0.4
-        assert override["horizontal_scale"] == 0.50
+        assert override["horizontal_scale"] == 0.60
         assert override["reverse_arc_turn"] is False
 
         # 4b. Reject speed codes below MIN_DRIVE_CODE=13 and invalid vision/safety parameters
@@ -284,7 +284,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
         assert live_st["vertical_config"]["downhill_scale"] == 0.50
-        assert live_st["vertical_config"]["horizontal_scale"] == 0.50
+        assert live_st["vertical_config"]["horizontal_scale"] == 0.60
         assert live_st["vertical_config"]["turn_uphill_bias"] is True
         assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"

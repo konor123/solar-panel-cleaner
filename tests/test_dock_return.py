@@ -470,9 +470,9 @@ def test_rear_ranging_only_during_final_metre(tmp_path, fault):
 
     imu = MockImuReader()
     plant = Approach(imu, 0., None)
-    runner = VerticalTrialRunner(plant, imu, dock_source=plant, vision_lane_mode="off",
+    runner = VerticalTrialRunner(plant, imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
                                  out_dir=tmp_path, stop_file=tmp_path / "stop",
-                                 counts_per_meter=2_000_000, x_uphill_wheel_ratio=1.,
+                                 counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
                                  clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
     runner._build_route = lambda: plant.route(runner.dock_exit_m)
     if fault == "exception":
