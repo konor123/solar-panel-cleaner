@@ -168,8 +168,10 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
             assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
+            assert st["vertical_config"]["downhill_scale"] == 0.50
+            assert st["vertical_config"]["horizontal_scale"] == 0.50
             assert st["vertical_config"]["turn_uphill_bias"] is True
-            assert st["vertical_config"]["reverse_arc_turn"] is True
+            assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
             assert st["vertical_config"]["vision_max_trim_deg"] == 2.5
             assert st["vertical_config"]["vision_seam_cooldown_s"] == 1.5
@@ -183,7 +185,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             port,
             "POST",
             "/api/v1/multisensor/area-coverage-v63r2/coverage-plan",
-            {"length_m": 2.0, "width_m": 3.0, "downhill_scale": 0.4},
+            {"length_m": 2.0, "width_m": 3.0},
         )
         assert code == 200
         plan = plan_res["plan"]
@@ -194,12 +196,13 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         vp = plan["vertical_params"]
         assert vp["dock_exit_m"] == 0.35
         assert vp["uphill_scale"] == 0.9
-        assert vp["downhill_scale"] == 0.4
+        assert vp["downhill_scale"] == 0.50
+        assert vp["horizontal_scale"] == 0.50
         assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
         assert vp["x_uphill_yaw_bias_deg"] == 0.0
         assert vp["turn_uphill_bias"] is True
-        assert vp["reverse_arc_turn"] is True
+        assert vp["reverse_arc_turn"] is False
         assert vp["cruise_code"] == 14
         assert vp["slow_code"] == 13
         assert vp["downhill_code"] == 13
@@ -211,6 +214,19 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert vp["safe_stop_align_x"] is True
         assert plan["segments"][-1]["kind"] == "reverse_to_dock"
 
+        # 4a. Explicit calibration overrides remain accepted
+        code, override_res = _http_json(
+            port,
+            "POST",
+            "/api/v1/multisensor/area-coverage-v63r2/coverage-plan",
+            {"length_m": 2.0, "width_m": 3.0, "downhill_scale": 0.4, "reverse_arc_turn": False},
+        )
+        assert code == 200
+        override = override_res["plan"]["vertical_params"]
+        assert override["downhill_scale"] == 0.4
+        assert override["horizontal_scale"] == 0.50
+        assert override["reverse_arc_turn"] is False
+
         # 4b. Reject speed codes below MIN_DRIVE_CODE=13 and invalid vision/safety parameters
         for bad_payload in (
             *({f: 12} for f in ("cruise_code", "slow_code", "downhill_code", "turn_code")),
@@ -220,6 +236,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             {"tof_edge_hold_s": -0.1},
             {"tof_edge_hold_s": 12.0},
             {"safe_stop_align_x": "yes"},
+            {"reverse_arc_turn": True},
         ):
             bad_code, bad_res = _http_json(
                 port,
@@ -266,8 +283,10 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200
         assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
+        assert live_st["vertical_config"]["downhill_scale"] == 0.50
+        assert live_st["vertical_config"]["horizontal_scale"] == 0.50
         assert live_st["vertical_config"]["turn_uphill_bias"] is True
-        assert live_st["vertical_config"]["reverse_arc_turn"] is True
+        assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"
         assert live_st["vertical_config"]["vision_max_trim_deg"] == 2.5
         assert live_st["vertical_config"]["vision_seam_cooldown_s"] == 1.5
@@ -579,7 +598,7 @@ def test_systemd_run_launcher_forwards_vision_flags(monkeypatch, tmp_path: Path)
         exit_dock_uphill_bonus=0.05,
         x_uphill_yaw_bias_deg=0.0,
         turn_uphill_bias=True,
-        reverse_arc_turn=True,
+        reverse_arc_turn=False,
         cruise_code=14,
         slow_code=13,
         downhill_code=13,
@@ -619,6 +638,9 @@ def test_systemd_run_launcher_forwards_vision_flags(monkeypatch, tmp_path: Path)
     ]
     idx_tof = systemd_cmd.index("--tof-edge-hold-s")
     assert systemd_cmd[idx_tof : idx_tof + 2] == ["--tof-edge-hold-s", "2.5"]
+    assert systemd_cmd[systemd_cmd.index("--horizontal-scale") + 1] == "1.0"
+    assert systemd_cmd[systemd_cmd.index("--downhill-scale") + 1] == "0.4"
+    assert "--no-reverse-arc-turn" in systemd_cmd
     assert "--no-safe-stop-align-x" in systemd_cmd
 
     calls.clear()

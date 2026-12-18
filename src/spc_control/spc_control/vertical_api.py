@@ -35,6 +35,8 @@ from spc_control.run_video import CameraPreview
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, compute_even_lane_count, vertical_route
 from spc_control.vertical_runner import (
     AiCr02Controller,
+    DEFAULT_DOWNHILL_SCALE,
+    DEFAULT_HORIZONTAL_SCALE,
     DEFAULT_SERIAL_LOCK_PATH,
     DEFAULT_TOF_EDGE_HOLD_S,
 )
@@ -132,13 +134,13 @@ class VerticalDefaults:
     brush_width_m: float = 0.50
     counts_per_meter: float = 9_000_000.0
     uphill_scale: float = 0.90
-    downhill_scale: float = 0.40
-    horizontal_scale: float = 1.00
+    downhill_scale: float = DEFAULT_DOWNHILL_SCALE
+    horizontal_scale: float = DEFAULT_HORIZONTAL_SCALE
     x_uphill_wheel_ratio: float = 0.988
     exit_dock_uphill_bonus: float = 0.05
     x_uphill_yaw_bias_deg: float = 0.0
     turn_uphill_bias: bool = True
-    reverse_arc_turn: bool = True
+    reverse_arc_turn: bool = False
     cruise_code: int = 14
     slow_code: int = 13
     downhill_code: int = 13
@@ -309,8 +311,7 @@ def _systemd_run_launcher(
     ]
     if not plan.turn_uphill_bias:
         cmd.append("--no-turn-uphill-bias")
-    if not plan.reverse_arc_turn:
-        cmd.append("--no-reverse-arc-turn")
+    cmd.append("--no-reverse-arc-turn")
     if not plan.safe_stop_align_x:
         cmd.append("--no-safe-stop-align-x")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
@@ -559,6 +560,8 @@ class VerticalApiController:
         reverse_arc_turn = _strict_bool(
             body.get("reverse_arc_turn", d.reverse_arc_turn), "reverse_arc_turn"
         )
+        if reverse_arc_turn:
+            raise ValueError("reverse_arc_turn is no longer supported")
         counts_per_meter = _finite_float(
             body.get("counts_per_meter", d.counts_per_meter), "counts_per_meter", 100_000.0, 50_000_000.0
         )
@@ -684,6 +687,7 @@ class VerticalApiController:
                     "dock_exit_m": dock_exit_m,
                     "uphill_scale": uphill_scale,
                     "downhill_scale": downhill_scale,
+                    "horizontal_scale": horizontal_scale,
                     "x_uphill_wheel_ratio": x_ratio,
                     "exit_dock_uphill_bonus": exit_dock_uphill_bonus,
                     "x_uphill_yaw_bias_deg": x_yaw_bias,
@@ -1161,6 +1165,7 @@ class VerticalApiController:
                     "brush_width_m": plan.brush_width_m,
                     "uphill_scale": plan.uphill_scale,
                     "downhill_scale": plan.downhill_scale,
+                    "horizontal_scale": plan.horizontal_scale,
                     "x_uphill_wheel_ratio": plan.x_uphill_wheel_ratio,
                     "exit_dock_uphill_bonus": plan.exit_dock_uphill_bonus,
                     "x_uphill_yaw_bias_deg": plan.x_uphill_yaw_bias_deg,
@@ -1184,6 +1189,7 @@ class VerticalApiController:
                     "brush_width_m": d.brush_width_m,
                     "uphill_scale": d.uphill_scale,
                     "downhill_scale": d.downhill_scale,
+                    "horizontal_scale": d.horizontal_scale,
                     "x_uphill_wheel_ratio": d.x_uphill_wheel_ratio,
                     "exit_dock_uphill_bonus": d.exit_dock_uphill_bonus,
                     "x_uphill_yaw_bias_deg": d.x_uphill_yaw_bias_deg,

@@ -20,8 +20,8 @@ from spc_control.vertical_runner import (
     MockImuReader,
     VerticalTrialRunner,
     choose_safe_stop_x_yaw,
+    build_arg_parser,
     compute_leg_target_counts,
-    compute_reverse_arc_turn_command,
     compute_straight_codes,
     compute_turn_command,
     compute_x_differential_codes,
@@ -214,7 +214,8 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         settle_s=0.05,
     )
     assert runner.uphill_scale == pytest.approx(0.90)
-    assert runner.downhill_scale == pytest.approx(0.40)
+    assert runner.downhill_scale == pytest.approx(0.50)
+    assert runner.horizontal_scale == 0.50
     assert runner.cruise_code == 14
     assert runner.slow_code == 13
     assert runner.downhill_code == 13
@@ -223,13 +224,13 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert runner.exit_dock_uphill_bonus == pytest.approx(0.05)
     assert runner.x_uphill_yaw_bias_deg == pytest.approx(0.0)
     assert runner.turn_uphill_bias is True
-    assert runner.reverse_arc_turn is True
+    assert runner.reverse_arc_turn is False
     assert runner.tof_edge_mm == 175
 
     summary = runner.run()
     assert summary["status"] == "COMPLETED"
     assert summary["legs_completed"] == summary["legs_total"] == 25
-    assert summary["reverse_arc_dx_m"] > 0.0
+    assert summary["reverse_arc_dx_m"] == 0.0
     assert ctrl.stopped_cleanly is True
 
     with open(summary["files"]["legs_csv"], encoding="utf-8") as f:
@@ -243,15 +244,20 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert float(rows[2]["scale_used"]) == pytest.approx(0.9)
     assert float(rows[2]["acc_x_end"]) > 2.5
     assert rows[6]["action"] == "downhill"
-    assert float(rows[6]["scale_used"]) == pytest.approx(0.4)
+    assert float(rows[6]["scale_used"]) == pytest.approx(0.5)
     assert float(rows[6]["acc_x_end"]) < -2.5
-    arc_row = rows[-2]
-    assert arc_row["action"] == "turn_for_reverse"
-    assert float(arc_row["enc_dist_avg_cm"]) < 0.0
+    assert rows[-2]["action"] == "turn_for_reverse"
     rev_row = rows[-1]
     assert rev_row["action"] == "reverse_to_dock"
-    expected_rev_cm = round((3.20 - summary["reverse_arc_dx_m"]) * 100.0, 1)
-    assert float(rev_row["cmd_dist_cm"]) == pytest.approx(expected_rev_cm)
+    assert float(rev_row["cmd_dist_cm"]) == 320.0
+    assert [int(rows[i]["target_counts"]) for i in (0, 2, 4, 6, 24)] == [
+        1_575_000, 16_200_000, 2_250_000, 9_000_000, 14_400_000,
+    ]
+    with open(summary["files"]["jsonl"], encoding="utf-8") as stream:
+        turns = [s for s in map(json.loads, stream) if s["action"] == "turn_for_reverse"]
+    assert turns
+    assert all(s["cmd"][0] != s["cmd"][2] and s["cmd"][1] == s["cmd"][3] for s in turns)
+    assert all("arc_dx_m" not in s for s in turns)
     assert 0.85 <= float(rev_row["x_wheel_ratio"]) <= 1.15
 
 
@@ -706,59 +712,30 @@ def test_turn_uphill_bias_directions_for_all_four_quadrants():
     assert turn_uphill_drive_dir(0.0, 0) is None
 
 
-def test_reverse_arc_turn_command_and_credit_clamping(tmp_path):
-    assert compute_reverse_arc_turn_command(-85.0) == (0, 14, 0, 13)
-    assert compute_reverse_arc_turn_command(5.0) == (0, 13, 0, 14)
-    assert compute_reverse_arc_turn_command(-85.0, outer_code=12, inner_code=11) == (0, 14, 0, 13)
+def test_return_pivot_stops_on_driver_fault(tmp_path):
+    from dataclasses import replace
+    from io import StringIO
 
-    # Default run uses reverse arc on turn_for_reverse and credits +X displacement to reverse_to_dock
-    imu_arc = MockImuReader()
-    ctrl_arc = MockAiCr02Controller(imu_arc, counts_per_step=120_000)
-    t_arc = [0.0]
-    runner_arc = VerticalTrialRunner(
-        ctrl_arc,
-        imu_arc,
-        out_dir=tmp_path / "arc",
-        stop_file=tmp_path / "no_stop",
-        sleep_fn=lambda dt: t_arc.__setitem__(0, t_arc[0] + dt),
-        clock_fn=lambda: (t_arc.__setitem__(0, t_arc[0] + 0.05) or t_arc[0]),
-        settle_s=0.02,
-    )
-    summary_arc = runner_arc.run()
-    assert summary_arc["status"] == "COMPLETED"
-    credit_m = summary_arc["reverse_arc_dx_m"]
-    assert 0.0 < credit_m <= 0.80
-    assert float(summary_arc["legs"][-1]["cmd_dist_cm"]) == pytest.approx(round((3.20 - credit_m) * 100.0, 1))
+    class PivotFault(MockAiCr02Controller):
+        def query_driver(self, bus_cmd, timeout_s=.45):
+            return replace(super().query_driver(bus_cmd, timeout_s), fault=7)
 
-    records = [json.loads(line) for line in open(summary_arc["files"]["jsonl"], encoding="utf-8") if line.strip()]
-    arc_recs = [r for r in records if r["action"] == "turn_for_reverse"]
-    assert arc_recs
-    assert all(r["cmd"][0] == 0 and r["cmd"][2] == 0 for r in arc_recs)
-    assert all(r["cmd"][1] >= MIN_DRIVE_CODE and r["cmd"][3] >= MIN_DRIVE_CODE for r in arc_recs)
-    assert all("arc_dx_m" in r for r in arc_recs)
+    imu = MockImuReader()
+    imu.yaw_deg = 90.
+    ctrl = PivotFault(imu)
+    runner = VerticalTrialRunner(ctrl, imu, stop_file=tmp_path / "stop", sleep_fn=lambda _: None)
+    leg = Leg("turn_for_reverse", -2.85, 0., 180, turn_deg=-90)
+    _, status, reason = runner._execute_turn_leg(23, leg, 0., 0., StringIO())
+    assert (status, reason) == ("ABORTED", "DRIVER_FAULT:m1=7")
+    assert ctrl.m1_code == ctrl.m2_code == 0
 
-    # Also verify non-arc 90-deg turns apply 14/13 +Y bias outside +-10 deg
-    turn_up_recs = [r for r in records if r["action"] == "turn_uphill" and abs(r["target_yaw_deg"] - r["yaw_deg"]) > 10.0]
-    assert turn_up_recs and any(r["cmd"] == [0, 13, 1, 14] for r in turn_up_recs)
 
-    # With reverse_arc_turn=False, turn_for_reverse rotates in place and reverse_to_dock remains 320.0 cm
-    imu_in_place = MockImuReader()
-    ctrl_in_place = MockAiCr02Controller(imu_in_place, counts_per_step=120_000)
-    t_ip = [0.0]
-    runner_ip = VerticalTrialRunner(
-        ctrl_in_place,
-        imu_in_place,
-        reverse_arc_turn=False,
-        out_dir=tmp_path / "inplace",
-        stop_file=tmp_path / "no_stop",
-        sleep_fn=lambda dt: t_ip.__setitem__(0, t_ip[0] + dt),
-        clock_fn=lambda: (t_ip.__setitem__(0, t_ip[0] + 0.05) or t_ip[0]),
-        settle_s=0.02,
-    )
-    summary_ip = runner_ip.run()
-    assert summary_ip["status"] == "COMPLETED"
-    assert summary_ip["reverse_arc_dx_m"] == 0.0
-    assert float(summary_ip["legs"][-1]["cmd_dist_cm"]) == pytest.approx(320.0)
+def test_vertical_cli_defaults_and_no_arc_override():
+    args = build_arg_parser().parse_args([])
+    assert args.downhill_scale == args.horizontal_scale == 0.5
+    imu = MockImuReader()
+    with pytest.raises(ValueError, match="reverse_arc_turn"):
+        VerticalTrialRunner(MockAiCr02Controller(imu), imu, reverse_arc_turn=True)
 
 
 def test_x_1p2_pct_default_and_exit_dock_bonus_preserved(tmp_path):

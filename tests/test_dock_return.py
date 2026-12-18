@@ -232,7 +232,7 @@ class ReturnPlant(MockAiCr02Controller):
 def run_approach(tmp_path, offset, fault=None):
     imu = MockImuReader()
     plant = ReturnPlant(imu, offset, fault)
-    runner = VerticalTrialRunner(plant, imu, dock_source=plant, vision_lane_mode="off",
+    runner = VerticalTrialRunner(plant, imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
                                  out_dir=tmp_path, stop_file=tmp_path / "stop",
                                  counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
                                  clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
@@ -321,7 +321,7 @@ def test_missing_dock_camera_still_completes_route(tmp_path, monkeypatch):
     monkeypatch.setattr("spc_control.vertical_runner.RearDockFeed", fail_feed)
     imu = MockImuReader()
     plant = ReturnPlant(imu, 0., None)
-    runner = VerticalTrialRunner(plant, imu, vision_lane_mode="off", out_dir=tmp_path,
+    runner = VerticalTrialRunner(plant, imu, horizontal_scale=1.0, vision_lane_mode="off", out_dir=tmp_path,
                                  counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
                                  stop_file=tmp_path / "stop", clock_fn=lambda: plant.time,
                                  sleep_fn=plant.sleep, settle_s=.1)
@@ -426,7 +426,7 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, came
         if camera.stats()["received"] and not camera._closed:
             wait_frame(camera, plant.time)
 
-    runner = VerticalTrialRunner(plant, imu, vision_lane_mode="off", out_dir=tmp_path,
+    runner = VerticalTrialRunner(plant, imu, horizontal_scale=1.0, vision_lane_mode="off", out_dir=tmp_path,
                                  counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
                                  stop_file=tmp_path / "stop", clock_fn=lambda: plant.time,
                                  sleep_fn=sleep, settle_s=.1)
@@ -472,7 +472,7 @@ def test_rear_ranging_only_during_final_metre(tmp_path, fault):
     plant = Approach(imu, 0., None)
     runner = VerticalTrialRunner(plant, imu, dock_source=plant, vision_lane_mode="off",
                                  out_dir=tmp_path, stop_file=tmp_path / "stop",
-                                 counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
+                                 counts_per_meter=2_000_000, x_uphill_wheel_ratio=1.,
                                  clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
     runner._build_route = lambda: plant.route(runner.dock_exit_m)
     if fault == "exception":

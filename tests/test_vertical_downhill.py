@@ -47,7 +47,7 @@ class DownhillReplay(vr.MockAiCr02Controller):
 def replay(tmp_path, *samples):
     ctrl = DownhillReplay([(600, 400, 90, True), (650, 500, 90, True), *samples])
     runner = vr.VerticalTrialRunner(
-        ctrl, ctrl.imu, counts_per_meter=1000, stop_file=tmp_path / "stop",
+        ctrl, ctrl.imu, counts_per_meter=1000, downhill_scale=0.40, stop_file=tmp_path / "stop",
         out_dir=tmp_path, sleep_fn=lambda dt: None, clock_fn=lambda: 0.,
     )
     log = io.StringIO()
