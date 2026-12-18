@@ -11,6 +11,7 @@ from spc_control.vertical_runner import (
     CMD_DRIVER_BUS4,
     CMD_DRIVER_BUS5,
     CMD_M2_SPD,
+    DEFAULT_TOF_EDGE_HOLD_S,
     MIN_DRIVE_CODE,
     AiCr02Controller,
     DriverStatus,
@@ -18,11 +19,13 @@ from spc_control.vertical_runner import (
     MockAiCr02Controller,
     MockImuReader,
     VerticalTrialRunner,
+    choose_safe_stop_x_yaw,
     compute_leg_target_counts,
     compute_reverse_arc_turn_command,
     compute_straight_codes,
     compute_turn_command,
     compute_x_differential_codes,
+    should_align_x_on_abort,
     tof_edge_triggered,
     turn_uphill_drive_dir,
     wrap_deg,
@@ -815,3 +818,223 @@ def test_stop_during_camera_start_finalizes_recording_before_summary(tmp_path, m
     assert summary["abort_reason"] == "STOP_FILE_TRIGGERED"
     with open(summary["files"]["summary_json"]) as stream:
         assert json.load(stream)["cameras"]["rear"]["status"] == "partial"
+
+
+def test_tof_edge_triggered_sustained_hold_duration():
+    assert DEFAULT_TOF_EDGE_HOLD_S == pytest.approx(2.0)
+    consec: dict[str, int] = {}
+    edge_since: dict[str, float] = {}
+    # 3 readings within 1.2 s (< 2.0 s) across a brief gap must not trip
+    for t_s in (10.0, 10.6, 11.2):
+        assert (
+            tof_edge_triggered(
+                {"tof4": 0xFFFF}, 175, consec, 3, ("tof4",), first_trigger_s=edge_since, now_s=t_s, hold_s=2.0
+            )
+            is None
+        )
+    # A None timeout preserves streak without tripping
+    assert (
+        tof_edge_triggered(
+            {"tof4": None}, 175, consec, 3, ("tof4",), first_trigger_s=edge_since, now_s=11.5, hold_s=2.0
+        )
+        is None
+    )
+    assert consec["tof4"] == 3
+    # Valid panel reading resets both count and timer
+    assert (
+        tof_edge_triggered(
+            {"tof4": 95}, 175, consec, 3, ("tof4",), first_trigger_s=edge_since, now_s=11.8, hold_s=2.0
+        )
+        is None
+    )
+    assert consec["tof4"] == 0 and "tof4" not in edge_since
+    # Sustained over-threshold readings >= 2.0 s and >= 3 samples trip cleanly
+    for t_s in (12.0, 12.7):
+        assert (
+            tof_edge_triggered(
+                {"tof4": 0xFFFF}, 175, consec, 3, ("tof4",), first_trigger_s=edge_since, now_s=t_s, hold_s=2.0
+            )
+            is None
+        )
+    reason = tof_edge_triggered(
+        {"tof4": 0xFFFF}, 175, consec, 3, ("tof4",), first_trigger_s=edge_since, now_s=14.1, hold_s=2.0
+    )
+    assert reason == "TOF_EDGE:TOF4=65535"
+
+
+def test_choose_safe_stop_x_yaw_directions_and_bias():
+    # Downhill (+90 deg): CW to 0 deg uses reverse uphill bias (dir=0)
+    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF4=400") == (0.0, pytest.approx(-90.0), 0)
+    assert choose_safe_stop_x_yaw(90.0, "STOP_FILE_TRIGGERED") == (0.0, pytest.approx(-90.0), 0)
+    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF2=400") == (0.0, pytest.approx(-90.0), 0)
+    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF3=400") == (180.0, pytest.approx(90.0), 0)
+
+    # Uphill (-90 deg): STOP_FILE uses forward uphill bias, TOF4 uses symmetric pivot
+    assert choose_safe_stop_x_yaw(-90.0, "STOP_FILE_TRIGGERED") == (0.0, pytest.approx(90.0), 1)
+    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF4=65535") == (0.0, pytest.approx(90.0), None)
+    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF2=65535") == (180.0, pytest.approx(-90.0), 1)
+    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF3=65535") == (0.0, pytest.approx(90.0), 1)
+
+    # Already near X axis
+    assert choose_safe_stop_x_yaw(5.0, "TOF_EDGE:TOF4=65535")[0] == 0.0
+    assert abs(choose_safe_stop_x_yaw(-175.0, "STOP_FILE_TRIGGERED")[1]) <= 10.0
+
+
+@pytest.mark.parametrize(
+    "target_leg_idx,mode,expected_prefix",
+    [
+        (2, "tof_edge_high", "TOF_EDGE:TOF4=65535"),
+        (6, "tof_edge_400", "TOF_EDGE:TOF4=400"),
+        (6, "stop_file", "STOP_FILE_TRIGGERED"),
+    ],
+)
+def test_emergency_stop_on_slope_aligns_to_x_before_final_stop(tmp_path, target_leg_idx, mode, expected_prefix):
+    imu = MockImuReader()
+    stop_file = tmp_path / "stop"
+    t = [0.0]
+
+    class SlopeAbortCtrl(MockAiCr02Controller):
+        def __init__(self, imu_ref):
+            super().__init__(imu_ref, counts_per_step=150_000)
+            self.on_target_since: float | None = None
+            self.triggered = False
+
+        def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
+            super().set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+            if not self.triggered and m1_dir == m2_dir:
+                facing_up = abs(wrap_deg(self.imu.yaw_deg + 90.0)) < 15.0
+                facing_dn = abs(wrap_deg(self.imu.yaw_deg - 90.0)) < 15.0
+                matched = (target_leg_idx == 2 and facing_up) or (target_leg_idx == 6 and facing_dn)
+                if matched:
+                    if self.on_target_since is None:
+                        self.on_target_since = t[0]
+                    elif t[0] - self.on_target_since >= 0.2:
+                        self.triggered = True
+                        if mode == "stop_file":
+                            stop_file.write_text("STOP\n", encoding="utf-8")
+                        elif mode == "tof_edge_high":
+                            self.tof_values["tof4"] = 0xFFFF
+                        elif mode == "tof_edge_400":
+                            self.tof_values["tof4"] = 400
+
+    ctrl = SlopeAbortCtrl(imu)
+    runner = VerticalTrialRunner(
+        ctrl,
+        imu,
+        tof_edge_hold_s=2.0,
+        safe_stop_align_x=True,
+        out_dir=tmp_path,
+        stop_file=stop_file,
+        sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+        clock_fn=lambda: (t.__setitem__(0, t[0] + 0.05) or t[0]),
+        settle_s=0.02,
+    )
+    summary = runner.run()
+    assert summary["status"] == "ABORTED"
+    assert str(summary["abort_reason"]).startswith(expected_prefix)
+    assert summary["legs_completed"] == target_leg_idx
+    info = summary["safe_stop_align_x"]
+    assert info["attempted"] is True and info["performed"] is True and info["status"] == "OK"
+    assert abs(wrap_deg(0.0 - imu.yaw_deg)) <= 5.0
+    assert ctrl.stopped_cleanly is True
+
+    with open(summary["files"]["legs_csv"], encoding="utf-8") as f:
+        rows = list(csv.DictReader(f))
+    assert rows[-1]["action"] == "safe_stop_align_x"
+    assert rows[-1]["status"] == "OK"
+
+
+def test_safe_stop_align_skips_unsafe_faults_and_honors_hard_stop(tmp_path):
+    assert should_align_x_on_abort("TOF_EDGE:TOF4=65535") is True
+    assert should_align_x_on_abort("STOP_FILE_TRIGGERED") is True
+    for unsafe in (
+        "DRIVER_FAULT:m1=1",
+        "IMU_TIMEOUT:1.0s",
+        "WRONG_TURN_DIRECTION_GRAVITY:yaw=20",
+        "NO_ENCODER_MOTION:m1=0,m2=0",
+        "DOCK_STOP_UNVERIFIED",
+        "HARD_STOP",
+    ):
+        assert should_align_x_on_abort(unsafe) is False
+
+    # 1. DRIVER_FAULT skips X alignment and stops immediately
+    imu1 = MockImuReader()
+
+    class FaultyCtrl(MockAiCr02Controller):
+        def query_driver(self, bus_cmd: int, timeout_s: float = 0.45) -> DriverStatus:
+            res = super().query_driver(bus_cmd, timeout_s)
+            if abs(wrap_deg(imu1.yaw_deg + 90.0)) < 15.0 and bus_cmd == CMD_DRIVER_BUS4:
+                return DriverStatus(bus_cmd, res.pos, res.voltage_v, res.current_ma, 0, 1, True)
+            return res
+
+    t1 = [0.0]
+    ctrl1 = FaultyCtrl(imu1, counts_per_step=400_000)
+    r1 = VerticalTrialRunner(
+        ctrl1,
+        imu1,
+        out_dir=tmp_path / "r1",
+        stop_file=tmp_path / "no_stop",
+        sleep_fn=lambda dt: t1.__setitem__(0, t1[0] + dt),
+        clock_fn=lambda: (t1.__setitem__(0, t1[0] + 0.05) or t1[0]),
+        settle_s=0.02,
+    )
+    s1 = r1.run()
+    assert s1["abort_reason"] == "DRIVER_FAULT:m1=1"
+    assert s1["safe_stop_align_x"]["performed"] is False
+    assert s1["safe_stop_align_x"]["status"] == "SKIPPED_UNSAFE_REASON"
+    assert ctrl1.stopped_cleanly is True
+
+    # 2. Already X-aligned exit_dock skips pivot
+    imu2 = MockImuReader()
+    stop2 = tmp_path / "stop2"
+
+    class ExitStopCtrl(MockAiCr02Controller):
+        def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
+            super().set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+            stop2.write_text("STOP\n", encoding="utf-8")
+
+    t2 = [0.0]
+    ctrl2 = ExitStopCtrl(imu2, counts_per_step=400_000)
+    r2 = VerticalTrialRunner(
+        ctrl2,
+        imu2,
+        out_dir=tmp_path / "r2",
+        stop_file=stop2,
+        sleep_fn=lambda dt: t2.__setitem__(0, t2[0] + dt),
+        clock_fn=lambda: (t2.__setitem__(0, t2[0] + 0.05) or t2[0]),
+        settle_s=0.02,
+    )
+    s2 = r2.run()
+    assert s2["abort_reason"] == "STOP_FILE_TRIGGERED"
+    assert s2["safe_stop_align_x"]["performed"] is False
+    assert s2["safe_stop_align_x"]["status"] == "ALREADY_ALIGNED_X"
+    assert ctrl2.stopped_cleanly is True
+
+    # 3. HARD_STOP cancels an in-progress safe-stop X pivot immediately
+    imu3 = MockImuReader()
+    stop3 = tmp_path / "stop3"
+
+    class HardStopDuringAlignCtrl(MockAiCr02Controller):
+        def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
+            super().set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+            if m1_dir == m2_dir and abs(wrap_deg(imu3.yaw_deg + 90.0)) < 15.0:
+                stop3.write_text("STOP\n", encoding="utf-8")
+            elif m1_dir != m2_dir and stop3.exists() and "STOP" in stop3.read_text(encoding="utf-8"):
+                stop3.write_text("HARD_STOP\n", encoding="utf-8")
+
+    t3 = [0.0]
+    ctrl3 = HardStopDuringAlignCtrl(imu3, counts_per_step=400_000)
+    r3 = VerticalTrialRunner(
+        ctrl3,
+        imu3,
+        out_dir=tmp_path / "r3",
+        stop_file=stop3,
+        sleep_fn=lambda dt: t3.__setitem__(0, t3[0] + dt),
+        clock_fn=lambda: (t3.__setitem__(0, t3[0] + 0.05) or t3[0]),
+        settle_s=0.02,
+    )
+    s3 = r3.run()
+    assert s3["abort_reason"] == "STOP_FILE_TRIGGERED"
+    assert s3["safe_stop_align_x"]["performed"] is True
+    assert s3["safe_stop_align_x"]["status"] == "HARD_STOP_FILE"
+    assert ctrl3.stopped_cleanly is True

@@ -127,6 +127,10 @@ _FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
+DEFAULT_TOF_EDGE_HOLD_S = 2.0
+SAFE_STOP_X_TOL_DEG = 10.0
+SAFE_STOP_X_DONE_DEG = 5.0
+SAFE_STOP_ALIGN_TIMEOUT_S = 22.0
 
 _RE_POS = re.compile(r"Pos=(-?\d+)")
 _RE_VOLT = re.compile(r"V=(-?\d+)V")
@@ -361,8 +365,12 @@ def tof_edge_triggered(
     consecutive_counts: dict[str, int],
     required_consecutive: int,
     active_channels: Sequence[str] = ("tof2", "tof3", "tof4"),
+    *,
+    first_trigger_s: dict[str, float] | None = None,
+    now_s: float | None = None,
+    hold_s: float = 0.0,
 ) -> str | None:
-    """Update consecutive edge counters and return fault reason if triggered."""
+    """Update consecutive edge counters and return fault reason if sustained."""
     for ch in active_channels:
         if ch not in distances_mm:
             continue
@@ -371,11 +379,64 @@ def tof_edge_triggered(
             continue
         if val == 0xFFFF or val > threshold_mm:
             consecutive_counts[ch] = consecutive_counts.get(ch, 0) + 1
-            if consecutive_counts[ch] >= required_consecutive:
+            elapsed = 0.0
+            if first_trigger_s is not None and now_s is not None:
+                started = first_trigger_s.setdefault(ch, now_s)
+                elapsed = max(0.0, now_s - started)
+            held_long_enough = (
+                hold_s <= 0.0 or first_trigger_s is None or now_s is None or elapsed >= hold_s
+            )
+            if consecutive_counts[ch] >= required_consecutive and held_long_enough:
                 return f"TOF_EDGE:{ch.upper()}={val}"
         else:
             consecutive_counts[ch] = 0
+            if first_trigger_s is not None:
+                first_trigger_s.pop(ch, None)
     return None
+
+
+def should_align_x_on_abort(abort_reason: str | None) -> bool:
+    """Return True when pivoting to horizontal X orientation before locking brakes is safe."""
+    if not abort_reason:
+        return False
+    return not abort_reason.startswith(
+        (
+            "DRIVER_FAULT",
+            "IMU_TIMEOUT",
+            "WRONG_TURN_DIRECTION_GRAVITY",
+            "NO_ENCODER_MOTION",
+            "ENCODER_SIGN_MISMATCH",
+            "DOCK_",
+            "HARD_STOP",
+        )
+    )
+
+
+def choose_safe_stop_x_yaw(
+    current_yaw_deg: float,
+    abort_reason: str | None = None,
+) -> tuple[float, float, int | None]:
+    """Select (target_x_yaw_deg, yaw_err_deg, uphill_bias_dir) to park across the slope."""
+    err_0 = wrap_deg(0.0 - current_yaw_deg)
+    err_180 = wrap_deg(180.0 - current_yaw_deg)
+    if abs(err_0) <= SAFE_STOP_X_TOL_DEG:
+        return 0.0, err_0, None
+    if abs(err_180) <= SAFE_STOP_X_TOL_DEG:
+        return 180.0, err_180, None
+    if 75.0 <= abs(current_yaw_deg) <= 105.0:
+        if abort_reason and abort_reason.startswith("TOF_EDGE:TOF2"):
+            target_yaw = 180.0 if current_yaw_deg < 0.0 else 0.0
+        elif abort_reason and abort_reason.startswith("TOF_EDGE:TOF3"):
+            target_yaw = 0.0 if current_yaw_deg < 0.0 else 180.0
+        else:
+            target_yaw = 0.0
+    else:
+        target_yaw = 0.0 if abs(err_0) <= abs(err_180) else 180.0
+    yaw_err = wrap_deg(target_yaw - current_yaw_deg)
+    uphill_dir = turn_uphill_drive_dir(target_yaw, int(round(yaw_err)))
+    if abort_reason and abort_reason.startswith("TOF_EDGE:TOF4") and current_yaw_deg < 0.0 and uphill_dir == 1:
+        uphill_dir = None
+    return target_yaw, yaw_err, uphill_dir
 
 
 @dataclass(frozen=True)
@@ -885,6 +946,8 @@ class VerticalTrialRunner:
         turn_uphill_bias: bool = True,
         reverse_arc_turn: bool = True,
         tof_edge_mm: int = 175,
+        tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S,
+        safe_stop_align_x: bool = True,
         max_lanes: int | None = None,
         side_tof_guard: bool = True,
         vision_lane_mode: str = "assist",
@@ -911,6 +974,8 @@ class VerticalTrialRunner:
             raise ValueError(f"vision_max_trim_deg must be in [0.0, 5.0], got {vision_max_trim_deg}")
         if not math.isfinite(vision_seam_cooldown_s) or not (0.0 <= vision_seam_cooldown_s <= 10.0):
             raise ValueError(f"vision_seam_cooldown_s must be in [0.0, 10.0], got {vision_seam_cooldown_s}")
+        if not math.isfinite(tof_edge_hold_s) or not (0.0 <= tof_edge_hold_s <= 10.0):
+            raise ValueError(f"tof_edge_hold_s must be in [0.0, 10.0], got {tof_edge_hold_s}")
         self.ctrl = controller
         self.imu = imu
         self.dock_exit_m = dock_exit_m
@@ -931,6 +996,8 @@ class VerticalTrialRunner:
         self.turn_uphill_bias = turn_uphill_bias
         self.reverse_arc_turn = reverse_arc_turn
         self.tof_edge_mm = tof_edge_mm
+        self.tof_edge_hold_s = float(tof_edge_hold_s)
+        self.safe_stop_align_x = bool(safe_stop_align_x)
         self.max_lanes = max_lanes
         self.side_tof_guard = side_tof_guard
         self.vision_lane_mode = vision_lane_mode
@@ -950,6 +1017,10 @@ class VerticalTrialRunner:
         self._clock = clock_fn
         self._settle_s = settle_s
         self._abort_reason: str | None = None
+        self._in_safe_stop_align = False
+        self._safe_stop_align_start_s: float | None = None
+        self._hard_stop_requested = False
+        self._safe_stop_info: dict[str, Any] | None = None
 
     def preflight(self) -> dict[str, Any]:
         """Run stationary sensor & motor-driver verification without commanding motion."""
@@ -1030,16 +1101,190 @@ class VerticalTrialRunner:
             return f"IMU_TIMEOUT:{snap.age_s:.2f}s"
         return None
 
+    def _check_hard_stop(self) -> str | None:
+        if self._hard_stop_requested:
+            return "HARD_STOP_SIGNAL"
+        if self.stop_file.exists():
+            try:
+                if "HARD_STOP" in self.stop_file.read_text(encoding="utf-8", errors="ignore"):
+                    return "HARD_STOP_FILE"
+            except OSError:
+                return "HARD_STOP_FILE"
+        snap = self.imu.snapshot()
+        if snap.age_s > 0.5 or not math.isfinite(snap.yaw_deg):
+            return f"IMU_INVALID:{snap.age_s:.2f}s"
+        return None
+
+    def _align_to_x_for_safe_stop(
+        self,
+        abort_reason: str | None,
+        idx: int,
+        prev_xy: tuple[float, float],
+        run_t0: float,
+        jf: Any,
+    ) -> tuple[dict[str, Any] | None, dict[str, Any]]:
+        if not should_align_x_on_abort(abort_reason):
+            return None, {
+                "attempted": False,
+                "performed": False,
+                "status": "SKIPPED_UNSAFE_REASON",
+                "abort_reason": abort_reason,
+            }
+        hard = self._check_hard_stop()
+        if hard:
+            return None, {
+                "attempted": False,
+                "performed": False,
+                "status": f"SKIPPED_{hard}",
+                "abort_reason": abort_reason,
+            }
+        snap0 = self.imu.snapshot()
+        target_yaw, init_err, uphill_dir = choose_safe_stop_x_yaw(snap0.yaw_deg, abort_reason)
+        if abs(init_err) <= SAFE_STOP_X_TOL_DEG:
+            return None, {
+                "attempted": False,
+                "performed": False,
+                "status": "ALREADY_ALIGNED_X",
+                "start_yaw_deg": round(snap0.yaw_deg, 2),
+                "target_yaw_deg": target_yaw,
+                "abort_reason": abort_reason,
+            }
+
+        t0 = self._clock()
+        self._in_safe_stop_align = True
+        self._safe_stop_align_start_s = t0
+        align_status = "OK"
+        eff_turn_code = max(MIN_DRIVE_CODE, self.turn_code)
+        stall_since: float | None = None
+        uphill_bias = uphill_dir if self.turn_uphill_bias else None
+        try:
+            self.ctrl.prepare_drive()
+            while True:
+                hard = self._check_hard_stop()
+                if hard:
+                    align_status = hard
+                    break
+                now = self._clock()
+                if now - t0 > SAFE_STOP_ALIGN_TIMEOUT_S:
+                    align_status = "SAFE_STOP_ALIGN_TIMEOUT"
+                    break
+                snap = self.imu.snapshot()
+                yaw_err = wrap_deg(target_yaw - snap.yaw_deg)
+                if abs(yaw_err) <= SAFE_STOP_X_DONE_DEG:
+                    align_status = "OK"
+                    break
+                if abs(yaw_err) > abs(init_err) + 25.0:
+                    align_status = "SAFE_STOP_WRONG_TURN_DIRECTION"
+                    break
+                if abs(snap.gyro_z_dps) >= 1.5:
+                    stall_since = None
+                elif eff_turn_code < 15:
+                    if stall_since is None:
+                        stall_since = now
+                    elif now - stall_since >= 1.5:
+                        eff_turn_code += 1
+                        stall_since = None
+                else:
+                    stall_since = None
+                boost_code = clamp_code(eff_turn_code + 1, MIN_DRIVE_CODE, 16)
+                m1_dir, m1_code, m2_dir, m2_code = compute_turn_command(
+                    yaw_err,
+                    turn_code=eff_turn_code,
+                    slow_turn_code=eff_turn_code,
+                    uphill_bias_dir=uphill_bias,
+                    uphill_boost_code=boost_code,
+                )
+                self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+                jf.write(
+                    json.dumps(
+                        {
+                            "t_s": round(now - run_t0, 3),
+                            "leg_idx": idx,
+                            "action": "safe_stop_align_x",
+                            "yaw_deg": round(snap.yaw_deg, 2),
+                            "target_yaw_deg": round(target_yaw, 2),
+                            "acc": [round(v, 3) for v in snap.acc_mps2],
+                            "acc_mono_s": snap.acc_mono_s,
+                            "cmd": [m1_dir, m1_code, m2_dir, m2_code],
+                            "tof_mm": {},
+                        }
+                    )
+                    + "\n"
+                )
+                self._sleep(0.05)
+        finally:
+            self._in_safe_stop_align = False
+            try:
+                self.ctrl.send_stop(disable=True)
+            except Exception as exc:  # pragma: no cover - hardware emergency fallback
+                print(f"WARN safe_stop send_stop failed: {exc}", flush=True)
+
+        self._sleep(self._settle_s)
+        snap_end = self.imu.snapshot()
+        tilt_deg = math.degrees(
+            math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))
+        )
+        synthetic_leg = Leg(
+            "safe_stop_align_x",
+            prev_xy[0],
+            prev_xy[1],
+            wrap_deg(target_yaw + 180.0),
+            turn_deg=int(round(init_err)),
+        )
+        row = self._format_leg_row(
+            idx=idx,
+            leg=synthetic_leg,
+            target_yaw_imu=target_yaw,
+            cmd_dist_cm=0.0,
+            scale_used=1.0,
+            x_wheel_ratio="",
+            target_counts=0,
+            m1_cm=0.0,
+            m2_cm=0.0,
+            avg_cm=0.0,
+            coast_cm=0.0,
+            elapsed_s=self._clock() - t0,
+            yaw_start=snap0.yaw_deg,
+            yaw_end=snap_end.yaw_deg,
+            acc_x=snap_end.acc_mps2[0],
+            tilt_deg=tilt_deg,
+            tof_hist={"tof2": [], "tof3": [], "tof4": []},
+            status=align_status,
+        )
+        info = {
+            "attempted": True,
+            "performed": True,
+            "status": align_status,
+            "abort_reason": abort_reason,
+            "start_yaw_deg": round(snap0.yaw_deg, 2),
+            "target_yaw_deg": target_yaw,
+            "end_yaw_deg": round(snap_end.yaw_deg, 2),
+            "elapsed_s": row["elapsed_s"],
+        }
+        return row, info
+
     def run(self, *, record_video: bool = False) -> dict[str, Any]:
         """Execute pre-flight and the configured vertical route with continuous logging."""
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self._abort_reason = None
+        self._in_safe_stop_align = False
+        self._safe_stop_align_start_s = None
+        self._hard_stop_requested = False
+        self._safe_stop_info = None
         self.out_dir.mkdir(parents=True, exist_ok=True)
         jsonl_path = self.out_dir / f"vertical_{run_id}.jsonl"
         csv_path = self.out_dir / f"vertical_{run_id}_legs.csv"
         summary_path = self.out_dir / f"vertical_{run_id}_summary.json"
 
         def _sig_handler(signum: int, _frame: Any) -> None:
-            self._abort_reason = f"SIGNAL_{signum}"
+            if (
+                self._in_safe_stop_align
+                and self._safe_stop_align_start_s is not None
+                and (self._clock() - self._safe_stop_align_start_s) >= 1.0
+            ):
+                self._hard_stop_requested = True
+            if self._abort_reason is None:
+                self._abort_reason = f"SIGNAL_{signum}"
 
         old_int = signal.getsignal(signal.SIGINT)
         old_term = signal.getsignal(signal.SIGTERM)
@@ -1228,6 +1473,21 @@ class VerticalTrialRunner:
                         overall_status = "ABORTED"
                         abort_reason = reason or status
                         break
+                if overall_status == "ABORTED" and not initial_stop and self.safe_stop_align_x:
+                    align_row, self._safe_stop_info = self._align_to_x_for_safe_stop(
+                        abort_reason, len(leg_rows), prev_xy, run_t0, jf
+                    )
+                    if align_row is not None:
+                        leg_rows.append(align_row)
+                        writer.writerow(align_row)
+                        cf.flush()
+                        jf.flush()
+                        print(
+                            f"LEG {align_row['leg_idx']:02d} safe_stop_align_x  status={align_row['status']} "
+                            f"yaw={align_row['yaw_start_deg']}->{align_row['yaw_end_deg']} "
+                            f"t={align_row['elapsed_s']}s",
+                            flush=True,
+                        )
             finally:
                 if live_feed is not None:
                     self._vision_stats["feed"] = live_feed.stats()
@@ -1267,6 +1527,8 @@ class VerticalTrialRunner:
                 "turn_uphill_bias": self.turn_uphill_bias,
                 "reverse_arc_turn": self.reverse_arc_turn,
                 "tof_edge_mm": self.tof_edge_mm,
+                "tof_edge_hold_s": self.tof_edge_hold_s,
+                "safe_stop_align_x": self.safe_stop_align_x,
                 "max_lanes": self.max_lanes,
                 "vision_lane_mode": self.vision_lane_mode,
                 "vision_max_trim_deg": self.vision_max_trim_deg,
@@ -1274,9 +1536,12 @@ class VerticalTrialRunner:
             },
             "vision_stats": dict(self._vision_stats),
             "dock_return": dict(self._dock_stats),
+            "safe_stop_align_x": self._safe_stop_info,
             "reverse_arc_dx_m": round(reverse_arc_dx_m, 4),
             "preflight": pre,
-            "legs_completed": sum(1 for r in leg_rows if r["status"] == "OK"),
+            "legs_completed": sum(
+                1 for r in leg_rows if r["action"] != "safe_stop_align_x" and r["status"] == "OK"
+            ),
             "legs_total": len(route),
             "legs": leg_rows,
             "files": {
@@ -1304,6 +1569,7 @@ class VerticalTrialRunner:
         yaw_start = snap0.yaw_deg
         tof_hist: dict[str, list[int]] = {"tof2": [], "tof3": [], "tof4": []}
         consec: dict[str, int] = {}
+        edge_since: dict[str, float] = {}
         active_tof: tuple[str, ...] = ("tof4",) if not self.side_tof_guard else ("tof2", "tof3", "tof4")
         # Keep 180-deg turns from chattering across +-180 boundary.
         locked_180_sign: float | None = None
@@ -1416,7 +1682,16 @@ class VerticalTrialRunner:
                 if val is not None and val != 0xFFFF:
                     tof_hist[ch].append(val)
 
-            edge = tof_edge_triggered(tof_sample, self.tof_edge_mm, consec, 2, active_tof)
+            edge = tof_edge_triggered(
+                tof_sample,
+                self.tof_edge_mm,
+                consec,
+                2,
+                active_tof,
+                first_trigger_s=edge_since,
+                now_s=self._clock(),
+                hold_s=self.tof_edge_hold_s,
+            )
             if edge:
                 status, reason = "ABORTED", edge
                 break
@@ -1581,19 +1856,17 @@ class VerticalTrialRunner:
 
         if leg.reverse:
             active_tof: tuple[str, ...] = ("tof4",)
-            required_consec = 3
         elif leg.action == "exit_dock":
             active_tof = ("tof4",)
-            required_consec = 3
         elif self.side_tof_guard:
             active_tof = ("tof2", "tof3", "tof4")
-            required_consec = 2
         else:
             active_tof = ("tof4",)
-            required_consec = 2
+        required_consec = 3
 
         tof_hist: dict[str, list[int]] = {"tof2": [], "tof3": [], "tof4": []}
         consec: dict[str, int] = {}
+        edge_since: dict[str, float] = {}
         status = "OK"
         reason: str | None = None
         cycle = 0
@@ -1777,7 +2050,14 @@ class VerticalTrialRunner:
                 if val is not None and val != 0xFFFF:
                     tof_hist[ch].append(val)
             edge = tof_edge_triggered(
-                tof_sample, self.tof_edge_mm, consec, required_consec, active_tof
+                tof_sample,
+                self.tof_edge_mm,
+                consec,
+                required_consec,
+                active_tof,
+                first_trigger_s=edge_since,
+                now_s=self._clock(),
+                hold_s=self.tof_edge_hold_s,
             )
             if edge:
                 status, reason = "ABORTED", edge
@@ -2154,6 +2434,8 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--no-turn-uphill-bias", action="store_true")
     parser.add_argument("--no-reverse-arc-turn", action="store_true")
     parser.add_argument("--tof-edge-mm", type=int, default=175)
+    parser.add_argument("--tof-edge-hold-s", type=float, default=DEFAULT_TOF_EDGE_HOLD_S)
+    parser.add_argument("--no-safe-stop-align-x", action="store_true")
     parser.add_argument("--max-lanes", type=int, default=None)
     parser.add_argument("--no-side-tof-guard", action="store_true")
     parser.add_argument("--vision-lane-mode", choices=("off", "shadow", "assist"), default="assist")
@@ -2221,6 +2503,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             turn_uphill_bias=not args.no_turn_uphill_bias,
             reverse_arc_turn=not args.no_reverse_arc_turn,
             tof_edge_mm=args.tof_edge_mm,
+            tof_edge_hold_s=args.tof_edge_hold_s,
+            safe_stop_align_x=not args.no_safe_stop_align_x,
             max_lanes=args.max_lanes,
             side_tof_guard=not args.no_side_tof_guard,
             vision_lane_mode=args.vision_lane_mode,

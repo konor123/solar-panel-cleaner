@@ -32,7 +32,11 @@ if str(_HERE.parent.parent) not in sys.path:
 
 from spc_control.dock_return import valid_rear_range
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, compute_even_lane_count, vertical_route
-from spc_control.vertical_runner import AiCr02Controller, DEFAULT_SERIAL_LOCK_PATH
+from spc_control.vertical_runner import (
+    AiCr02Controller,
+    DEFAULT_SERIAL_LOCK_PATH,
+    DEFAULT_TOF_EDGE_HOLD_S,
+)
 
 DEFAULT_RUNNER_PATH = Path("/userdata/solar_panel_cleaner_ws/trial_routes/vertical_runner.py")
 DEFAULT_RUNS_DIR = Path("/userdata/solar_panel_cleaner_ws/trial_routes/runs")
@@ -140,6 +144,8 @@ class VerticalDefaults:
     downhill_code: int = 13
     turn_code: int = 13
     tof_edge_mm: int = 175
+    tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S
+    safe_stop_align_x: bool = True
     vision_lane_mode: str = "assist"
     vision_ref_csv: str = "/userdata/solar_panel_cleaner_ws/trial_routes/vision_ref/grid-points.csv"
     vision_max_trim_deg: float = 2.5
@@ -176,6 +182,8 @@ class StoredPlan:
     route: list[Leg]
     segments: list[dict[str, Any]]
     created_at: float
+    tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S
+    safe_stop_align_x: bool = True
 
 
 @dataclass
@@ -285,6 +293,8 @@ def _systemd_run_launcher(
         str(plan.x_uphill_yaw_bias_deg),
         "--tof-edge-mm",
         str(plan.tof_edge_mm),
+        "--tof-edge-hold-s",
+        str(plan.tof_edge_hold_s),
         "--vision-lane-mode",
         plan.vision_lane_mode,
         "--vision-ref-csv",
@@ -300,6 +310,8 @@ def _systemd_run_launcher(
         cmd.append("--no-turn-uphill-bias")
     if not plan.reverse_arc_turn:
         cmd.append("--no-reverse-arc-turn")
+    if not plan.safe_stop_align_x:
+        cmd.append("--no-safe-stop-align-x")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"systemd-run failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
@@ -321,7 +333,7 @@ def _systemd_unit_active(unit_name: str) -> bool:
 
 
 def _systemd_unit_stopper(unit_name: str) -> None:
-    subprocess.run(["systemctl", "stop", f"{unit_name}.service"], check=False)
+    subprocess.run(["systemctl", "stop", "--no-block", f"{unit_name}.service"], check=False)
 
 
 class SerialTofKeeper:
@@ -567,6 +579,12 @@ class VerticalApiController:
         downhill_code = _finite_int(body.get("downhill_code", d.downhill_code), "downhill_code", 13, 16)
         turn_code = _finite_int(body.get("turn_code", d.turn_code), "turn_code", 13, 16)
         tof_edge_mm = _finite_int(body.get("tof_edge_mm", d.tof_edge_mm), "tof_edge_mm", 80, 600)
+        tof_edge_hold_s = _finite_float(
+            body.get("tof_edge_hold_s", d.tof_edge_hold_s), "tof_edge_hold_s", 0.0, 10.0
+        )
+        safe_stop_align_x = _strict_bool(
+            body.get("safe_stop_align_x", d.safe_stop_align_x), "safe_stop_align_x"
+        )
         vision_lane_mode = body.get("vision_lane_mode", d.vision_lane_mode)
         if not isinstance(vision_lane_mode, str) or vision_lane_mode not in ("off", "shadow", "assist"):
             raise ValueError("vision_lane_mode must be off, shadow, or assist")
@@ -612,6 +630,8 @@ class VerticalApiController:
                 "downhill_code": downhill_code,
                 "turn_code": turn_code,
                 "tof_edge_mm": tof_edge_mm,
+                "tof_edge_hold_s": tof_edge_hold_s,
+                "safe_stop_align_x": safe_stop_align_x,
                 "vision_lane_mode": vision_lane_mode,
                 "vision_ref_csv": vision_ref_csv,
                 "vision_max_trim_deg": vision_max_trim_deg,
@@ -642,6 +662,8 @@ class VerticalApiController:
             downhill_code=downhill_code,
             turn_code=turn_code,
             tof_edge_mm=tof_edge_mm,
+            tof_edge_hold_s=tof_edge_hold_s,
+            safe_stop_align_x=safe_stop_align_x,
             vision_lane_mode=vision_lane_mode,
             vision_ref_csv=vision_ref_csv,
             vision_max_trim_deg=vision_max_trim_deg,
@@ -684,6 +706,8 @@ class VerticalApiController:
                     "downhill_code": downhill_code,
                     "turn_code": turn_code,
                     "tof_edge_mm": tof_edge_mm,
+                    "tof_edge_hold_s": tof_edge_hold_s,
+                    "safe_stop_align_x": safe_stop_align_x,
                     "vision_lane_mode": vision_lane_mode,
                     "vision_max_trim_deg": vision_max_trim_deg,
                     "vision_seam_cooldown_s": vision_seam_cooldown_s,
@@ -784,13 +808,16 @@ class VerticalApiController:
 
     def trigger_estop(self) -> dict[str, Any]:
         with self._lock:
-            self._estop_latched = True
             job = self._current_job
+            already_stopping = self._estop_latched or (
+                job is not None and job.finished_state is None and (job.estop_triggered or job.stop_requested)
+            )
+            self._estop_latched = True
             if job is not None:
                 job.estop_triggered = True
                 job.stop_requested = True
-            self._trigger_stop()
-        return {"ok": True, "estop": True}
+            self._trigger_stop(hard=already_stopping)
+        return {"ok": True, "estop": True, "hard_stop": already_stopping}
 
     def reset_estop(self) -> tuple[int, dict[str, Any]]:
         with self._lock:
@@ -806,9 +833,9 @@ class VerticalApiController:
                 self._current_job.finished_outcome = "STOPPED"
         return 200, {"ok": True, "reset": True}
 
-    def _trigger_stop(self) -> None:
+    def _trigger_stop(self, *, hard: bool = False) -> None:
         self.stop_file.parent.mkdir(parents=True, exist_ok=True)
-        self.stop_file.write_text("STOP\n", encoding="utf-8")
+        self.stop_file.write_text("HARD_STOP\n" if hard else "STOP\n", encoding="utf-8")
         try:
             self._stopper()
         except Exception:
@@ -924,7 +951,27 @@ class VerticalApiController:
             if isinstance(last.get("vis"), dict):
                 last_vis = last["vis"]
             leg_idx = int(last.get("leg_idx", 0))
-            if 0 <= leg_idx < len(plan.route):
+            if last.get("action") == "safe_stop_align_x":
+                cur_kind = "safe_stop_align_x"
+                imu_yaw = float(last.get("yaw_deg", 0.0))
+                target_imu_yaw = float(last.get("target_yaw_deg", 0.0))
+                heading_err = round(math.remainder(target_imu_yaw - imu_yaw, 360.0), 2)
+                yaw_deg = round(math.remainder(imu_yaw + 180.0, 360.0), 2)
+                for prev_s in reversed(samples[:-1]):
+                    p_idx = int(prev_s.get("leg_idx", -1))
+                    if prev_s.get("action") != "safe_stop_align_x" and 0 <= p_idx < len(plan.route):
+                        plg = plan.route[p_idx]
+                        psx, psy = starts[p_idx]
+                        pfwd = prev_s.get("fwd_counts")
+                        ptgt = prev_s.get("target_counts")
+                        if isinstance(pfwd, list) and len(pfwd) >= 3 and isinstance(ptgt, (int, float)) and abs(ptgt) > 0:
+                            pfrac = max(0.0, min(1.0, abs(float(pfwd[2])) / abs(float(ptgt))))
+                            x_m = round(psx + pfrac * (plg.x_m - psx), 4)
+                            y_m = round(psy + pfrac * (plg.y_m - psy), 4)
+                        else:
+                            x_m, y_m = round(psx, 4), round(psy, 4)
+                        break
+            elif 0 <= leg_idx < len(plan.route):
                 leg = plan.route[leg_idx]
                 px, py = starts[leg_idx]
                 cur_kind = leg.action
@@ -960,7 +1007,7 @@ class VerticalApiController:
         for raw_idx in range(0, len(samples), stride):
             s = samples[raw_idx]
             li = int(s.get("leg_idx", 0))
-            if not (0 <= li < len(plan.route)):
+            if s.get("action") == "safe_stop_align_x" or not (0 <= li < len(plan.route)):
                 continue
             lg = plan.route[li]
             sx, sy = starts[li]
@@ -1082,6 +1129,7 @@ class VerticalApiController:
             "lane_spacing_m": plan.lane_spacing_m,
             "vision": last_vis,
             "dock_return": summary_data.get("dock_return") if summary_data else None,
+            "safe_stop_align_x": summary_data.get("safe_stop_align_x") if summary_data else None,
             "dock_observation": samples[-1].get("dock") if active and samples else None,
         }
 
@@ -1122,6 +1170,8 @@ class VerticalApiController:
                     "downhill_code": plan.downhill_code,
                     "turn_code": plan.turn_code,
                     "tof_edge_mm": plan.tof_edge_mm,
+                    "tof_edge_hold_s": plan.tof_edge_hold_s,
+                    "safe_stop_align_x": plan.safe_stop_align_x,
                     "vision_lane_mode": plan.vision_lane_mode,
                     "vision_max_trim_deg": plan.vision_max_trim_deg,
                     "vision_seam_cooldown_s": plan.vision_seam_cooldown_s,
@@ -1143,6 +1193,8 @@ class VerticalApiController:
                     "downhill_code": d.downhill_code,
                     "turn_code": d.turn_code,
                     "tof_edge_mm": d.tof_edge_mm,
+                    "tof_edge_hold_s": d.tof_edge_hold_s,
+                    "safe_stop_align_x": d.safe_stop_align_x,
                     "vision_lane_mode": d.vision_lane_mode,
                     "vision_max_trim_deg": d.vision_max_trim_deg,
                     "vision_seam_cooldown_s": d.vision_seam_cooldown_s,
@@ -1203,6 +1255,7 @@ class VerticalApiController:
                         "completed_scan_rows": snap["completed_rows"],
                         "scanned_m": snap["scanned_m"],
                         "dock_return": snap.get("dock_return"),
+                        "safe_stop_align_x": snap.get("safe_stop_align_x"),
                         "coverage_status": snap["coverage_status"],
                         "outcome": snap["outcome"],
                     },

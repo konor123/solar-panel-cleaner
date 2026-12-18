@@ -13,6 +13,7 @@ from spc_control.vertical_api import (
     StoredPlan,
     _sample_attitude,
     _systemd_run_launcher,
+    _systemd_unit_stopper,
     SerialTofKeeper,
     VerticalApiController,
     build_plan_segments,
@@ -172,6 +173,8 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
             assert st["vertical_config"]["vision_max_trim_deg"] == 2.5
             assert st["vertical_config"]["vision_seam_cooldown_s"] == 1.5
+            assert st["vertical_config"]["tof_edge_hold_s"] == 2.0
+            assert st["vertical_config"]["safe_stop_align_x"] is True
             assert st["square_job"]["active"] is False
             assert st["square_job"]["state"] == "IDLE"
 
@@ -204,14 +207,19 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert vp["vision_lane_mode"] == "assist"
         assert vp["vision_max_trim_deg"] == 2.5
         assert vp["vision_seam_cooldown_s"] == 1.5
+        assert vp["tof_edge_hold_s"] == 2.0
+        assert vp["safe_stop_align_x"] is True
         assert plan["segments"][-1]["kind"] == "reverse_to_dock"
 
-        # 4b. Reject speed codes below MIN_DRIVE_CODE=13 and invalid vision parameters
+        # 4b. Reject speed codes below MIN_DRIVE_CODE=13 and invalid vision/safety parameters
         for bad_payload in (
             *({f: 12} for f in ("cruise_code", "slow_code", "downhill_code", "turn_code")),
             {"vision_lane_mode": "invalid_mode"},
             {"vision_max_trim_deg": 6.0},
             {"vision_seam_cooldown_s": -0.5},
+            {"tof_edge_hold_s": -0.1},
+            {"tof_edge_hold_s": 12.0},
+            {"safe_stop_align_x": "yes"},
         ):
             bad_code, bad_res = _http_json(
                 port,
@@ -301,9 +309,13 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200 and after_st["square_job"]["active"] is False
         assert after_st["square_job"]["state"] == "STOPPED"
 
-        # 8. E-Stop latches and Reset clears cleanly
+        # 8. E-Stop latches (first writes STOP, second writes HARD_STOP) and Reset clears cleanly
         code, estop = _http_json(port, "POST", "/api/v1/safety/estop", {})
-        assert code == 200 and estop["ok"] is True
+        assert code == 200 and estop["ok"] is True and estop["hard_stop"] is False
+        assert (tmp_path / "stop_flag").read_text(encoding="utf-8") == "STOP\n"
+        code, estop2 = _http_json(port, "POST", "/api/v1/safety/estop", {})
+        assert code == 200 and estop2["ok"] is True and estop2["hard_stop"] is True
+        assert (tmp_path / "stop_flag").read_text(encoding="utf-8") == "HARD_STOP\n"
         code, etel = _http_json(port, "GET", "/api/v1/device/telemetry")
         assert etel["telemetry"]["safety"]["state"] == "ESTOP"
 
@@ -567,6 +579,8 @@ def test_systemd_run_launcher_forwards_vision_flags(monkeypatch, tmp_path: Path)
         route=[],
         segments=[],
         created_at=1.0,
+        tof_edge_hold_s=2.5,
+        safe_stop_align_x=False,
     )
     _systemd_run_launcher(
         "job-1",
@@ -589,3 +603,76 @@ def test_systemd_run_launcher_forwards_vision_flags(monkeypatch, tmp_path: Path)
         "--vision-seam-cooldown-s",
         "2.0",
     ]
+    idx_tof = systemd_cmd.index("--tof-edge-hold-s")
+    assert systemd_cmd[idx_tof : idx_tof + 2] == ["--tof-edge-hold-s", "2.5"]
+    assert "--no-safe-stop-align-x" in systemd_cmd
+
+    calls.clear()
+    _systemd_unit_stopper("spc-vertical-job")
+    assert calls == [["systemctl", "stop", "--no-block", "spc-vertical-job.service"]]
+
+
+def test_vertical_api_safe_stop_align_x_progress_and_summary(tmp_path: Path):
+    def launcher(_job_id: str, _plan: Any, run_dir: Path, _log: Path) -> None:
+        (run_dir / "vertical_20261218T020000Z.jsonl").write_text(
+            "\n".join(
+                [
+                    json.dumps(
+                        {
+                            "t_s": 50.0,
+                            "leg_idx": 10,
+                            "action": "uphill",
+                            "yaw_deg": -89.0,
+                            "target_yaw_deg": -90.0,
+                            "fwd_counts": [3_240_000, 3_240_000, 3_240_000.0],
+                            "target_counts": 16_200_000,
+                            "tof_mm": {"tof4": 65535},
+                        }
+                    ),
+                    json.dumps(
+                        {
+                            "t_s": 55.0,
+                            "leg_idx": 11,
+                            "action": "safe_stop_align_x",
+                            "yaw_deg": -12.0,
+                            "target_yaw_deg": 0.0,
+                            "tof_mm": {},
+                        }
+                    ),
+                ]
+            )
+            + "\n",
+            encoding="utf-8",
+        )
+        (run_dir / "vertical_20261218T020000Z_summary.json").write_text(
+            json.dumps(
+                {
+                    "status": "ABORTED",
+                    "abort_reason": "TOF_EDGE:TOF4=65535",
+                    "safe_stop_align_x": {"attempted": True, "performed": True, "status": "OK", "end_yaw_deg": -3.1},
+                }
+            ),
+            encoding="utf-8",
+        )
+
+    ctrl = VerticalApiController(
+        board_id="aio3576q-test",
+        runs_dir=tmp_path / "runs",
+        stop_file=tmp_path / "stop_flag",
+        launcher=launcher,
+        is_unit_active=lambda: False,
+        stopper=lambda: None,
+    )
+    plan_res = ctrl.create_plan({"length_m": 2.0, "width_m": 3.0})
+    code, _ = ctrl.start_job({"plan_id": plan_res["plan"]["plan_id"], "request_id": "abcd" * 8})
+    assert code == 200
+    st = ctrl.coverage_status()
+    assert st["square_job"]["progress"]["kind"] == "STOPPED_FAULT"
+    assert st["square_job"]["progress"]["vertical_pos"]["x_m"] == -1.35
+    assert st["square_job"]["progress"]["vertical_pos"]["y_m"] == pytest.approx(0.4)
+    assert st["square_job"]["result"]["safe_stop_align_x"] == {
+        "attempted": True,
+        "performed": True,
+        "status": "OK",
+        "end_yaw_deg": -3.1,
+    }
