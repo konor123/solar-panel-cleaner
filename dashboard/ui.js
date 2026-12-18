@@ -187,6 +187,7 @@ function switchMode(on){
  $('driveActions').hidden=on
  for(const side of ['front','rear'])$(side+'Panel').hidden=on
  archive=on;pause();plan=null;txt('msg','')
+ updateTabs($('overviewTab'))
  for(const id of ['events','playback'])$(id).hidden=!on
  $('controls').hidden=on;$('live').className=on?'':'sel';$('log').className=on?'sel':''
  render()
@@ -201,7 +202,13 @@ $('rate').onclick=()=>{rate=({1:2,2:4,4:8,8:1})[rate];txt('rate',rate+'×')}
 $('play').onclick=()=>{if(playing)return pause();if(at>=records.at(-1)[0])at=0;playing=true;txt('play','일시정지')}
 setInterval(()=>{if(archive&&playing){at=Math.min(at+.1*rate,records.at(-1)[0]);if(at>=records.at(-1)[0])pause();render()}},100)
 for(const [s,t] of [[0,'1행 시작'],[67.23,'2행 시작'],[132.82,'3행 시작'],[200.48,'4행 시작'],[223.91,'복귀 회전'],[301.9,'우측 경계 감지'],[318.92,'우측 경계 재감지']]){
- add($('jumps'),'',fmt(s)+'　'+t,'button').onclick=()=>{pause();at=s;render()}
+ add($('jumps'),'',fmt(s)+'　'+t,'button').onclick=()=>{
+  pause();at=s;render()
+  if(mobileLayout.matches){
+   openTab($('overviewTab'))
+   $('overviewTab').focus()
+  }
+ }
 }
 $('pair').onclick=async()=>{const p=await api('pair');link=p.url;$('qr').src='data:image/png;base64,'+p.qr;txt('cert','자체 인증서 SHA-256　'+p.sha);$('modal').showModal()}
 $('copy').onclick=async()=>{await navigator.clipboard.writeText(link);txt('copy','복사 완료')}
@@ -367,6 +374,61 @@ function cameraChannel(side){
 }
 const cameraStops=['front','rear'].map(cameraChannel)
 function stopCameras(){for(const stop of cameraStops)stop()}
+const mobileLayout=matchMedia('(max-width: 760px), (max-width: 950px) and (max-height: 480px)')
+const mobileTabs=[...$('mobileTabs').querySelectorAll('[role="tab"]')]
+let selectedTab=$('overviewTab')
+
+function updateTabs(tab){
+ selectedTab=tab
+ const mobile=mobileLayout.matches
+ $('mobileTabs').hidden=!mobile
+ $('camerasTab').hidden=archive
+ txt('settingsTab',archive?'기록 구간':'작업 설정')
+ for(const button of mobileTabs){
+  const active=button===tab
+  const panel=$(button.getAttribute('aria-controls'))
+  button.setAttribute('aria-selected',String(active))
+  button.tabIndex=active?0:-1
+  panel.hidden=mobile&&!active
+  if(mobile){
+   panel.setAttribute('role','tabpanel')
+   panel.setAttribute('aria-labelledby',button.id)
+   panel.tabIndex=0
+  }else{
+   panel.removeAttribute('role')
+   panel.removeAttribute('aria-labelledby')
+   panel.removeAttribute('tabindex')
+  }
+ }
+ if(mobile&&tab!==$('camerasTab'))stopCameras()
+}
+
+function openTab(tab){
+ if(tab===selectedTab)return
+ updateTabs(tab)
+ if(window.scrollY>0)window.scrollTo(0,0)
+}
+
+for(const tab of mobileTabs){
+ tab.onclick=()=>openTab(tab)
+ tab.onkeydown=event=>{
+  const visible=mobileTabs.filter(button=>!button.hidden)
+  const index=visible.indexOf(tab)
+  let next
+  switch(event.key){
+   case 'ArrowRight': next=visible[(index+1)%visible.length];break
+   case 'ArrowLeft': next=visible[(index+visible.length-1)%visible.length];break
+   case 'Home': next=visible[0];break
+   case 'End': next=visible[visible.length-1];break
+   default:return
+  }
+  event.preventDefault()
+  openTab(next)
+  next.focus()
+ }
+}
+mobileLayout.addEventListener('change',()=>updateTabs(selectedTab))
+updateTabs(selectedTab)
 document.addEventListener('visibilitychange',()=>{if(document.hidden)stopCameras()})
 window.addEventListener('pagehide',stopCameras)
 poll()

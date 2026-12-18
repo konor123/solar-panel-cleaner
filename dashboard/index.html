@@ -1,12 +1,20 @@
-<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>솔라 관제실 · SC-01</title><link rel="stylesheet" href="/ui.css"><script defer src="/ui.js"></script></head>
-<body><header><div><div class="brand"><svg viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#00b797"/><g fill="#fff" transform="translate(11 10) skewX(-13)"><path d="M0 0h9v9H0zM11 0h9v9h-9zM0 11h9v9H0zM11 11h9v9h-9z"/></g></svg> SOLAR <span>관제실</span></div><div class="spacer"></div><span id="conn">연결 확인 중</span><button id="pair" hidden>모바일 연결</button></div></header>
+<!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SOLARIX 관제실 · SC-01</title><link rel="stylesheet" href="/ui.css"><script defer src="/ui.js"></script></head>
+<body><header><div><div class="brand"><svg viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#00b797"/><g fill="#fff" transform="translate(11 10) skewX(-13)"><path d="M0 0h9v9H0zM11 0h9v9h-9zM0 11h9v9H0zM11 11h9v9h-9z"/></g></svg> SOLARIX <span>관제실</span></div><div class="spacer"></div><span id="conn">연결 확인 중</span><button id="pair" hidden>모바일 연결</button></div></header>
 <main><div class="line"><div><small>SC-01　/　세로 N자 패널 청소 제어</small><h1>주행 모니터</h1></div><nav><button class="sel" id="live">실시간</button><button id="log">기록 재생</button></nav></div>
 <div id="safetybar"><button id="estop" disabled>■ 비상정지</button><button id="reset" disabled>비상정지 리셋</button><div id="driveActions">
 <button id="plan" disabled>계획 확인</button><button id="start" disabled>청소 시작</button>
 <button id="home" disabled>복귀 요청</button><button id="stop" disabled>정지 요청</button></div>
-<div class="safety-state"><div><b id="safeState">안전 상태 확인 중</b><p id="safeHint">통신 장애 시 현장 비상정지 장치를 사용하세요.</p></div><button hidden id="arm">제어 허용</button></div></div>
+<div class="safety-state"><div><b id="safeState">안전 상태 확인 중</b><p id="safeHint">통신 장애 시 현장 비상정지 장치를 사용하세요.</p></div><button hidden id="arm">제어 허용</button></div>
+<div id="mobileTabs" role="tablist" aria-label="관제 화면" hidden>
+  <button id="overviewTab" role="tab" aria-controls="overviewPanel" aria-selected="true">주행</button>
+  <button id="camerasTab" role="tab" aria-controls="camerasPanel" aria-selected="false" tabindex="-1">카메라</button>
+  <button id="equipmentTab" role="tab" aria-controls="equipmentPanel" aria-selected="false" tabindex="-1">장비 상태</button>
+  <button id="settingsTab" role="tab" aria-controls="settingsPanel" aria-selected="false" tabindex="-1">작업 설정</button>
+</div></div>
 <div id="safetyMsg" role="alert" hidden></div>
+<p id="msg" role="status"></p>
 <section class="monitor" aria-label="주행 상황">
+<div class="tab-panel" id="overviewPanel">
 <div class="route"><article class="map"><div class="line"><h2 id="title">경로 지도</h2><span id="mode"></span></div>
 <svg id="plot" viewBox="0 0 640 328" role="img" aria-label="장치 추정 주행 경로"></svg>
 <div class="line legend"><span id="legend">● &nbsp;장치 추정 위치</span><span id="coord"></span></div>
@@ -20,7 +28,9 @@
       <div class="card-head"><h2 id="pitchHeading">수직 기울기</h2><span>PITCH</span></div>
       <div class="instrument" aria-hidden="true"><div class="dial"><div class="indicator"></div></div></div>
       <div class="tilt-reading"><b id="pitchValue">—</b><small id="pitchSource">측정 대기</small></div>
-    </article><article class="camera front" id="frontPanel">
+    </article></div>
+<div class="tab-panel" id="camerasPanel">
+    <article class="camera front" id="frontPanel">
       <div class="card-head"><h2>전방 카메라</h2><button id="front" aria-pressed="false" aria-label="전방 영상 켜기">켜기</button></div>
       <div class="viewfinder"><span class="camera-icon" aria-hidden="true"></span><canvas id="frontPreview" hidden aria-label="전방 카메라 영상"></canvas></div>
       <footer id="frontInfo">영상 꺼짐</footer>
@@ -28,17 +38,19 @@
       <div class="card-head"><h2>후방 카메라</h2><button id="rear" aria-pressed="false" aria-label="후방 영상 켜기">켜기</button></div>
       <div class="viewfinder"><span class="camera-icon" aria-hidden="true"></span><canvas id="rearPreview" hidden aria-label="후방 카메라 영상"></canvas></div>
       <footer id="rearInfo">영상 꺼짐</footer>
-    </article></section>
+    </article></div></section>
 <div id="alert">장치 상태를 확인하고 있습니다.</div>
 <details id="faults" hidden><summary id="issueTitle"></summary><div id="issueList"></div><p>리셋은 소프트웨어 비상정지만 해제합니다. 일반 진단 오류는 원인 확인이 필요합니다.</p></details>
-<section class="details" aria-label="상세 정보"><article class="sensors"><div class="line"><h2>거리 센서</h2><small>ToF　/　mm</small></div><div id="ranges"></div><footer>— 는 유효한 측정값이 없음을 뜻합니다.</footer></article>
+<section class="details" aria-label="상세 정보"><div class="tab-panel" id="equipmentPanel">
+<article class="sensors"><div class="line"><h2>거리 센서</h2><small>ToF　/　mm</small></div><div id="ranges"></div><footer>— 는 유효한 측정값이 없음을 뜻합니다.</footer></article>
 <article><div class="line"><h2>장비 상태</h2><small id="clock">—</small></div><div id="stats"></div><footer id="build"></footer></article>
+</div><div class="tab-panel" id="settingsPanel">
 <article id="controls"><div class="line"><h2>세로 N자 작업 제어</h2></div><p id="notice"></p>
 <div class="fields"><label>폭 X (m)<input id="width" type="number" step=".1" min=".5" value="3"></label><label>길이 Y (m)<input id="length" type="number" step=".1" min=".5" value="2"></label></div>
 <div class="fields" style="margin-top:8px"><label>업힐 배율<input id="uphillScale" type="number" step=".05" min=".1" value="0.90"></label><label>다운힐 배율<input id="downhillScale" type="number" step=".05" min=".1" value="0.40"></label></div>
 <div class="fields" style="margin-top:8px"><label>X축 위바퀴 비<input id="xRatio" type="number" step=".001" min=".5" max="1" value="0.988"></label><label>도크 이탈 (m)<input id="dockExit" type="number" step=".05" min=".1" value="0.50"></label></div>
 <div id="startWhy" role="status"></div>
-<p id="msg" role="status"></p><footer>통신이 끊겨도 기체는 움직일 수 있습니다. 현장 비상정지 장치를 사용하세요.</footer></article>
+<footer>통신이 끊겨도 기체는 움직일 수 있습니다. 현장 비상정지 장치를 사용하세요.</footer></article>
 <article id="events" hidden><h2>기록 구간으로 이동</h2><div id="jumps"></div><footer>2026.12.16 · 14:53 수집본<br>상단 비상정지는 실장치용입니다.</footer></article>
-</section><div class="line bottom"><span id="dest"></span><a id="vendor" hidden target="_blank" rel="noreferrer">제조사 제어 화면 ↗</a></div>
+</div></section><div class="line bottom"><span id="dest"></span><a id="vendor" hidden target="_blank" rel="noreferrer">제조사 제어 화면 ↗</a></div>
 </main><dialog id="modal"><form method="dialog"><button>닫기</button></form><h2>내부망 모바일 연결</h2><p>같은 네트워크에서 QR을 스캔하세요. 이 링크는 운영자용입니다. 서버를 다시 시작하면 만료됩니다.</p><img id="qr" alt="대시보드 연결 QR"><button id="copy">연결 링크 복사</button><p id="cert"></p></dialog></body></html>

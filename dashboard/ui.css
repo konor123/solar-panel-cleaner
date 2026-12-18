@@ -138,3 +138,29 @@ button:disabled {opacity: .55}
   .safety-state {display: flex}
   #safetybar #arm {flex: none}
 }
+
+.tab-panel {display: contents}
+#msg {margin: 8px 0; overflow-wrap: anywhere}
+#msg:empty {display: none}
+
+@media (max-width: 760px), (max-width: 950px) and (max-height: 480px) {
+  #mobileTabs {
+    display: flex; flex: 1 0 100%; grid-column: 1 / -1; gap: 3px;
+    padding: 3px; border-radius: 9px; background: #e9efed;
+  }
+  #safetybar #mobileTabs button {
+    flex: 1 1 0; min-width: 0; min-height: 44px; padding: 4px 2px;
+    background: transparent; border: 0; color: var(--muted); font-size: 13px;
+  }
+  #safetybar #mobileTabs [aria-selected="true"] {
+    color: #075f51; background: white; box-shadow: 0 1px 4px #203c3229;
+  }
+  .monitor, .details {display: contents}
+  .tab-panel {display: grid; gap: 8px; grid-template-columns: minmax(0,1fr)}
+  #overviewPanel {grid-template-columns: repeat(2,minmax(0,1fr)); grid-template-areas: "route route" "roll pitch"}
+  #camerasPanel {grid-template-areas: "front" "rear"}
+}
+@media (min-width: 540px) and (max-width: 760px), (min-width: 540px) and (max-width: 950px) and (max-height: 480px) {
+  #camerasPanel {grid-template-columns: repeat(2,minmax(0,1fr)); grid-template-areas: "front rear"}
+  #equipmentPanel {grid-template-columns: repeat(2,minmax(0,1fr)); align-items: start}
+}
