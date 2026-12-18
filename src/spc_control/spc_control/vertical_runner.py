@@ -45,8 +45,8 @@ for _candidate in _source_dirs:
         if _cand_str not in sys.path:
             sys.path.insert(0, _cand_str)
 
-from spc_control.dock_return import (DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_STOP_MM, DockReturnGuide,
-                                     RearDockFeed, stationary_view, valid_rear_range)
+from spc_control.dock_return import (DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_STOP_MM, DockDecision,
+                                     DockReturnGuide, RearDockFeed, stationary_view, valid_rear_range)
 from spc_control.run_video import RecordingPreview, RunVideo
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, vertical_route
 from spc_control.vision_lane import (
@@ -1053,6 +1053,13 @@ class VerticalTrialRunner:
         self._hard_stop_requested = False
         self._safe_stop_info: dict[str, Any] | None = None
 
+    def _record_dock_vision_fault(self, code: str) -> None:
+        self._dock_stats["vision_fault_count"] = self._dock_stats.get("vision_fault_count", 0) + 1
+        self._dock_stats["last_vision_fault"] = code
+        faults = self._dock_stats.setdefault("vision_faults", [])
+        if code not in faults:
+            faults.append(code)
+
     def preflight(self) -> dict[str, Any]:
         """Run stationary sensor & motor-driver verification without commanding motion."""
         bias_z, std_z, imu_n = self.imu.calibrate(0.6)
@@ -1381,7 +1388,7 @@ class VerticalTrialRunner:
         if guided and self.dock_source is None and record_video:
             try:
                 dock_feed = RearDockFeed()
-            except ImportError as exc:
+            except Exception as exc:
                 print(f"WARN dock camera unavailable: {exc}", flush=True)
         source = self.dock_source if self.dock_source is not None else dock_feed
         callbacks = [feed.on_jpeg for feed in (live_feed, dock_feed) if feed is not None]
@@ -1451,8 +1458,8 @@ class VerticalTrialRunner:
                     self._dock_stats["docked_yaw_deg"] = self.imu.snapshot().yaw_deg
                     if not initial_stop and not math.isfinite(self._dock_stats["docked_yaw_deg"]):
                         initial_stop = "DOCK_INVALID_HEADING"
-                if guided and source is None and not initial_stop:
-                    initial_stop = "DOCK_CAMERA_REQUIRED"
+                    if source is None:
+                        self._record_dock_vision_fault("DOCK_CAMERA_REQUIRED")
                 if guided and not initial_stop and any(
                     not valid_rear_range(mm) or mm > self.tof_edge_mm for mm in pre["tof_mm"].values()
                 ):
@@ -1463,8 +1470,13 @@ class VerticalTrialRunner:
                     self.ctrl.prepare_drive()
                 for idx, leg in enumerate(route if not initial_stop else ()):
                     if guided and leg.action == "reverse_to_dock" and self._dock_guide is None:
-                        overall_status, abort_reason = "ABORTED", "DOCK_EXIT_REFERENCE_MISSING"
-                        break
+                        if source is not None:
+                            self._dock_guide = DockReturnGuide(
+                                None, self._dock_stats["docked_yaw_deg"], self.dock_exit_m, None
+                            )
+                            self._dock_stats["reference_stage"] = "return_only"
+                        else:
+                            self._dock_stats["reference_stage"] = "vision_unavailable"
                     target_yaw_imu = wrap_deg(leg.yaw_deg - 180.0)
                     if leg.turn_deg != 0:
                         row, status, reason, arc_dx_m = self._execute_turn_leg(
@@ -1475,24 +1487,15 @@ class VerticalTrialRunner:
                         prev_xy = (leg.x_m + arc_dx_m, leg.y_m)
                     else:
                         row, status, reason = self._execute_straight_leg(
-                            idx, leg, target_yaw_imu, prev_xy, run_t0, jf, dock_source=source
+                            idx,
+                            leg,
+                            target_yaw_imu,
+                            prev_xy,
+                            run_t0,
+                            jf,
+                            dock_source=source if leg.action == "reverse_to_dock" else None,
                         )
                         prev_xy = (leg.x_m, leg.y_m)
-                    if guided and status == "OK" and leg.action == "exit_dock":
-                        reference, reason = stationary_view(source, self._clock, self._sleep, self._check_stop)
-                        heading = self.imu.snapshot().yaw_deg
-                        if not math.isfinite(heading):
-                            reason = "DOCK_INVALID_HEADING"
-                        if not reason:
-                            exit_range = self.ctrl.query_tof("tof1")
-                            reason = self._check_stop()
-                        if reason:
-                            status, row["status"] = "ABORTED", reason
-                        else:
-                            self.ctrl.prepare_drive()
-                            self._dock_guide = DockReturnGuide(reference, heading, self.dock_exit_m, exit_range)
-                            self._dock_stats.update(reference=asdict(reference), reference_yaw_deg=heading,
-                                                    reference_stage="after_exit", reference_tof1_mm=exit_range)
                     leg_rows.append(row)
                     writer.writerow(row)
                     cf.flush()
@@ -1994,14 +1997,32 @@ class VerticalTrialRunner:
                 elif to_origin <= 0:
                     status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
                     break
-            if dock is not None:
-                view = dock_source.latest()
-                now = self._clock()
-                dock_dec = dock.update(view, now, to_origin, t0, snap.yaw_deg, rear_mm)
+            view = None
+            if dock is not None and dock_source is not None:
+                try:
+                    view = dock_source.latest()
+                except Exception as exc:
+                    dock.reset_tracking()
+                    err = f"DOCK_VISION_ERROR:{type(exc).__name__}"
+                    dock_dec = DockDecision("search", fault=err)
+                    self._record_dock_vision_fault(err)
+                else:
+                    feed_err = getattr(dock_source, "last_error", None)
+                    if view is None and feed_err:
+                        dock_source.last_error = None
+                        dock.reset_tracking()
+                        dock_dec = DockDecision("search", fault=feed_err)
+                        self._record_dock_vision_fault(feed_err)
+                    else:
+                        now = self._clock()
+                        dock_dec = dock.update(view, now, to_origin, t0, snap.yaw_deg, rear_mm)
+                        if dock_dec.fault == "DOCK_INVALID_HEADING":
+                            self._dock_stats["last_decision"] = asdict(dock_dec)
+                            status, reason = "ABORTED", dock_dec.fault
+                            break
+                        if dock_dec.fault:
+                            self._record_dock_vision_fault(dock_dec.fault)
                 self._dock_stats["last_decision"] = asdict(dock_dec)
-                if dock_dec.fault:
-                    status, reason = "ABORTED", dock_dec.fault
-                    break
             guiding = dock_dec is not None and dock_dec.phase == "guide"
             if not guiding and self._active_vision_ctrl is not None and self._active_vision_source is not None:
                 obs_map = self._active_vision_source.latest_observations()
@@ -2197,12 +2218,11 @@ class VerticalTrialRunner:
         if stop_cmd_avg == 0.0:
             _, _, stop_cmd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
 
-        capture_exit = leg.action == "exit_dock" and dock_source is not None
-        self.ctrl.send_stop(disable=returning or capture_exit)
+        self.ctrl.send_stop(disable=returning)
         self._sleep(self._settle_s)
         d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
         d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
-        if (returning or capture_exit) and status == "OK":
+        if returning and status == "OK":
             deadline = self._clock() + 2.
             while any(d.speed_erpm != 0 or d.fault != 0 for d in (d1_end, d2_end)):
                 if any(d.fault not in (0, None) for d in (d1_end, d2_end)) or self._clock() >= deadline:
@@ -2214,8 +2234,7 @@ class VerticalTrialRunner:
                 self._sleep(.1)
                 d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
                 d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
-            key = "return_stop_speed_erpm" if returning else "exit_stop_speed_erpm"
-            self._dock_stats[key] = [d1_end.speed_erpm, d2_end.speed_erpm]
+            self._dock_stats["return_stop_speed_erpm"] = [d1_end.speed_erpm, d2_end.speed_erpm]
         if d1_end.pos is not None:
             pos1 = d1_end.pos
         if d2_end.pos is not None:
@@ -2223,7 +2242,7 @@ class VerticalTrialRunner:
         fwd_m1_end, fwd_m2_end, fwd_avg_end = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
         coast_counts = sign_dir * (fwd_avg_end - stop_cmd_avg)
 
-        if (returning or capture_exit) and status == "OK" and any(
+        if returning and status == "OK" and any(
             drv.speed_erpm != 0 or drv.fault != 0 for drv in (d1_end, d2_end)
         ):
             status, reason = "ABORTED", "DOCK_STOP_UNVERIFIED"
@@ -2243,20 +2262,30 @@ class VerticalTrialRunner:
                 status, reason = "ABORTED", "DOCK_REAR_OBSTACLE"
             elif not confirmed and status == "OK" and sign_dir * stop_cmd_avg < target_counts:
                 status, reason = "ABORTED", "DOCK_REAR_UNCONFIRMED"
-        if dock is not None and status == "OK":
-            final, fault = stationary_view(dock_source, self._clock, self._sleep, self._check_stop,
-                                           expected=dock.reference)
-            range_or_limit = fault == "DOCK_FINAL_VIEW_MISSING" and (confirmed or sign_dir * stop_cmd_avg >= target_counts)
-            if final is not None or range_or_limit:
-                heading = self.imu.snapshot().yaw_deg
-                if not math.isfinite(heading) or abs(wrap_deg(heading - self._dock_stats["docked_yaw_deg"])) > 2.:
-                    fault = "DOCK_FINAL_HEADING"
-                elif range_or_limit:
-                    fault = None
+        if dock is not None and dock_source is not None and status == "OK":
+            try:
+                final, fault = stationary_view(
+                    dock_source, self._clock, self._sleep, self._check_stop,
+                    expected=dock.reference, final_check=True,
+                )
+            except Exception as exc:
+                final, fault = None, f"DOCK_VISION_ERROR:{type(exc).__name__}"
+            if fault in ("DOCK_FINAL_VIEW_MISSING", "DOCK_FINAL_POSE_UNVERIFIED") or (
+                fault is not None and fault.startswith("DOCK_VISION_ERROR:")
+            ):
+                self._dock_stats["final_vision_fault"] = fault
+                self._record_dock_vision_fault(fault)
+                fault = None
             if fault:
                 status, reason = "ABORTED", fault
             elif final is not None:
-                self._dock_stats.update(final_view=asdict(final), visual_pose_verified=True)
+                self._dock_stats["final_view"] = asdict(final)
+        if returning and self._dock_stats.get("required") and status == "OK":
+            heading = self.imu.snapshot().yaw_deg
+            if not math.isfinite(heading) or abs(wrap_deg(heading - self._dock_stats["docked_yaw_deg"])) > 2.:
+                status, reason = "ABORTED", "DOCK_FINAL_HEADING"
+            elif "final_view" in self._dock_stats:
+                self._dock_stats["visual_pose_verified"] = True
         snap_end = self.imu.snapshot()
         tilt_deg = math.degrees(
             math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))

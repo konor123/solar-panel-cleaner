@@ -28,6 +28,18 @@ def test_rear_jpeg_and_missing_contact():
     frame[110:132, 180:215] = 32
     deliver("rear", 3)
     assert feed.latest() is None
+    assert feed.last_error is None
+
+    def boom(_image):
+        raise RuntimeError("boom")
+
+    feed._detect = boom
+    deliver("rear", 4)
+    assert feed.latest() is None
+    assert feed.last_error == "DOCK_VISION_ERROR:RuntimeError"
+    feed.on_jpeg("rear", b"not-a-jpeg", 5)
+    assert feed.latest() is None
+    assert feed.last_error == "DOCK_VISION_ERROR:InvalidImage"
 
 
 def test_acquisition_and_observation_time():
@@ -52,6 +64,37 @@ def test_acquisition_and_observation_time():
     assert guide.update(replace(fresh, stamp=2.2), 2.2, .6, 1., 0.).phase == "acquire"
 
 
+def test_dock_guide_reference_optional_and_non_blocking_vision_faults():
+    guide = DockReturnGuide(None, 0., .35)
+    assert guide.update(None, 1., 1.0, 1., 0.).phase == "search"
+    s1 = DockView(1., .54, .63, .06, 0.)
+    d1 = guide.update(s1, 1., .8, 1., 0.)
+    assert d1.phase == "acquire" and d1.span_ratio is None
+    d2 = guide.update(replace(s1, stamp=1.05), 1.05, .8, 1., 0.)
+    assert d2.phase == "guide" and d2.span_ratio is None and -3. <= d2.trim_deg < 0.
+    d3 = guide.update(DockView(1.10, .46, .63, .06, 0.), 1.10, .8, 1., 0.)
+    assert d3.phase == "guide" and 0. < d3.trim_deg <= 3.
+
+    mis = DockReturnGuide(None, 0., .35)
+    bad = DockView(1., .72, .63, .06, 0.)
+    assert mis.update(bad, 1., .8, 1., 0.).phase == "acquire"
+    mis_dec = mis.update(replace(bad, stamp=1.05), 1.05, .8, 1., 0.)
+    assert mis_dec.phase == "search" and mis_dec.trim_deg == 0.
+    assert mis_dec.fault == "DOCK_ALIGNMENT_LIMIT" and not mis.locked
+
+    ref = DockView(0., .5, .68, .12, 0.)
+    guide_ref = DockReturnGuide(ref, 0., .35, 465)
+    enc_bad = guide_ref.update(DockView(1., .5, .68, .12, 0.), 1., .80, 1., 0., 900)
+    assert enc_bad.phase == "search" and enc_bad.trim_deg == 0.
+    assert enc_bad.fault == "DOCK_ENCODER_DISAGREEMENT" and not guide_ref.locked
+    rng_bad = guide_ref.update(DockView(1.05, .5, .68, .12, 0.), 1.05, .20, 1., 0., 900)
+    assert rng_bad.phase == "search" and rng_bad.trim_deg == 0.
+    assert rng_bad.fault == "DOCK_RANGE_DISAGREEMENT" and not guide_ref.locked
+
+    stop_dec = guide.update(DockView(1.2, .46, .63, .06, 0.), 1.2, .7, 1., float("nan"))
+    assert stop_dec.phase == "stop" and stop_dec.fault == "DOCK_INVALID_HEADING"
+
+
 class ReturnPlant(MockAiCr02Controller):
     """Pinhole rear camera and differential tracks, sampled by the actual runner."""
     depth_at_dock = .30
@@ -69,8 +112,7 @@ class ReturnPlant(MockAiCr02Controller):
 
         self.forward = 0.
         self.outbound_legs = 0
-        self.exit_observations = 0
-        self.exit_moving_reports = 0
+        self.pre_return_observations = 0
         self.return_moving_reports = 0
 
     def route(self, exit_distance):
@@ -114,11 +156,10 @@ class ReturnPlant(MockAiCr02Controller):
 
     def query_driver(self, bus_cmd, timeout_s=.45):
         report = super().query_driver(bus_cmd, timeout_s)
-        if self.outbound_legs == 1 and self.forward == pytest.approx(.35) and self.exit_observations == 0:
-            if self.fault_mode == "rolling" or (self.fault_mode == "settling" and self.exit_moving_reports < 2):
-                self.exit_moving_reports += 1
-                return replace(report, speed_erpm=4)
-        if self.final_stop and self.fault_mode == "return_settling" and self.return_moving_reports < 2:
+        if self.final_stop and (
+            self.fault_mode == "return_rolling"
+            or (self.fault_mode == "return_settling" and self.return_moving_reports < 2)
+        ):
             self.return_moving_reports += 1
             return replace(report, speed_erpm=-4)
         return report
@@ -141,10 +182,13 @@ class ReturnPlant(MockAiCr02Controller):
 
     def latest(self):
         if not self.returning:
-            assert self.outbound_legs == 1 and self.forward == pytest.approx(.35)
-            self.exit_observations += 1
+            self.pre_return_observations += 1
+        if self.fault_mode == "vision_crash":
+            raise RuntimeError("detector crash")
         if self.fault_mode == "no_reference":
             return None
+        if self.returning and self.fault_mode == "misaligned":
+            return DockView(self.time, .72, .68, .12 * self.depth_at_dock / self.depth, 0.)
         offset = self.offset if self.returning else 0.
         stamp = self.time
         if self.returning and self.depth < .95:
@@ -180,8 +224,9 @@ def run_approach(tmp_path, offset, fault=None):
 def test_closed_loop_return_from_both_sides(tmp_path, offset):
     plant, summary = run_approach(tmp_path, offset)
     assert summary["status"] == "COMPLETED", summary["abort_reason"]
-    assert plant.exit_observations >= 3
-    assert summary["dock_return"]["reference_stage"] == "after_exit"
+    assert plant.pre_return_observations == 0
+    assert summary["dock_return"]["reference_stage"] == "return_only"
+    assert "reference" not in summary["dock_return"]
     assert summary["dock_return"]["visual_pose_verified"]
     assert abs(plant.offset) < abs(offset) / 2
     assert abs(plant.depth - plant.depth_at_dock) < .016
@@ -193,10 +238,15 @@ def test_closed_loop_return_from_both_sides(tmp_path, offset):
     assert all(abs(s["dock"]["trim_deg"]) <= 3. for s in samples)
 
 
-def test_braked_reference_waits_for_zero_speed(tmp_path):
-    plant, summary = run_approach(tmp_path, 0., "settling")
-    assert summary["status"] == "COMPLETED" and plant.exit_moving_reports == 2
-    assert summary["dock_return"]["exit_stop_speed_erpm"] == [0, 0]
+def test_exit_dock_never_queries_dock_camera_even_if_blind(tmp_path):
+    plant, summary = run_approach(tmp_path, 0., "no_reference")
+    result = summary["dock_return"]
+    assert summary["status"] == "COMPLETED", summary["abort_reason"]
+    assert plant.pre_return_observations == 0
+    assert result["reference_stage"] == "return_only"
+    assert result["tof1_confirmed"] and not result["visual_pose_verified"]
+    assert result["guided_samples"] == 0
+    assert result["final_vision_fault"] == "DOCK_FINAL_VIEW_MISSING"
 
 
 def test_return_stop_waits_for_zero_speed(tmp_path):
@@ -206,26 +256,61 @@ def test_return_stop_waits_for_zero_speed(tmp_path):
     assert summary["dock_return"]["tof1_confirmed"]
 
 
-def test_no_reference_or_turn_while_rolling(tmp_path):
-    plant, summary = run_approach(tmp_path, 0., "rolling")
-    assert summary["abort_reason"] == "DOCK_STOP_UNVERIFIED"
-    assert plant.exit_observations == 0 and not plant.commands
+def test_return_stop_unverified_while_rolling(tmp_path):
+    plant, summary = run_approach(tmp_path, 0., "return_rolling")
+    assert summary["status"] == "ABORTED" and summary["abort_reason"] == "DOCK_STOP_UNVERIFIED"
+    assert not summary["dock_return"]["visual_pose_verified"]
 
 
-@pytest.mark.parametrize("fault,reason", [
-    ("no_reference", "DOCK_EXIT_REFERENCE_MISSING"), ("coast", "DOCK_FINAL_POSE_UNVERIFIED"),
-    ("undershoot", "DOCK_FINAL_POSE_UNVERIFIED"), ("early_face", "DOCK_ENCODER_DISAGREEMENT"),
+@pytest.mark.parametrize("fault,expected_fault", [
+    ("coast", "DOCK_FINAL_POSE_UNVERIFIED"),
+    ("undershoot", "DOCK_FINAL_POSE_UNVERIFIED"),
+    ("misaligned", "DOCK_ALIGNMENT_LIMIT"),
+    ("vision_crash", "DOCK_VISION_ERROR:RuntimeError"),
 ])
-def test_failed_return_is_stopped_and_unverified(tmp_path, fault, reason):
+def test_dock_vision_errors_never_stop_driving(tmp_path, fault, expected_fault):
     plant, summary = run_approach(tmp_path, 0., fault)
-    assert summary["status"] == "ABORTED" and summary["abort_reason"] == reason
-    assert not summary["dock_return"]["visual_pose_verified"] and plant.stopped_cleanly
-    if fault in ("no_reference", "early_face"):
-        assert plant.commands == []
-    if fault == "no_reference":
-        assert plant.forward == pytest.approx(.35)
+    result = summary["dock_return"]
+    assert plant.pre_return_observations == 0
+    assert summary["status"] == "COMPLETED", summary["abort_reason"]
+    assert plant.stopped_cleanly
+    assert result["tof1_confirmed"] and not result["visual_pose_verified"]
+    assert expected_fault in result["vision_faults"]
     if fault == "undershoot":
         assert 158 <= len(plant.commands) <= 160
+    if fault in ("misaligned", "vision_crash"):
+        assert result["guided_samples"] == 0
+
+
+def test_missing_dock_camera_still_completes_route(tmp_path, monkeypatch):
+    class Recording:
+        def __init__(self, *_, **__):
+            self.results = {}
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *_):
+            pass
+
+    def fail_feed():
+        raise ImportError("no cv2")
+
+    monkeypatch.setattr("spc_control.vertical_runner.RunVideo", Recording)
+    monkeypatch.setattr("spc_control.vertical_runner.RearDockFeed", fail_feed)
+    imu = MockImuReader()
+    plant = ReturnPlant(imu, 0., None)
+    runner = VerticalTrialRunner(plant, imu, vision_lane_mode="off", out_dir=tmp_path,
+                                 counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
+                                 stop_file=tmp_path / "stop", clock_fn=lambda: plant.time,
+                                 sleep_fn=plant.sleep, settle_s=.1)
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    summary = runner.run(record_video=True)
+    result = summary["dock_return"]
+    assert summary["status"] == "COMPLETED", summary["abort_reason"]
+    assert "DOCK_CAMERA_REQUIRED" in result["vision_faults"]
+    assert result["reference_stage"] == "vision_unavailable"
+    assert result["tof1_confirmed"] and not result["visual_pose_verified"]
 
 
 @pytest.mark.parametrize("fault", ["occluded", "stale", "temporary"])
@@ -291,8 +376,8 @@ def test_tof_edge_still_aborts_during_fallback(tmp_path):
 def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch):
     cv = pytest.importorskip("cv2")
     image = np.full((250, 360, 3), 160, np.uint8)
-    image[65:153, 80:281] = 32
-    for x in (164, 197):
+    image[65:153, 145:346] = 32
+    for x in (229, 262):
         cv.ellipse(image, (x, 121), (11, 7), 0, 0, 360, (55, 110, 149), -1)
     ok, jpg = cv.imencode(".jpg", image)
     assert ok
@@ -315,13 +400,18 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch):
     plant = ReturnPlant(imu, 0., None)
     def sleep(dt):
         plant.sleep(dt)
-        callbacks[0]("rear", payload if plant.forward >= .35 else b"", plant.time)
+        callbacks[0]("rear", payload, plant.time)
 
     runner = VerticalTrialRunner(plant, imu, vision_lane_mode="off", out_dir=tmp_path,
-                                 counts_per_meter=1_000_000, stop_file=tmp_path / "stop",
-                                 clock_fn=lambda: plant.time, sleep_fn=sleep, settle_s=.1)
+                                 counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
+                                 stop_file=tmp_path / "stop", clock_fn=lambda: plant.time,
+                                 sleep_fn=sleep, settle_s=.1)
     runner._build_route = lambda: plant.route(runner.dock_exit_m)
     result = runner.run(record_video=True)
-    assert "reference" in result["dock_return"]
-    assert result["abort_reason"] == "DOCK_ENCODER_DISAGREEMENT"
-    assert plant.stopped_cleanly and not plant.commands
+    dock_res = result["dock_return"]
+    assert result["status"] == "COMPLETED", result["abort_reason"]
+    assert "reference" not in dock_res and dock_res["reference_stage"] == "return_only"
+    assert "DOCK_ALIGNMENT_LIMIT" in dock_res["vision_faults"]
+    assert dock_res["guided_samples"] == 0
+    assert dock_res["tof1_confirmed"] and not dock_res["visual_pose_verified"]
+    assert plant.stopped_cleanly and len(plant.commands) >= 158
