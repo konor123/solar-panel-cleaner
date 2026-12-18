@@ -252,7 +252,7 @@ class SeamGuardedLaneDetector:
         global_dark = float(np.median(dark))
         if global_dark >= 165.0:
             return True, "bright_washout"
-        bright_thresh = min(215.0, max(145.0, global_dark + 55.0))
+        bright_thresh = min(215.0, max(170.0, global_dark + 90.0))
         bright = strip >= bright_thresh
 
         if float(bright.mean()) >= 0.35:
@@ -261,10 +261,10 @@ class SeamGuardedLaneDetector:
         n_rows = strip.shape[0]
         row_step_mm = self.length / max(1, n_rows - 1)
         row_bright_frac = bright.mean(axis=1)
-        bright_rows = np.flatnonzero(row_bright_frac >= 0.35)
+        bright_rows = np.flatnonzero(row_bright_frac >= 0.55)
         if len(bright_rows) >= 2:
-            # Measure physical depth extent so a thin 3-6 mm transverse grid line
-            # never false-triggers even on short 320 mm strips, whereas 40-60 mm
+            # Measure physical depth extent so blurred transverse cell lines
+            # never false-trigger on oblique front views, whereas 40-60 mm
             # solid or double-bezel silver frames span >= 22 mm in depth.
             max_gap_rows = max(2, int(round(18.0 / row_step_mm)))
             cluster_start = int(bright_rows[0])
@@ -283,11 +283,13 @@ class SeamGuardedLaneDetector:
                     cluster_end = ri
                     cluster_cnt = 1
 
+        non_horiz = row_bright_frac < 0.45
+        n_non_horiz = int(non_horiz.sum())
         corridor = np.abs(self.cross - active_center_mm) <= ACTIVE_CORRIDOR_HALF_WIDTH_MM
-        if np.any(corridor):
-            corr_bright = bright[:, corridor]
+        if n_non_horiz > 0 and np.any(corridor):
+            corr_bright = bright[non_horiz][:, corridor]
             corr_closed = _morph_close_horizontal(corr_bright, radius=6)
-            wide_rows = np.zeros(n_rows, dtype=bool)
+            wide_rows = np.zeros(n_non_horiz, dtype=bool)
             for mat in (corr_bright, corr_closed):
                 padded = np.pad(mat.astype(np.int8), ((0, 0), (1, 1)))
                 diff = np.diff(padded, axis=1)
@@ -295,8 +297,8 @@ class SeamGuardedLaneDetector:
                 er, ec = np.nonzero(diff == -1)
                 if len(sr) and len(sr) == len(er):
                     widths = ec - sc
-                    wide_rows[sr[widths >= 20]] = True
-            if int(wide_rows.sum()) >= max(10, int(0.20 * n_rows)):
+                    wide_rows[sr[widths >= 28]] = True
+            if int(wide_rows.sum()) >= max(16, int(0.35 * n_non_horiz)):
                 return True, "longitudinal_seam"
 
         return False, None

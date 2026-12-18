@@ -49,6 +49,7 @@ def _render_panel_frame(
     thin_transverse_mm: float | None = None,
     glare_y_range_mm: tuple[float, float] | None = None,
     drop_left_in_y_range_mm: tuple[float, float] | None = None,
+    specular_patch_xy: tuple[float, float, float, float] | None = None,
 ) -> np.ndarray:
     """Render a synthetic 1280x720 uint8 panel image via exact projective inverse."""
     h, w = shape
@@ -91,6 +92,10 @@ def _render_panel_frame(
     if longitudinal_seam_x_range_mm is not None:
         sx0, sx1 = longitudinal_seam_x_range_mm
         img[(x_cam >= sx0) & (x_cam <= sx1)] = 235.0
+
+    if specular_patch_xy is not None:
+        py0, py1, px0, px1 = specular_patch_xy
+        img[(y_cam >= py0) & (y_cam <= py1) & (x_cam >= px0) & (x_cam <= px1)] = 235.0
 
     return np.clip(img, 0, 255).astype(np.uint8)
 
@@ -199,6 +204,20 @@ def test_seam_guarded_detector_glare_corroboration_and_seam_classes():
     )
     assert obs_long_out.valid is True
     assert obs_long_out.seam_detected is False
+
+    # Localized ceiling-lamp specular glare blotch (~15% of rows near a cell border) + thin horizontal line stays valid
+    obs_spec = det.observe(
+        _render_panel_frame(
+            offset_mm=0.0,
+            angle_deg=0.0,
+            thin_transverse_mm=160.0,
+            specular_patch_xy=(40.0, 110.0, 68.0, 92.0),
+        ),
+        expected_mid_mm=0.0,
+        timestamp_s=2.6,
+    )
+    assert obs_spec.valid is True
+    assert obs_spec.seam_detected is False
 
 
 def _obs(
