@@ -5,7 +5,7 @@ from __future__ import annotations
 import math
 from dataclasses import dataclass
 from statistics import median
-from threading import Lock
+from threading import Condition, Thread
 
 
 # Docked measurements were 112–113 mm. Allow 5 mm for stopped confirmation.
@@ -53,58 +53,101 @@ class DockView:
                 and abs(self.roll - ref.roll) <= 3)
 
 
+@dataclass(frozen=True)
+class DockFrames:
+    stamp: float | None = None
+    previous: DockView | None = None
+    current: DockView | None = None
+    error: str | None = None
+
+
 class RearDockFeed:
-    """Read the latest JPEG only; the recorder's pipe thread never waits for inference."""
+    """Track on the camera clock. Replace pending work instead of queuing stale JPEGs."""
 
     def __init__(self):
         import cv2
         from spc_vision.dock_face import detect_dock_face
         self._cv = cv2
         self._detect = detect_dock_face
-        self._lock = Lock()
-        self._frame = None
-        self._processed = None
-        self._view = None
-        self.last_error: str | None = None
+        self._ready = Condition()
+        self._worker = None
+        self._pending = None
+        self._frames = DockFrames()
+        self._closed = False
+        self._received = self._processed = self._detected = self._errors = 0
+
+    def start(self):
+        with self._ready:
+            if self._worker is None and not self._closed:
+                worker = Thread(target=self._run, name="spc-dock-vision", daemon=True)
+                worker.start()
+                self._worker = worker
+
+    def close(self):
+        with self._ready:
+            self._closed = True
+            self._pending = None
+            self._ready.notify_all()
+        if self._worker is not None:
+            self._worker.join(timeout=1.)
+
+    def stats(self):
+        with self._ready:
+            return dict(received=self._received, processed=self._processed,
+                        detected=self._detected, errors=self._errors)
 
     def on_jpeg(self, side, jpeg, stamp):
-        if side == "rear":
-            with self._lock:
-                self._frame = (stamp, jpeg)
+        if side != "rear":
+            return
+        with self._ready:
+            if self._worker is None or self._closed:
+                return
+            self._received += 1
+            self._pending = (stamp, jpeg)
+            self._ready.notify()
+
+    def snapshot(self):
+        with self._ready:
+            return self._frames
 
     def latest(self):
+        return self.snapshot().current
+
+    def _decode(self, stamp, jpeg):
         import numpy as np
-        with self._lock:
-            frame = self._frame
-        if frame is None:
-            return None
-        stamp, jpeg = frame
-        if stamp != self._processed:
-            self._processed, self._view = stamp, None
-            if not jpeg:
-                self.last_error = None
-                return None
+        if not jpeg:
+            return None, None
+        image = self._cv.imdecode(np.frombuffer(jpeg, np.uint8), self._cv.IMREAD_COLOR)
+        if image is None:
+            return None, "DOCK_VISION_ERROR:InvalidImage"
+        face = self._detect(image)
+        if face is None:
+            return None, None
+        h, w = image.shape[:2]
+        x1, y1 = face.left_contact_px
+        x2, y2 = face.right_contact_px
+        return DockView(stamp, (x1+x2)/(2*w), (y1+y2)/(2*h), (x2-x1)/w,
+                        math.degrees(math.atan2(y2-y1, x2-x1))), None
+
+    def _run(self):
+        while True:
+            with self._ready:
+                self._ready.wait_for(lambda: self._closed or self._pending is not None)
+                if self._closed:
+                    return
+                stamp, jpeg = self._pending
+                self._pending = None
             try:
-                image = self._cv.imdecode(np.frombuffer(jpeg, np.uint8), self._cv.IMREAD_COLOR)
-            except (self._cv.error, ValueError, TypeError) as exc:
-                self.last_error = f"DOCK_VISION_ERROR:{type(exc).__name__}"
-                return None
-            if image is None:
-                self.last_error = "DOCK_VISION_ERROR:InvalidImage"
-                return None
-            try:
-                face = self._detect(image)
+                view, error = self._decode(stamp, jpeg)
             except Exception as exc:
-                self.last_error = f"DOCK_VISION_ERROR:{type(exc).__name__}"
-                return None
-            self.last_error = None
-            if face:
-                h, w = image.shape[:2]
-                x1, y1 = face.left_contact_px
-                x2, y2 = face.right_contact_px
-                self._view = DockView(stamp, (x1+x2)/(2*w), (y1+y2)/(2*h), (x2-x1)/w,
-                                      math.degrees(math.atan2(y2-y1, x2-x1)))
-        return self._view
+                view, error = None, f"DOCK_VISION_ERROR:{type(exc).__name__}"
+            with self._ready:
+                if self._closed:
+                    return
+                self._processed += 1
+                self._detected += int(view is not None)
+                self._errors += int(error is not None)
+                self._frames = DockFrames(stamp, self._frames.current, view, error)
 
 
 def stationary_view(source, clock, sleep, check_stop, *, expected=None, final_check=False):
@@ -156,6 +199,17 @@ class DockReturnGuide:
     def reset_tracking(self):
         self.last = None
         self.locked = False
+
+    def update_frames(self, frames, now, remaining_m, since, yaw_deg, rear_mm=None):
+        """Use consecutive camera observations, even across a long serial poll."""
+        self.reset_tracking()
+        if not math.isfinite(yaw_deg):
+            return DockDecision("stop", fault="DOCK_INVALID_HEADING")
+        if frames.error:
+            return DockDecision("search", fault=frames.error)
+        if frames.previous is not None:
+            self.update(frames.previous, now, remaining_m, since, yaw_deg, rear_mm)
+        return self.update(frames.current, now, remaining_m, since, yaw_deg, rear_mm)
 
     def update(self, sample, now, remaining_m, since, yaw_deg, rear_mm=None):
         if not math.isfinite(yaw_deg):

@@ -1,18 +1,36 @@
 import json
 import math
+import threading
+import time
 from dataclasses import replace
 
 import numpy as np
 import pytest
 
-from spc_control.dock_return import DockReturnGuide, DockView, RearDockFeed
+from spc_control.dock_return import DockFrames, DockReturnGuide, DockView, RearDockFeed
 from spc_control.vertical_route import Leg
 from spc_control.vertical_runner import MockAiCr02Controller, MockImuReader, VerticalTrialRunner
 
 
-def test_rear_jpeg_and_missing_contact():
-    cv = pytest.importorskip("cv2")
+def wait_frame(feed, stamp):
+    deadline = time.monotonic() + 2
+    while feed.snapshot().stamp != stamp:
+        assert time.monotonic() < deadline
+        time.sleep(.001)
+
+
+@pytest.fixture
+def camera():
+    pytest.importorskip("cv2")
     feed = RearDockFeed()
+    yield feed
+    feed.close()
+
+
+def test_rear_jpeg_and_missing_contact(camera):
+    cv = pytest.importorskip("cv2")
+    feed = camera
+    feed.start()
     frame = np.full((250, 360, 3), 160, np.uint8)
     frame[65:153, 80:281] = 32
     for x in (164, 197):
@@ -21,6 +39,8 @@ def test_rear_jpeg_and_missing_contact():
         ok, jpg = cv.imencode(".jpg", frame)
         assert ok
         feed.on_jpeg(side, jpg.tobytes(), stamp)
+        if side == "rear":
+            wait_frame(feed, stamp)
     deliver("front", 1)
     assert feed.latest() is None
     deliver("rear", 2)
@@ -28,7 +48,7 @@ def test_rear_jpeg_and_missing_contact():
     frame[110:132, 180:215] = 32
     deliver("rear", 3)
     assert feed.latest() is None
-    assert feed.last_error is None
+    assert feed.snapshot().error is None
 
     def boom(_image):
         raise RuntimeError("boom")
@@ -36,10 +56,11 @@ def test_rear_jpeg_and_missing_contact():
     feed._detect = boom
     deliver("rear", 4)
     assert feed.latest() is None
-    assert feed.last_error == "DOCK_VISION_ERROR:RuntimeError"
+    assert feed.snapshot().error == "DOCK_VISION_ERROR:RuntimeError"
     feed.on_jpeg("rear", b"not-a-jpeg", 5)
+    wait_frame(feed, 5)
     assert feed.latest() is None
-    assert feed.last_error == "DOCK_VISION_ERROR:InvalidImage"
+    assert feed.snapshot().error == "DOCK_VISION_ERROR:InvalidImage"
 
 
 def test_acquisition_and_observation_time():
@@ -373,7 +394,8 @@ def test_tof_edge_still_aborts_during_fallback(tmp_path):
     assert plant.stopped_cleanly and len(plant.commands) < 160
 
 
-def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch):
+def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, camera):
+    monkeypatch.setattr("spc_control.vertical_runner.RearDockFeed", lambda: camera)
     cv = pytest.importorskip("cv2")
     image = np.full((250, 360, 3), 160, np.uint8)
     image[65:153, 145:346] = 32
@@ -401,6 +423,8 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch):
     def sleep(dt):
         plant.sleep(dt)
         callbacks[0]("rear", payload, plant.time)
+        if camera.stats()["received"] and not camera._closed:
+            wait_frame(camera, plant.time)
 
     runner = VerticalTrialRunner(plant, imu, vision_lane_mode="off", out_dir=tmp_path,
                                  counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
@@ -478,3 +502,70 @@ def test_rear_ranging_only_during_final_metre(tmp_path, fault):
     assert events[-1] == ("off", len(plant.commands), True)
     if fault:
         assert len(plant.commands) == 80
+
+def test_camera_cadence_is_independent_of_serial_cycle(camera):
+    guide = DockReturnGuide(None, 0., .35)
+    camera._decode = lambda stamp, jpg: (DockView(stamp, .53, .65, .08, 0.) if jpg else None, None)
+    camera.on_jpeg("rear", b"x", .9)
+    assert camera.stats()["received"] == 0
+    camera.start()
+    for step in range(16):
+        stamp = 1. + step * .07
+        camera.on_jpeg("rear", b"x", stamp)
+        wait_frame(camera, stamp)
+        if step in (1, 8, 15):
+            pair = camera.snapshot()
+            decision = guide.update_frames(pair, stamp + .03, .8, 1., 0.)
+            assert decision.phase == "guide" and -3 <= decision.trim_deg < 0
+    camera.on_jpeg("rear", b"", 2.12)
+    wait_frame(camera, 2.12)
+    assert guide.update_frames(camera.snapshot(), 2.15, .8, 1., 0.).phase == "search"
+    camera.on_jpeg("rear", b"x", 2.19)
+    wait_frame(camera, 2.19)
+    assert guide.update_frames(camera.snapshot(), 2.2, .8, 1., 0.).phase == "acquire"
+    camera.close()
+    camera.on_jpeg("rear", b"x", 3.)
+    assert camera.stats() == dict(received=18, processed=18, detected=17, errors=0)
+
+
+def test_decode_backlog_replaced_by_latest_frame(camera):
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    def slow(stamp, jpeg):
+        calls.append(stamp)
+        entered.set()
+        release.wait(2)
+        return DockView(stamp, .51, .65, .08, 0.), None
+
+    camera._decode = slow
+    camera.start()
+    camera.on_jpeg("rear", b"x", 1.)
+    assert entered.wait(1)
+    try:
+        for stamp in (1.1, 1.2, 1.3, 1.4):
+            camera.on_jpeg("rear", b"x", stamp)
+        assert camera.latest() is None
+    finally:
+        release.set()
+    wait_frame(camera, 1.4)
+    assert calls == [1., 1.4]
+    guide = DockReturnGuide(None, 0., .35)
+    assert guide.update_frames(camera.snapshot(), 1.41, .8, .5, 0.).phase == "acquire"
+
+
+def test_frame_pair_rejects_expired_duplicate_jumping_or_pre_return_samples():
+    guide = DockReturnGuide(None, 0., .35)
+    v = DockView(1., .52, .65, .08, 0.)
+    def phase(first, last, now=1.2):
+        return guide.update_frames(DockFrames(last.stamp, first, last), now, .5, .95, 0.).phase
+    assert phase(v, replace(v, stamp=1.1)) == "guide"
+    assert phase(v, v) == "acquire"
+    assert phase(v, replace(v, stamp=1.1), 1.4) == "acquire"
+    assert phase(v, replace(v, stamp=1.1), 1.5) == "search"
+    assert phase(replace(v, stamp=.91), v) == "acquire"
+    assert phase(v, replace(v, stamp=1.1, u=.64)) == "search"
+    assert phase(v, replace(v, stamp=1.1, span=.22)) == "search"
+    assert phase(v, replace(v, stamp=1.1), 1.05) == "search"
+    bad = DockFrames(1., error="DOCK_VISION_ERROR:InvalidImage")
+    assert guide.update_frames(bad, 1.1, .5, .95, float("nan")).fault == "DOCK_INVALID_HEADING"

@@ -1573,6 +1573,12 @@ class VerticalTrialRunner:
                     self.ctrl.prepare_drive()
                 for idx, leg in enumerate(route if not initial_stop else ()):
                     if guided and leg.action == "reverse_to_dock" and self._dock_guide is None:
+                        if dock_feed is not None:
+                            try:
+                                dock_feed.start()
+                            except Exception as exc:
+                                self._record_dock_vision_fault(f"DOCK_VISION_ERROR:{type(exc).__name__}")
+                                source = None
                         if source is not None:
                             self._dock_guide = DockReturnGuide(
                                 None, self._dock_stats["docked_yaw_deg"], self.dock_exit_m, None
@@ -1640,6 +1646,9 @@ class VerticalTrialRunner:
                     except Exception as exc:
                         self._dock_stats["tof1_stop_ack"] = False
                         print(f"WARN ToF1 stop failed: {exc}", flush=True)
+                if dock_feed is not None:
+                    dock_feed.close()
+                    self._dock_stats["feed"] = dock_feed.stats()
                 if live_feed is not None:
                     self._vision_stats["feed"] = live_feed.stats()
                     live_feed.close()
@@ -2136,30 +2145,26 @@ class VerticalTrialRunner:
                     status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
                     break
             view = None
+            frames = None
             if dock is not None and dock_source is not None:
+                snap = self.imu.snapshot()
                 try:
-                    view = dock_source.latest()
+                    if hasattr(dock_source, "snapshot"):
+                        frames = dock_source.snapshot()
+                        view = frames.current
+                        dock_dec = dock.update_frames(frames, self._clock(), to_origin, t0, snap.yaw_deg, rear_mm)
+                    else:
+                        view = dock_source.latest()
+                        dock_dec = dock.update(view, self._clock(), to_origin, t0, snap.yaw_deg, rear_mm)
                 except Exception as exc:
                     dock.reset_tracking()
-                    err = f"DOCK_VISION_ERROR:{type(exc).__name__}"
-                    dock_dec = DockDecision("search", fault=err)
-                    self._record_dock_vision_fault(err)
-                else:
-                    feed_err = getattr(dock_source, "last_error", None)
-                    if view is None and feed_err:
-                        dock_source.last_error = None
-                        dock.reset_tracking()
-                        dock_dec = DockDecision("search", fault=feed_err)
-                        self._record_dock_vision_fault(feed_err)
-                    else:
-                        now = self._clock()
-                        dock_dec = dock.update(view, now, to_origin, t0, snap.yaw_deg, rear_mm)
-                        if dock_dec.fault == "DOCK_INVALID_HEADING":
-                            self._dock_stats["last_decision"] = asdict(dock_dec)
-                            status, reason = "ABORTED", dock_dec.fault
-                            break
-                        if dock_dec.fault:
-                            self._record_dock_vision_fault(dock_dec.fault)
+                    dock_dec = DockDecision("search", fault=f"DOCK_VISION_ERROR:{type(exc).__name__}")
+                if dock_dec.fault == "DOCK_INVALID_HEADING":
+                    self._dock_stats["last_decision"] = asdict(dock_dec)
+                    status, reason = "ABORTED", dock_dec.fault
+                    break
+                if dock_dec.fault:
+                    self._record_dock_vision_fault(dock_dec.fault)
                 self._dock_stats["last_decision"] = asdict(dock_dec)
             guiding = dock_dec is not None and dock_dec.phase == "guide"
             if not guiding and self._active_vision_ctrl is not None and self._active_vision_source is not None:
@@ -2191,7 +2196,6 @@ class VerticalTrialRunner:
                 else base_effective_target_yaw
             )
             if guiding:
-                self._dock_stats["guided_samples"] += 1
                 effective_target_yaw = wrap_deg(dock.yaw_deg + dock_dec.trim_deg)
             yaw_err = wrap_deg(effective_target_yaw - snap.yaw_deg)
             if guiding and abs(yaw_err) > .35:
@@ -2228,6 +2232,8 @@ class VerticalTrialRunner:
                     dock.reset_tracking()
                     continue
             self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            if guiding:
+                self._dock_stats["guided_samples"] += 1
             if cleaning and cycle == 0:
                 stop_reason = self._check_stop()
                 if stop_reason:
@@ -2355,6 +2361,8 @@ class VerticalTrialRunner:
             if dock_dec is not None:
                 sample_doc["dock"] = {**asdict(dock_dec), "target_yaw_deg": effective_target_yaw,
                                       "frame_stamp": view.stamp if view is not None else None}
+                if frames is not None and frames.previous is not None and view is not None:
+                    sample_doc["dock"]["frame_gap_ms"] = round((view.stamp - frames.previous.stamp) * 1000, 2)
             if vis_dec is not None:
                 vis_obs = obs_map.get(vis_dec.camera) if vis_dec.camera else None
                 sample_doc["vis"] = {
