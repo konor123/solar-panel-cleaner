@@ -40,8 +40,16 @@ def test_acquisition_and_observation_time():
     sample = replace(sample, stamp=1.1)
     decision = guide.update(sample, 1.1, .8, 1., 0.)
     assert decision.phase == "guide" and -3 <= decision.trim_deg < 0
-    assert guide.update(sample, 1.5, .7, 1., 0.).fault == "DOCK_VIEW_LOST"
-    assert guide.update(replace(sample, stamp=2.), 1.6, .7, 1., 0.).fault == "DOCK_VIEW_LOST"
+    lost = guide.update(sample, 1.5, .7, 1., 0.)
+    assert lost.phase == "search" and lost.trim_deg == 0 and lost.fault is None
+    assert guide.update(replace(sample, stamp=2.), 1.6, .7, 1., 0.).phase == "search"
+    fresh = replace(sample, stamp=2.)
+    assert guide.update(fresh, 2., .6, 1., 0.).phase == "acquire"
+    assert guide.update(fresh, 2.03, .6, 1., 0.).phase == "acquire"
+    assert guide.update(replace(fresh, stamp=2.07), 2.08, .6, 1., 0.).phase == "guide"
+    jump = replace(fresh, u=.38, stamp=2.15)
+    assert guide.update(jump, 2.15, .6, 1., 0.).phase == "search"
+    assert guide.update(replace(fresh, stamp=2.2), 2.2, .6, 1., 0.).phase == "acquire"
 
 
 class ReturnPlant(MockAiCr02Controller):
@@ -90,7 +98,10 @@ class ReturnPlant(MockAiCr02Controller):
         offset = self.offset if self.returning else 0.
         stamp = self.time
         if self.returning and self.depth < .95:
-            if self.fault_mode == "occluded":
+            if self.fault_mode == "occluded" or (self.fault_mode == "temporary" and self.depth > .8):
+                return None
+            if self.fault_mode == "edge":
+                self.tof_values["tof4"] = 400
                 return None
             if self.fault_mode == "stale":
                 stamp -= .5
@@ -131,8 +142,7 @@ def test_closed_loop_return_from_both_sides(tmp_path, offset):
 
 
 @pytest.mark.parametrize("fault,reason", [
-    ("no_reference", "DOCK_START_REFERENCE_MISSING"), ("occluded", "DOCK_VIEW_LOST"),
-    ("stale", "DOCK_VIEW_LOST"), ("coast", "DOCK_FINAL_POSE_UNVERIFIED"),
+    ("no_reference", "DOCK_START_REFERENCE_MISSING"), ("coast", "DOCK_FINAL_POSE_UNVERIFIED"),
     ("undershoot", "DOCK_FINAL_POSE_UNVERIFIED"), ("early_face", "DOCK_ENCODER_DISAGREEMENT"),
 ])
 def test_failed_return_is_stopped_and_unverified(tmp_path, fault, reason):
@@ -143,6 +153,37 @@ def test_failed_return_is_stopped_and_unverified(tmp_path, fault, reason):
         assert plant.commands == []
     if fault == "undershoot":
         assert len(plant.commands) == 160
+
+
+@pytest.mark.parametrize("fault", ["occluded", "stale", "temporary"])
+def test_tracking_loss_continues_route_and_reacquires(tmp_path, fault):
+    plant, summary = run_approach(tmp_path, .012, fault)
+    assert summary["status"] == "COMPLETED", summary["abort_reason"]
+    with open(summary["files"]["jsonl"]) as stream:
+        rows = [json.loads(line) for line in stream]
+    phases = [row["dock"]["phase"] for row in rows]
+    first_loss = phases.index("search", phases.index("guide"))
+    fallback = rows[first_loss]
+    assert fallback["dock"]["trim_deg"] == 0
+    assert fallback["dock"]["target_yaw_deg"] == fallback["target_yaw_deg"]
+    assert plant.stopped_cleanly
+    result = summary["dock_return"]
+    if fault == "temporary":
+        first_lock = phases.index("acquire", first_loss)
+        assert phases[first_lock + 1] == "guide"
+        assert result["visual_pose_verified"] and result["completion_basis"] == "vision"
+    else:
+        assert all(phase == "search" for phase in phases[first_loss:])
+        # Stop on the first encoder poll that reports reaching the planned endpoint.
+        assert rows[-1]["target_counts"] == -800000
+        assert rows[-2]["fwd_counts"][2] > -800000 >= rows[-1]["fwd_counts"][2]
+        assert not result["visual_pose_verified"] and result["completion_basis"] == "encoder"
+
+
+def test_tof_edge_still_aborts_during_fallback(tmp_path):
+    plant, summary = run_approach(tmp_path, 0., "edge")
+    assert summary["status"] == "ABORTED" and summary["abort_reason"].startswith("TOF_EDGE")
+    assert plant.stopped_cleanly and len(plant.commands) < 160
 
 
 def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch):

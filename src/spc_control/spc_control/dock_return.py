@@ -76,13 +76,16 @@ def stationary_view(source, clock, sleep, check_stop, *, expected=None):
     """Require three different, consistent frames delivered after the robot stopped."""
     start = clock()
     samples = []
+    saw_mismatch = False
     while clock() - start < 1.8:
         reason = check_stop()
         if reason:
             return None, reason
         sample = source.latest()
-        if (sample is None or not sample.fresh(clock()) or sample.stamp <= start
-                or (expected is not None and not sample.matches(expected))):
+        if sample is None or not sample.fresh(clock()) or sample.stamp <= start:
+            samples.clear()
+        elif expected is not None and not sample.matches(expected):
+            saw_mismatch = True
             samples.clear()
         elif not samples or sample.stamp != samples[-1].stamp:
             if samples and (sample.stamp < samples[-1].stamp or not sample.matches(samples[0])):
@@ -92,7 +95,9 @@ def stationary_view(source, clock, sleep, check_stop, *, expected=None):
                 return DockView(sample.stamp, *(median(getattr(s, key) for s in samples)
                                                 for key in ("u", "v", "span", "roll"))), None
         sleep(.025)
-    return None, "DOCK_FINAL_POSE_UNVERIFIED" if expected else "DOCK_START_REFERENCE_MISSING"
+    if expected is None:
+        return None, "DOCK_START_REFERENCE_MISSING"
+    return None, "DOCK_FINAL_POSE_UNVERIFIED" if saw_mismatch else "DOCK_FINAL_VIEW_MISSING"
 
 
 @dataclass(frozen=True)
@@ -108,6 +113,9 @@ class DockReturnGuide:
     def __init__(self, reference, yaw_deg):
         self.reference = reference
         self.yaw_deg = yaw_deg
+        self.reset_tracking()
+
+    def reset_tracking(self):
         self.last = None
         self.locked = False
 
@@ -116,22 +124,24 @@ class DockReturnGuide:
             return DockDecision("stop", fault="DOCK_INVALID_HEADING")
         fresh = sample is not None and sample.fresh(now) and sample.stamp >= since
         if not fresh:
-            self.last = None
-            if self.locked or remaining_m <= 1.0:
-                return DockDecision("stop", fault="DOCK_VIEW_LOST")
+            self.reset_tracking()
             return DockDecision("search")
+        ratio = sample.span / self.reference.span
+        if ratio >= .97 and remaining_m > .25:
+            return DockDecision("stop", span_ratio=ratio, fault="DOCK_ENCODER_DISAGREEMENT")
+        if self.last and sample.stamp - self.last.stamp > .35:
+            self.reset_tracking()
         if self.last and (sample.stamp < self.last.stamp or not .70 <= sample.span/self.last.span <= 1.35
                           or abs(sample.u - self.last.u) > .10):
-            return DockDecision("stop", fault="DOCK_VIEW_DISCONTINUITY")
+            self.reset_tracking()
+            return DockDecision("search")
         if self.last and 0 < sample.stamp - self.last.stamp <= .35:
             self.locked = True
         self.last = sample
-        ratio = sample.span / self.reference.span
         # Perspective scales the fixed lateral camera offset with the contact span.
         error = sample.u - (.5 + (self.reference.u - .5) * ratio)
         if ratio >= .97:
-            fault = "DOCK_ENCODER_DISAGREEMENT" if remaining_m > .25 else None
-            return DockDecision("verify", error_u=error, span_ratio=ratio, fault=fault)
+            return DockDecision("verify", error_u=error, span_ratio=ratio)
         if not self.locked:
             return DockDecision("acquire", error_u=error, span_ratio=ratio)
         if abs(error) > .16:

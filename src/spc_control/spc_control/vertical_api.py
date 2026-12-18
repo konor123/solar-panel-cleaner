@@ -993,7 +993,8 @@ class VerticalApiController:
                 if s_status == "COMPLETED":
                     state = "COMPLETED"
                     coverage_status = "COMPLETED"
-                    outcome = "RETURNED"
+                    dock_result = summary_data.get("dock_return") or {}
+                    outcome = "RETURN_UNVERIFIED" if dock_result.get("completion_basis") == "encoder" else "RETURNED"
                 elif job.estop_triggered or self._estop_latched:
                     state = "STOPPED_FAULT"
                     error = "ESTOP_LATCHED"

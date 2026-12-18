@@ -1628,16 +1628,10 @@ class VerticalTrialRunner:
                 remaining_m = remaining / self.counts_per_meter
                 dock_dec = dock.update(view, now, remaining_m, t0, snap.yaw_deg)
                 self._dock_stats["last_decision"] = asdict(dock_dec)
-                if dock_dec.phase == "verify":
-                    if dock_dec.fault:
-                        status, reason = "ABORTED", dock_dec.fault
+                if dock_dec.fault:
+                    status, reason = "ABORTED", dock_dec.fault
                     break
-                if (not dock.locked and remaining_m <= 1. and cycle == 0 and now - t0 < .8
-                        and dock_dec.phase in ("acquire", "stop") and dock_dec.fault in (None, "DOCK_VIEW_LOST")):
-                    self._sleep(.025)
-                    continue
-                if dock_dec.fault or (not dock.locked and remaining_m <= 1.):
-                    status, reason = "ABORTED", dock_dec.fault or "DOCK_NOT_ACQUIRED"
+                if dock_dec.phase == "verify":
                     break
             guiding = dock_dec is not None and dock_dec.phase == "guide"
             if not guiding and self._active_vision_ctrl is not None and self._active_vision_source is not None:
@@ -1699,9 +1693,12 @@ class VerticalTrialRunner:
                 )
             if dock is not None:
                 stop_reason = self._check_stop()
-                if stop_reason or (guiding and not view.fresh(self._clock())):
-                    status, reason = "ABORTED", stop_reason or "DOCK_VIEW_LOST"
+                if stop_reason:
+                    status, reason = "ABORTED", stop_reason
                     break
+                if guiding and not view.fresh(self._clock()):
+                    dock.reset_tracking()
+                    continue
             self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
 
             tof_sample: dict[str, int | None] = {}
@@ -1734,10 +1731,10 @@ class VerticalTrialRunner:
             else:
                 consec.clear()
 
-            if guiding or remaining <= near_counts or use_x_diff:
-                # Re-evaluate the camera before every guided drive command.
+            if dock is not None or remaining <= near_counts or use_x_diff:
+                # Refresh the normal route command between reads only when dock steering is inactive.
                 d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle, refresh=not guiding)
-                if guiding and any(d.pos is None or d.fault is None for d in (d1, d2)):
+                if dock is not None and any(d.pos is None or d.fault is None for d in (d1, d2)):
                     status, reason = "ABORTED", "DOCK_ENCODER_UNAVAILABLE"
                     break
                 last_drv1, last_drv2 = d1, d2
@@ -1830,15 +1827,19 @@ class VerticalTrialRunner:
         if dock is not None and status == "OK":
             final, fault = stationary_view(dock_source, self._clock, self._sleep, self._check_stop,
                                            expected=dock.reference)
-            if final is not None:
-                self._dock_stats["final_view"] = asdict(final)
+            encoder_only = fault == "DOCK_FINAL_VIEW_MISSING" and sign_dir * stop_cmd_avg >= target_counts
+            if final is not None or encoder_only:
                 heading = self.imu.snapshot().yaw_deg
                 if not math.isfinite(heading) or abs(wrap_deg(heading - dock.yaw_deg)) > 2.:
                     fault = "DOCK_FINAL_HEADING"
+                elif encoder_only:
+                    self._dock_stats["completion_basis"] = "encoder"
+                    fault = None
             if fault:
                 status, reason = "ABORTED", fault
-            else:
-                self._dock_stats["visual_pose_verified"] = True
+            elif final is not None:
+                self._dock_stats.update(final_view=asdict(final), visual_pose_verified=True,
+                                        completion_basis="vision")
         snap_end = self.imu.snapshot()
         tilt_deg = math.degrees(
             math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))

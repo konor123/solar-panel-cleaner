@@ -7,6 +7,8 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
+import pytest
+
 from spc_control.vertical_api import (
     StoredPlan,
     _sample_attitude,
@@ -431,7 +433,8 @@ def test_serial_tof_keeper_defaults_cover_mcu_fail_latency():
     assert keeper.poll_interval_s == 2.0
 
 
-def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path):
+@pytest.mark.parametrize("basis,expected_outcome", [("vision", "RETURNED"), ("encoder", "RETURN_UNVERIFIED")])
+def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path, basis, expected_outcome):
     class UpstreamHandler(BaseHTTPRequestHandler):
         def log_message(self, *_args: Any) -> None:
             return
@@ -498,7 +501,8 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path):
         assert code == 200 and st["square_job"]["progress"]["dock_observation"]["phase"] == "guide"
         running["flag"] = False
         (job_runs["dir"] / "vertical_20261218T000000Z_summary.json").write_text(
-            json.dumps({"status": "COMPLETED", "abort_reason": None, "dock_return": {"visual_pose_verified": True}}),
+            json.dumps({"status": "COMPLETED", "abort_reason": None,
+                        "dock_return": {"completion_basis": basis, "visual_pose_verified": basis == "vision"}}),
             encoding="utf-8",
         )
 
@@ -508,8 +512,8 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path):
             assert st["square_job"]["active"] is False
             assert st["square_job"]["state"] == "COMPLETED"
             assert st["square_job"]["result"]["coverage_status"] == "COMPLETED"
-            assert st["square_job"]["result"]["outcome"] == "RETURNED"
-            assert st["square_job"]["result"]["dock_return"]["visual_pose_verified"] is True
+            assert st["square_job"]["result"]["outcome"] == expected_outcome
+            assert st["square_job"]["result"]["dock_return"]["visual_pose_verified"] == (basis == "vision")
     finally:
         api.shutdown()
         api.server_close()
