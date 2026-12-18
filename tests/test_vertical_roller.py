@@ -130,7 +130,9 @@ def test_roller_starts_once_per_forward_cleaning_lane(tmp_path):
     summary = make_runner(tmp_path, ctrl).run()
     assert summary["status"] == "COMPLETED"
     assert ctrl.starts == 6
-    assert levels == [10 if leg["action"] in ("uphill", "downhill") else 0 for leg in summary["legs"]] + [0]
+    expected = [10 if leg["action"] in ("uphill", "downhill") else 0 for leg in summary["legs"]]
+    expected.insert(-1, 0)  # Ranging starts with the roller off during the last reverse leg.
+    assert levels == expected + [0]
     with open(summary["files"]["jsonl"], encoding="utf-8") as f:
         for sample in map(json.loads, f):
             assert sample["roller_level_cmd"] == (10 if sample["action"] in ("uphill", "downhill") else 0)

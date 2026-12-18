@@ -400,10 +400,11 @@ def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
     threading.Thread(target=api.serve_forever, daemon=True).start()
 
     try:
-        # 1. Idle status exposes live always-on ToF values & ages
+        # 1. Idle status must mask even a cached rear range
         code, st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/status")
         assert code == 200
-        assert st["rear_tof"] == {"range_mm": 113, "valid": True, "age_sec": 0.4, "clearance_m": None}
+        assert st["rear_tof"] == {"range_mm": None, "valid": False, "age_sec": None, "clearance_m": None}
+        assert st["fusion"]["states"]["rear"] == "DISABLED"
         assert st["tof"]["distances_mm"] == {"2": None, "3": None, "4": 85}
         assert st["tof"]["channel_ages_sec"] == {"2": None, "3": None, "4": 0.4}
 
@@ -516,6 +517,16 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path, 
 
         code, st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r3/status")
         assert code == 200 and st["square_job"]["progress"]["dock_observation"]["phase"] == "guide"
+        assert st["fusion"]["states"]["rear"] == "DISABLED"
+        log = next(job_runs["dir"].glob("vertical_*.jsonl"))
+        row = json.loads(log.read_text())
+        row.update(tof1_active=True, tof1_mono_s=time.monotonic(), tof_mm={"tof4": 90, "tof1": 450})
+        log.write_text(json.dumps(row) + "\n")
+        near = controller.coverage_status()
+        assert near["rear_tof"]["range_mm"] == 450 and near["fusion"]["states"]["rear"] == "OK"
+        row["tof_mm"]["tof1"] = 8191
+        log.write_text(json.dumps(row) + "\n")
+        assert controller.coverage_status()["fusion"]["states"]["rear"] == "UNKNOWN"
         running["flag"] = False
         (job_runs["dir"] / "vertical_20261218T000000Z_summary.json").write_text(
             json.dumps({"status": "COMPLETED", "abort_reason": None,

@@ -75,6 +75,7 @@ try:
         CMD_TOF1_MODE,
         CMD_TOF1_QUERY,
         CMD_TOF1_START,
+        CMD_TOF1_STOP,
         CMD_TOF2_MODE,
         CMD_TOF2_QUERY,
         CMD_TOF2_START,
@@ -107,6 +108,7 @@ except ImportError:  # pragma: no cover - flat bundle fallback
         CMD_TOF1_MODE,
         CMD_TOF1_QUERY,
         CMD_TOF1_START,
+        CMD_TOF1_STOP,
         CMD_TOF2_MODE,
         CMD_TOF2_QUERY,
         CMD_TOF2_START,
@@ -134,7 +136,8 @@ STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
 DEFAULT_TOF_EDGE_HOLD_S = 2.0
-ACTIVE_TOFS = ("tof4", "tof1")
+ACTIVE_TOFS = ("tof4",)
+DOCK_TOF_START_M = 1.0
 SAFE_STOP_X_TOL_DEG = 10.0
 SAFE_STOP_X_DONE_DEG = 5.0
 SAFE_STOP_ALIGN_TIMEOUT_S = 22.0
@@ -788,6 +791,12 @@ class AiCr02Controller:
         self._drain_into_parser(wait_s)
         self._parser.text_lines.clear()
 
+    def stop_rear_tof(self) -> bool:
+        self.drain(0.02)
+        self._send(bytes([CMD_TOF1_STOP]))
+        self._drain_into_parser(0.25)
+        return any(f"cmd=0x{CMD_TOF1_STOP:02x}" in line.lower() for line in self._parser.text_lines)
+
     def stop_side_tofs(self) -> dict[str, bool]:
         """Request stop ranging on the two side channels while stationary."""
         replies = {}
@@ -802,8 +811,9 @@ class AiCr02Controller:
         self,
         mode: int = 0,
         channels: Sequence[str] = ACTIVE_TOFS,
-    ) -> None:
-        """Configure ToF mode and start continuous ranging without stopping sensors."""
+    ) -> bool:
+        """Configure ranging and report whether all requested START commands were acknowledged."""
+        self.drain(0.02)
         for ch in channels:
             pair = _TOF_ENABLE_CMDS.get(ch)
             if pair is None:
@@ -812,7 +822,9 @@ class AiCr02Controller:
             self._send(bytes([mode_cmd, mode & 0xFF]), pace_s=0.05)
             self._send(bytes([start_cmd]), pace_s=0.05)
         self._drain_into_parser(0.25)
+        lines = tuple(line.lower() for line in self._parser.text_lines)
         self._parser.text_lines.clear()
+        return all(any(f"cmd=0x{_TOF_ENABLE_CMDS[ch][1]:02x}" in line for line in lines) for ch in channels)
 
     def _reset_tracks(self) -> None:
         self._last_m1_dir = None
@@ -1160,7 +1172,7 @@ class VerticalTrialRunner:
         tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in downward}
         tof_reinitialized = False
         if any(val is None or not 0 < val < 0xFFFF for val in tofs.values()) and hasattr(self.ctrl, "enable_tofs"):
-            self.ctrl.enable_tofs(mode=0, channels=(*downward, "tof1"))
+            self.ctrl.enable_tofs(mode=0, channels=downward)
             self._sleep(0.3)
             tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in downward}
             tof_reinitialized = True
@@ -1175,7 +1187,7 @@ class VerticalTrialRunner:
             "drv1": asdict(drv1),
             "drv2": asdict(drv2),
             "tof_mm": tofs,
-            "rear_tof1_mm": self.ctrl.query_tof("tof1", timeout_s=0.4),
+            "rear_tof1_mm": None,
             "tof_reinitialized": tof_reinitialized,
         }
 
@@ -1411,7 +1423,9 @@ class VerticalTrialRunner:
             signal.signal(signal.SIGINT, _sig_handler)
             signal.signal(signal.SIGTERM, _sig_handler)
 
+        self._rear_tof_requested = False
         pre = self.preflight()
+        pre["rear_stop_ack"] = self.ctrl.stop_rear_tof()
         print(f"PREFLIGHT OK: {json.dumps(pre)}", flush=True)
 
         route = self._build_route()
@@ -1460,11 +1474,8 @@ class VerticalTrialRunner:
         self._dock_guide = None
         self._dock_stats = {"required": guided, "visual_pose_verified": False, "guided_samples": 0}
         self._dock_stats["tof1_confirmed"] = False
-        departure_mm = pre.get("rear_tof1_mm")
-        self._dock_stop_mm = DOCK_STOP_MM
-        if valid_rear_range(departure_mm) and DOCK_RANGE_MIN_MM <= departure_mm <= DOCK_RANGE_MAX_MM:
-            self._dock_stop_mm = departure_mm
-        self._dock_stats["stop_threshold_mm"] = self._dock_stop_mm
+        self._dock_stats["stop_threshold_mm"] = DOCK_STOP_MM
+        self._dock_stats["tof1_start_distance_m"] = DOCK_TOF_START_M
         if guided and self.dock_source is None and record_video:
             try:
                 dock_feed = RearDockFeed()
@@ -1540,6 +1551,8 @@ class VerticalTrialRunner:
                         initial_stop = "DOCK_INVALID_HEADING"
                     if source is None:
                         self._record_dock_vision_fault("DOCK_CAMERA_REQUIRED")
+                if not initial_stop and not pre["rear_stop_ack"]:
+                    initial_stop = "DOCK_REAR_STOP_FAILED"
                 if not initial_stop:
                     initial_stop = tof_edge_triggered(pre["tof_mm"], min(2000, self.tof_edge_mm), {}, 1)
                 if initial_stop:
@@ -1609,6 +1622,12 @@ class VerticalTrialRunner:
                     self.ctrl.send_stop(disable=True)
                 except Exception as exc:  # pragma: no cover - hardware emergency fallback
                     print(f"WARN send_stop(disable=True) failed: {exc}", flush=True)
+                if self._rear_tof_requested:
+                    try:
+                        self._dock_stats["tof1_stop_ack"] = self.ctrl.stop_rear_tof()
+                    except Exception as exc:
+                        self._dock_stats["tof1_stop_ack"] = False
+                        print(f"WARN ToF1 stop failed: {exc}", flush=True)
                 if live_feed is not None:
                     self._vision_stats["feed"] = live_feed.stats()
                     live_feed.close()
@@ -2016,6 +2035,7 @@ class VerticalTrialRunner:
 
         returning = leg.reverse and leg.action == "reverse_to_dock"
         dock = self._dock_guide if returning else None
+        rear_active = False
         saw_clear = False
         if returning:
             self._dock_stats["extra_reverse_m"] = self.dock_exit_m
@@ -2052,6 +2072,28 @@ class VerticalTrialRunner:
                 stop_cmd_avg = fwd_avg
                 break
 
+            if returning:
+                # The extra reverse allowance is beyond the dock, outside the approach distance.
+                to_origin = remaining / (self.counts_per_meter * scale) - self.dock_exit_m
+                if not rear_active and to_origin <= DOCK_TOF_START_M:
+                    if cycle:
+                        self.ctrl.send_stop()
+                    self._rear_tof_requested = True
+                    self._dock_stats["tof1_started_at_m"] = round(to_origin, 4)
+                    rear_active = self.ctrl.enable_tofs(mode=0, channels=("tof1",))
+                    self._dock_stats["tof1_start_ack"] = rear_active
+                    if not rear_active:
+                        status, reason = "ABORTED", "DOCK_REAR_START_FAILED"
+                        break
+                    if cycle:
+                        d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+                        d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+                        if d1.pos is None or d2.pos is None or d1.fault != 0 or d2.fault != 0:
+                            status, reason = "ABORTED", "DOCK_REAR_TRANSITION_UNVERIFIED"
+                            break
+                        pos1, pos2 = d1.pos, d2.pos
+                    continue
+
             if leg.action == "downhill":
                 if remaining <= downhill_slow_counts:
                     base_code = max(MIN_DRIVE_CODE, min(self.downhill_code, self.slow_code) - 1)
@@ -2066,15 +2108,12 @@ class VerticalTrialRunner:
             obs_map: dict[str, Any] = {}
             dock_dec = None
             rear_mm = None
-            if returning:
-                # The extra distance is a limit beyond the old dock origin.
-                remaining_m = remaining / (self.counts_per_meter * scale)
-                to_origin = remaining_m - self.dock_exit_m
+            if rear_active:
                 rear_mm = self.ctrl.query_tof("tof1")
                 rear_stamp = self._clock()
                 self._dock_stats["approach_tof1_mm"] = rear_mm
                 if valid_rear_range(rear_mm):
-                    if rear_mm <= self._dock_stop_mm:
+                    if rear_mm <= DOCK_STOP_MM:
                         if rear_mm < DOCK_RANGE_MIN_MM or to_origin > .25 or not saw_clear:
                             status, reason = "ABORTED", "DOCK_REAR_OBSTACLE"
                         break
@@ -2227,7 +2266,6 @@ class VerticalTrialRunner:
                 break
 
             if returning or remaining <= near_counts or use_x_diff:
-                # Each reverse command uses a new rear range measurement.
                 d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle, refresh=not returning)
                 if returning and any(d.pos is None or d.fault is None for d in (d1, d2)):
                     status, reason = "ABORTED", "DOCK_ENCODER_UNAVAILABLE"
@@ -2280,6 +2318,8 @@ class VerticalTrialRunner:
                 "tof_mm": tof_sample,
             }
             if returning:
+                sample_doc["tof1_active"] = rear_active
+            if rear_active:
                 sample_doc["tof_mm"]["tof1"] = rear_mm
                 sample_doc["tof1_mono_s"] = rear_stamp
             if dock_dec is not None:
@@ -2338,6 +2378,8 @@ class VerticalTrialRunner:
             drv.speed_erpm != 0 or drv.fault != 0 for drv in (d1_end, d2_end)
         ):
             status, reason = "ABORTED", "DOCK_STOP_UNVERIFIED"
+        if returning and status == "OK" and not rear_active:
+            status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
         if returning and status == "OK":
             readings = []
             for _ in range(3):
@@ -2540,8 +2582,12 @@ class MockAiCr02Controller:
         self,
         mode: int = 0,
         channels: Sequence[str] = ACTIVE_TOFS,
-    ) -> None:
+    ) -> bool:
         self.enable_tof_calls.append((mode, tuple(channels)))
+        return True
+
+    def stop_rear_tof(self) -> bool:
+        return True
 
     def prepare_drive(self) -> None:
         self.enabled = False

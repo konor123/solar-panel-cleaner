@@ -447,7 +447,7 @@ def test_preflight_reinitializes_tofs_only_when_unavailable(tmp_path):
     )
     pre_rec = runner_rec.preflight()
     assert pre_rec["tof_reinitialized"] is True
-    assert ctrl_rec.enable_tof_calls == [(0, ("tof4", "tof1"))]
+    assert ctrl_rec.enable_tof_calls == [(0, ("tof4",))]
     assert pre_rec["tof_mm"] == {"tof4": 85}
 
 

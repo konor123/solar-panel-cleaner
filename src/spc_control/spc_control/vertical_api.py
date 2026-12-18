@@ -338,7 +338,7 @@ def _systemd_unit_stopper(unit_name: str) -> None:
 
 
 class SerialTofKeeper:
-    """Keep AI-CR02 ToF sensors powered/ranging and sample them while idle."""
+    """Keep only the front ToF ranging while idle."""
 
     def __init__(
         self,
@@ -362,6 +362,7 @@ class SerialTofKeeper:
         self._distances: dict[str, int | None] = dict.fromkeys("1234")
         self._updated_at: dict[str, float | None] = dict.fromkeys("1234")
         self._enabled_count = 0
+        self._rear_stop_pending = True
         self._paused = False
         self._state_lock = threading.Lock()
         self._io_lock = threading.Lock()
@@ -393,6 +394,8 @@ class SerialTofKeeper:
     def resume(self) -> None:
         """Allow background ToF polling to resume while idle."""
         with self._state_lock:
+            if self._paused:
+                self._rear_stop_pending = True
             self._paused = False
 
     def snapshot(self) -> tuple[dict[str, int | None], dict[str, float | None]]:
@@ -455,6 +458,8 @@ class SerialTofKeeper:
                 if force_enable:
                     replies = ctrl.stop_side_tofs()
                     print(f"ToF side stop ACK: {replies}", flush=True)
+                if self._rear_stop_pending:
+                    self._rear_stop_pending = not ctrl.stop_rear_tof()
                 for attempt in range(2):
                     if force_enable or attempt:
                         ctrl.enable_tofs(mode=self.tof_mode)
@@ -468,10 +473,6 @@ class SerialTofKeeper:
                 with self._state_lock:
                     self._distances["4"] = front if all_ok else None
                     self._updated_at["4"] = self._clock()
-                rear = ctrl.query_tof("tof1", timeout_s=0.4)
-                with self._state_lock:
-                    self._distances["1"] = rear if valid_rear_range(rear) else None
-                    self._updated_at["1"] = self._clock()
             except Exception:
                 all_ok = False
             finally:
@@ -1088,7 +1089,7 @@ class VerticalApiController:
                 latest = samples[-1]
                 mm = latest.get("tof_mm", {}).get("tof1")
                 stamp = latest.get("tof1_mono_s")
-                if valid_rear_range(mm) and isinstance(stamp, (int, float)):
+                if latest.get("tof1_active") and isinstance(stamp, (int, float)):
                     tof["1"] = mm
                     tof_ages["1"] = self._clock() - stamp
 
@@ -1133,8 +1134,9 @@ class VerticalApiController:
             plan = snap["plan"]
             tof = snap["tof"]
             ages = snap.get("tof_ages") or {k: (0.2 if tof[k] is not None else None) for k in ("2", "3", "4")}
-            rear_age = ages.get("1")
-            rear = tof.get("1")
+            rear_active = bool(snap["active"] and snap["return_stage"] == "reverse_to_dock" and "1" in ages)
+            rear_age = ages.get("1") if rear_active else None
+            rear = tof.get("1") if rear_active else None
             rear_valid = valid_rear_range(rear) and rear_age is not None and 0 <= rear_age <= 5
             error = str(snap["error"] or "")
             front_edge = "OK" if tof.get("4") is not None else "UNKNOWN"
@@ -1226,7 +1228,8 @@ class VerticalApiController:
                     "clearance_m": None,
                 },
                 "fusion": {
-                    "states": {"left": "DISABLED", "right": "DISABLED", "front": front_edge, "rear": "OK"},
+                    "states": {"left": "DISABLED", "right": "DISABLED", "front": front_edge,
+                               "rear": ("OK" if rear_valid else "UNKNOWN") if rear_active else "DISABLED"},
                 },
                 "vertical_config": vertical_cfg,
                 "square_job": {

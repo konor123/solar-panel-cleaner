@@ -59,8 +59,8 @@ def test_side_stop_only_and_idle_recovery(monkeypatch):
     assert not keeper._probe_once(force_enable=True)
     assert not keeper._probe_once(force_enable=False)
     assert events[:2] == [b"\x21", b"\x31"]
-    assert [x for x in events if isinstance(x, str)] == ["tof4", "tof1", "tof4", "tof4", "tof1"]
-    assert {x[0] for x in events[2:] if isinstance(x, bytes)} == {0x10, 0x12, 0x40, 0x42}
+    assert [x for x in events if isinstance(x, str)] == ["tof4", "tof4", "tof4"]
+    assert {x[0] for x in events[2:] if isinstance(x, bytes)} == {0x11, 0x40, 0x42}
 
 
 @pytest.mark.parametrize("bad,reason", [
@@ -109,3 +109,22 @@ def test_departure_fault_before_arming(tmp_path, bad, prefix):
     ctrl.prepare_drive = lambda: pytest.fail("armed with bad front reading")
     runner = VerticalTrialRunner(ctrl, imu, out_dir=tmp_path, stop_file=tmp_path/"stop", sleep_fn=lambda _: None)
     assert runner.run()["abort_reason"].startswith(prefix + ":TOF4")
+
+
+def test_rear_stop_start_require_fresh_matching_ack():
+    ctrl = object.__new__(AiCr02Controller)
+    ctrl._parser = AiCr02StreamParser()
+    ctrl._drain_into_parser = lambda wait: []
+    writes = []
+
+    def send(payload, **kw):
+        writes.append(payload)
+        ctrl._parser.feed(f"RX flag, len=1, cmd=0x{payload[0]:02X}\r\n".encode())
+
+    ctrl._send = send
+    assert ctrl.stop_rear_tof()
+    assert ctrl.enable_tofs(channels=("tof1",))
+    assert writes == [b"\x11", b"\x10\x00", b"\x12"]
+    ctrl._send = lambda *a, **kw: ctrl._parser.feed(b"cmd=0x42\r\n")
+    assert not ctrl.stop_rear_tof()
+    assert not ctrl.enable_tofs(channels=("tof1",))

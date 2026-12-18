@@ -354,7 +354,7 @@ def test_dock_beyond_nominal_origin_stops_inside_extra_distance(tmp_path):
     plant, summary = run_approach(tmp_path, 0., "late_dock")
     result = summary["dock_return"]
     assert summary["status"] == "COMPLETED" and result["tof1_confirmed"]
-    assert result["stop_threshold_mm"] == 112
+    assert result["stop_threshold_mm"] == 113
     assert result["stopped_tof1_mm"] == [112, 112, 112]
     assert plant.travel < .005 * len(plant.commands) < plant.travel + result["extra_reverse_m"]
 
@@ -415,3 +415,66 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch):
     assert dock_res["guided_samples"] == 0
     assert dock_res["tof1_confirmed"] and not dock_res["visual_pose_verified"]
     assert plant.stopped_cleanly and len(plant.commands) >= 158
+
+
+@pytest.mark.parametrize("fault", [None, "start", "obstacle", "exception", "stop"])
+def test_rear_ranging_only_during_final_metre(tmp_path, fault):
+    events = []
+
+    class Approach(ReturnPlant):
+        travel = 1.4
+
+        def stop_rear_tof(self):
+            events.append(("off", len(self.commands), self.stopped_cleanly))
+            return fault != "stop"
+
+        def enable_tofs(self, mode, channels):
+            assert self.returning and channels == ("tof1",)
+            assert self.m1_code == self.m2_code == 0
+            events.append(("on", len(self.commands)))
+            return fault != "start"
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof1":
+                assert self.returning and events[-1][0] in ("on", "read")
+                events.append(("read", len(self.commands)))
+                if fault == "exception":
+                    raise OSError("range read")
+                if fault == "obstacle":
+                    return 44
+            return super().query_tof(ch_name, timeout_s)
+
+    imu = MockImuReader()
+    plant = Approach(imu, 0., None)
+    runner = VerticalTrialRunner(plant, imu, dock_source=plant, vision_lane_mode="off",
+                                 out_dir=tmp_path, stop_file=tmp_path / "stop",
+                                 counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
+                                 clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    if fault == "exception":
+        with pytest.raises(OSError, match="range read"):
+            runner.run()
+    else:
+        summary = runner.run()
+        if fault == "stop":
+            assert summary["abort_reason"] == "DOCK_REAR_STOP_FAILED"
+            assert not plant.commands and len(events) == 1
+            return
+        assert summary["dock_return"]["tof1_started_at_m"] == 1.
+        if fault:
+            assert summary["abort_reason"] == ("DOCK_REAR_START_FAILED" if fault == "start"
+                                               else "DOCK_REAR_OBSTACLE")
+        else:
+            assert summary["dock_return"]["tof1_confirmed"]
+            with open(summary["files"]["jsonl"]) as stream:
+                rows = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
+            assert len(rows) > 80
+            for i, row in enumerate(rows):
+                assert row["tof1_active"] == (i >= 80)
+                assert ("tof1" in row["tof_mm"]) == ("tof1_mono_s" in row) == (i >= 80)
+                assert "tof4" in row["tof_mm"]
+    assert events[0][0] == "off" and events[1] == ("on", 80)
+    assert sum(e[0] == "on" for e in events) == 1
+    assert events[-1] == ("off", len(plant.commands), True)
+    if fault:
+        assert len(plant.commands) == 80
