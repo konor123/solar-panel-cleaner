@@ -221,6 +221,21 @@ PYTHONPATH=src/spc_control python3 tools/lane_report.py lanes.csv --spacing-m 0.
 - 예: `r = 100 mm -> rear_gap = 50 mm`, `Z = 150 mm`다.
 - 태그 크기·거리·각도와 `TOF1` 기하가 일치하지 않으면 진입을 중단한다.
 
+<a id="dock-face"></a>
+
+### 도크 전면 외형 관측
+
+후방 카메라의 원영상에서 황동색 접점 한 쌍을 찾고, 접점 간격·기울기를 기준으로 검은 전면의 상하좌우 경계를 확인한다. 단일 후보가 확인되면 좌상단 기준 픽셀 좌표로 전면 상자 `(x, y, width, height)`와 영상 좌우 접점 중심 `(u, v)`를 출력한다. 접점이나 경계가 사라지거나 후보가 여러 개면 해당 프레임은 미검출이다.
+
+OpenCV와 NumPy를 설치한 환경에서 저장소 루트의 [리플레이 도구](../../tools/dock_face_replay.py)에 사진 또는 영상을 전달하면 프레임별 JSON을 출력한다.
+
+```bash
+PYTHONPATH=src/spc_vision python3 tools/dock_face_replay.py rear.jpg
+PYTHONPATH=src/spc_vision python3 tools/dock_face_replay.py rear.mkv > dock.jsonl
+```
+
+ROS 2에서 `ros2 run spc_vision dock_face`를 실행하면 `/camera/sync/cam2/image_raw`의 `rear_cam` RGB8 영상을 구독한다. 출력은 `/spc/vision/rear/dock_face`의 [DockFaceObservation](../../src/spc_interfaces/msg/DockFaceObservation.msg)이며 입력 영상의 노출 시각을 보존한다. `detected`가 참일 때만 좌표가 유효하다. 거리·차체 정렬과 진입 판정은 별도의 태그·ToF 관측을 사용한다.
+
 ### 4.2 이중 AprilTag 배치
 
 두 마커 모두 `DICT_APRILTAG_36h11`, `fx = 658.5 px` 기준이다.

@@ -17,6 +17,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/GridObservation.msg"
   "msg/CameraGridFeatures.msg"
   "msg/LocalizationHealth.msg"
+  "msg/DockFaceObservation.msg"
   "msg/DockingStatus.msg"
   "msg/HardwareStatus.msg"
   "srv/SetArmState.srv"

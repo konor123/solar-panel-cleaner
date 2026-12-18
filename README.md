@@ -72,7 +72,7 @@ ros2 run spc_hw_bridge sensor_capture
 
 ## P1 비전 통합
 
-1차 목표는 차선 유지입니다. 전·후방 원영상에서 [기준 격자선의 횡편차와 방향 오차](docs/spec/03-vision-localization-control-docking.md#camera-lane)를 관측합니다. 2차 목표는 이동거리 보정, 3차 목표는 충전 도크 인식입니다.
+1차 목표는 차선 유지입니다. 전·후방 원영상에서 [기준 격자선의 횡편차와 방향 오차](docs/spec/03-vision-localization-control-docking.md#camera-lane)를 관측합니다. 2차 목표는 이동거리 보정입니다. 3차 목표인 충전 도크 인식에서는 [후방 영상의 도크 전면과 두 접점](docs/spec/03-vision-localization-control-docking.md#dock-face)을 검출합니다.
 
 ## P1 오프라인 검증
 

@@ -10,6 +10,7 @@ from .grid import grid_features
 from .ipm import PanelMap, build_map, holdout_errors
 from .lane import LaneReference, lane_error
 from .masks import valid_mask
+from .raw_image import rgb8_view
 
 
 @dataclass(frozen=True)
@@ -49,15 +50,9 @@ class CameraGrid:
         return cls(expected_frame, version, mapping, config["width_m"], threshold, vibration, lane)
 
     def observe(self, msg):
-        if msg.encoding != "rgb8":
-            raise ValueError("expected an rgb8 source image")
         if (msg.height, msg.width) != self.panel_map.source_shape:
             raise ValueError("capture resolution differs from calibration")
-        packed = msg.width * 3
-        if msg.step < packed or len(msg.data) != msg.step * msg.height:
-            raise ValueError("invalid RGB row layout")
-        rows = np.frombuffer(msg.data, np.uint8).reshape(msg.height, msg.step)
-        rgb = rows[:, :packed].reshape(msg.height, msg.width, 3).astype(np.uint16)
+        rgb = rgb8_view(msg).astype(np.uint16)
         red, green, blue = rgb.transpose(2, 0, 1)
         gray = ((77 * red + 150 * green + 29 * blue + 128) >> 8).astype(np.uint8)
         raw_mask = valid_mask(gray, vibration_px=self.vibration_px)
