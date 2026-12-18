@@ -57,6 +57,7 @@ class CameraLaneReplay:
         self.axis_x = -line[2] / line[0]
         self.axis_angle = math.atan(-line[1] / line[0])
 
+        self.plane_to_image = homography
         self.length = (rows - 1) * PITCH_MM
         self.depths = np.linspace(0, self.length, 65)
         self.cross = np.arange(-136, 137)

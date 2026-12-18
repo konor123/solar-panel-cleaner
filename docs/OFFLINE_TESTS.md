@@ -35,6 +35,23 @@ CSV 헤더는 `camera,frame,boundary_index,row_index,u_px,v_px`다. 기준 사�
 
 `offset_mm`는 가장 가까운 기준 가로선에서 측정하며, **영상 중앙선의 횡좌표 − 관측된 셀 중앙선의 횡좌표**로 계산한다. `angle_deg`는 카메라에서 멀어지는 방향으로 본 두 직선의 방향각 차이다. 둘 다 각 카메라 화면 오른쪽이 양수다. 이 출력은 반복 셀의 국소 관측이며, 절대 셀 번호와 차체 기준 TF는 별도 측량이 필요하다.
 
+<a id="grid-travel"></a>
+
+## 직선 이동거리 보정 재생
+
+[거리 재생 도구](../tools/grid_distance_replay.py)는 차선 추적과 같은 카메라별 기준 사진·교차점 CSV를 사용한다. 두 카메라 모두 셀 열 내부의 가로선 두 개 이상에서 160 mm 주기를 확인해야 한다. 장착 상태가 일정한 동일 평면 직선 구간에서 전진을 양수, 후진을 음수로 기록한다. 선회 및 모듈 이음매를 건너 새로 시작한 구간은 따로 평가한다.
+
+```bash
+PYTHONPATH=src/spc_localization python3 tools/grid_distance_replay.py grid-points.csv front-ref.jpg rear-ref.jpg samples.csv \
+  --max-speed-mm-s 200 --phase-error-mm 6 --agreement-mm 10 --max-skew-ms 5
+```
+
+`samples.csv` 헤더는 `front_ns,rear_ns,front_image,rear_image,encoder_ns,encoder_mm`다. 세 시각은 같은 단조 시계의 실제 취득 시각(ns)이며 카메라는 노출 시각을 사용한다. 영상 경로는 CSV 기준이다. 인코더는 같은 직선 축의 부호 있는 누적거리(mm)다. 인코더가 없는 기록은 두 인코더 칸을 전 행에서 비우면 양안 변위만 출력한다.
+
+명령의 수치는 영상 변위 주입 시험에 사용한 예다. 실측 구간에는 실제 속도 상한과 프레임 간 위상 차의 총 오차 상한(투영·자세·슬립 모델 오차 포함), 허용 양안 거리 차, 허용 시각 차를 지정한다. 각 카메라에서 `속도 상한 × 실제 노출 간격 + 오차 상한 < 80 mm`일 때만 한 셀 이내의 부호 변화를 결정한다. 두 카메라의 증분과 누적 변위가 시각 차를 포함해 허용 범위에 들어야 한다.
+
+각 출력에서 `travel_mm`는 최초 유효 쌍을 원점으로 한 양안 평균 변위다. `correction_mm = travel_mm − encoder_delta_mm`를 인코더 구간 거리에 더하면 영상 기준 거리가 된다. 단위 셀마다 위치가 반복되므로 기준 없이 끊어진 두 촬영 세트를 이어 붙일 수 없다. 첫 무효 행은 사유만 거리값 없이 출력하고 종료 코드 1로 중단한다. 입력 오류는 2, 정상 구간 완료는 0이다.
+
 ## 오프라인 모델
 
 ```bash
