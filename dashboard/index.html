@@ -1,6 +1,6 @@
 <!doctype html><html lang="ko"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width,initial-scale=1"><title>SOLARIX 관제실 · SC-01</title><link rel="stylesheet" href="/ui.css"><script defer src="/ui.js"></script></head>
-<body><header><div><div class="brand"><svg viewBox="0 0 40 40"><rect width="40" height="40" rx="11" fill="#00b797"/><g fill="#fff" transform="translate(11 10) skewX(-13)"><path d="M0 0h9v9H0zM11 0h9v9h-9zM0 11h9v9H0zM11 11h9v9h-9z"/></g></svg> SOLARIX <span>관제실</span></div><div class="spacer"></div><span id="conn">연결 확인 중</span><button id="pair" hidden>모바일 연결</button></div></header>
-<main><div class="line"><div><small>SC-01　/　세로 N자 패널 청소 제어</small><h1>주행 모니터</h1></div><nav><button class="sel" id="live">실시간</button><button id="log">기록 재생</button></nav></div>
+<body><header><div><div class="brand"><img id="companyCi" src="company-ci.png" alt="제조사 로고" width="154" height="40" hidden><h1>SOLARIX</h1></div><div class="spacer"></div><span id="conn">연결 확인 중</span><button id="pair" hidden>모바일 연결</button></div></header>
+<main>
 <div id="safetybar"><button id="estop" disabled>■ 비상정지</button><button id="reset" disabled>비상정지 리셋</button><div id="driveActions">
 <button id="plan" disabled>계획 확인</button><button id="start" disabled>청소 시작</button>
 <button id="home" disabled>복귀 요청</button><button id="stop" disabled>정지 요청</button></div>
@@ -18,7 +18,7 @@
 <div class="route"><article class="map"><div class="line"><h2 id="title">경로 지도</h2><span id="mode"></span></div>
 <svg id="plot" viewBox="0 0 640 328" role="img" aria-label="장치 추정 주행 경로"></svg>
 <div class="line legend"><span id="legend">● &nbsp;장치 추정 위치</span><span id="coord"></span></div>
-<div id="playback" hidden><div class="line"><button id="play">재생</button><input type="range" min="0" max="1000" id="seek" value="1000" aria-label="기록 탐색"><span id="time"></span><button id="rate">4×</button></div></div></article>
+</article>
 <article class="progress-card"><div class="card-head"><h2 id="progressHeading">청소 진행률</h2><b id="progressValue">—</b></div>
 <div class="meter" id="coverageMeter" role="progressbar" aria-labelledby="progressHeading" aria-valuemin="0" aria-valuemax="100"><i></i></div><small id="progressInfo">작업 정보 대기</small></article></div><article class="tilt roll" aria-labelledby="rollHeading">
       <div class="card-head"><h2 id="rollHeading">수평 기울기</h2><span>ROLL</span></div>
@@ -51,6 +51,5 @@
 <div class="fields" style="margin-top:8px"><label>X축 위바퀴 비<input id="xRatio" type="number" step=".001" min=".5" max="1" value="0.988"></label><label>도크 이탈 (m)<input id="dockExit" type="number" step=".05" min=".1" value="0.50"></label></div>
 <div id="startWhy" role="status"></div>
 <footer>통신이 끊겨도 기체는 움직일 수 있습니다. 현장 비상정지 장치를 사용하세요.</footer></article>
-<article id="events" hidden><h2>기록 구간으로 이동</h2><div id="jumps"></div><footer>2026.12.16 · 14:53 수집본<br>상단 비상정지는 실장치용입니다.</footer></article>
 </div></section><div class="line bottom"><span id="dest"></span><a id="vendor" hidden target="_blank" rel="noreferrer">제조사 제어 화면 ↗</a></div>
 </main><dialog id="modal"><form method="dialog"><button>닫기</button></form><h2>내부망 모바일 연결</h2><p>같은 네트워크에서 QR을 스캔하세요. 이 링크는 운영자용입니다. 서버를 다시 시작하면 만료됩니다.</p><img id="qr" alt="대시보드 연결 QR"><button id="copy">연결 링크 복사</button><p id="cert"></p></dialog></body></html>

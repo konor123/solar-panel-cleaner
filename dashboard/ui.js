@@ -1,6 +1,9 @@
 const $=id=>document.getElementById(id), txt=(id,t)=>$(id).textContent=t, num=v=>Number.isFinite(v)?v.toFixed(2):'—'
+const companyCi=$('companyCi')
+companyCi.addEventListener('load',()=>{companyCi.hidden=false})
+if(companyCi.naturalWidth>0)companyCi.hidden=false
 if(location.hash){sessionStorage.setItem('key',location.hash.slice(1));history.replaceState(null,'','/')}
-let live={},archive=false,records,at=0,rate=4,playing=false,trail=[],job,plan,planSegments=[],link,busy=false,auth=false,now=0
+let live={},trail=[],job,plan,planSegments=[],link,busy=false,auth=false,now=0
 async function api(path,data){
  const requestedAt=performance.now()
  const res=await fetch('/'+path,{method:data?'POST':'GET',headers:{'X-Solar':'1','Authorization':'Bearer '+(sessionStorage.getItem('key')||''),'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(data?13000:8500)})
@@ -19,23 +22,8 @@ function add(el,cls,content,tag='div'){
 const phases={scan:'행 청소',lane_turn:'방향 전환',lane_shift:'행 이동',return:'복귀',return_turn:'복귀 회전',side_recovery:'측면 경계 대응',exit_dock:'도크 이탈',turn_uphill:'상향 회전',uphill:'업힐 청소',turn_across:'차선 회전',shift_lane:'차선 이동',turn_into_lane:'진입 회전',downhill:'다운힐 청소',turn_for_reverse:'후진 정렬',reverse_to_dock:'직선 후진 복귀',IDLE:'대기',RUNNING:'주행 중',PREPARING:'준비 중',COMPLETED:'완료',STOPPED:'정지',STOPPED_FAULT:'오류 정지',DRIVE:'주행 중'}
 function draw(path,pos){
  const valid=p=>p&&Number.isFinite(p[0])&&Number.isFinite(p[1])
- const segs=archive?[]:(planSegments.length?planSegments:(live.plan_segments||[]))
+ const segs=planSegments.length?planSegments:(live.plan_segments||[])
  const points=path.filter(valid)
- if(archive){
-  const xs=points.map(p=>p[0]),ys=points.map(p=>p[1])
-  let l=Math.min(-.5,...xs),r=Math.max(3.75,...xs),b=Math.min(-.35,...ys),t=Math.max(1.95,...ys)
-  const x=v=>42+568*(r-v)/(r-l),y=v=>22+267*(t-v)/(t-b)
-  let s='<defs><pattern id="mesh" width="16" height="16" patternUnits="userSpaceOnUse"><path d="M16 0H0V16" fill="none" stroke="#466577" stroke-opacity=".36"/></pattern></defs><rect x="42" y="22" width="568" height="267" rx="5" fill="#163749"/><rect x="42" y="22" width="568" height="267" fill="url(#mesh)"/>'
-  for(let i=0;i<=3;i++)s+='<text x="'+x(i)+'" y="312" fill="#91b4be" text-anchor="middle" font-size="13">'+i+' m</text>'
-  for(let i=0;i<=1.5;i+=.5)s+='<text x="10" y="'+(y(i)+4)+'" fill="#91b4be" font-size="13">'+i.toFixed(1)+'</text>'
-  for(let i=0;i<4;i++)s+='<path d="M'+x(0)+' '+y(i*1.4/3)+'H'+x(3)+'" stroke="#98c4d8" stroke-width="2" stroke-dasharray="7 6"/>'
-  if(valid(pos)){
-   s+='<polyline points="'+points.map(p=>x(p[0])+','+y(p[1])).join(' ')+'" fill="none" stroke="#4fe4ba" stroke-width="3.6" stroke-linejoin="round"/><g transform="translate('+x(pos[0])+' '+y(pos[1])+') rotate('+(-Number(pos[2]||0)*180/Math.PI)+')"><circle r="18" fill="#00d098" opacity=".26"/><path d="M-12 0L9 -9 5 0 9 9Z" fill="#ffc361" stroke="#fff" stroke-width="2"/></g>'
-  }
-  $('plot').innerHTML=s
-  txt('coord',valid(pos)?'진행 '+num(pos[0])+' m　횡 '+num(pos[1])+' m':'좌표 미수신')
-  return
- }
  const segPts=[]
  for(const sg of segs){if(sg?.a)segPts.push([sg.a.x,sg.a.y]);if(sg?.b)segPts.push([sg.b.x,sg.b.y])}
  const all=[...points,...segPts,...(valid(pos)?[[pos[0],pos[1]]]:[])]
@@ -81,7 +69,7 @@ function warnings(){
 function describe(k){return k==='FAULT'?'장치 진단 FAULT':issues[k]||k}
 function buttons(){
  if(plan&&Date.now()>=deadline){plan=null;expired=true;txt('msg','')}
- const ok=live.online&&!archive, enable=ok&&live.enabled&&!busy
+ const ok=live.online, enable=ok&&live.enabled&&!busy
  $('plan').disabled=!enable||live.active||live.pending
  const why=[]
  if(!ok)why.push('로봇 연결 확인 필요')
@@ -109,7 +97,7 @@ function buttons(){
  reason.className=why.length||faults.length?'blocked':'clear'
  $('home').disabled=!enable||!live.active||!live.own
  $('stop').disabled=!ok||!(live.active&&live.own||live.pending)
- $('arm').hidden=!live.local||archive
+ $('arm').hidden=!live.local
  txt('arm',live.enabled?'제어 잠금':'제어 허용')
  txt('notice',!ok?'실시간 연결 필요':!live.enabled?'관제 PC에서 10분간 제어를 허용할 수 있습니다.':live.active?'진행 중인 작업을 확인하세요.':'청소 계획만 확인해도 로봇은 움직이지 않습니다.')
  for(const id of ['length','width','uphillScale','downhillScale','xRatio','dockExit'])if($(id))$(id).disabled=busy||!!live.active
@@ -118,55 +106,47 @@ let attitudeTimer
 function renderInstruments(d){
  clearTimeout(attitudeTimer)
  const remaining=(d.attitudeExpires||0)-performance.now()
- if(!archive&&remaining>0)attitudeTimer=setTimeout(()=>renderInstruments(live),Math.ceil(remaining))
+ if(remaining>0)attitudeTimer=setTimeout(()=>renderInstruments(live),Math.ceil(remaining))
 
  for(const axis of ['roll','pitch']){
   const value=d.attitude?.[axis+'_deg']
-  const valid=!archive&&d.online&&remaining>0&&Number.isFinite(value)
+  const valid=d.online&&remaining>0&&Number.isFinite(value)
   const card=document.querySelector('.tilt.'+axis)
   card.classList.toggle('available',valid)
   card.style.setProperty('--angle',(valid?-value:0)+'deg')
   txt(axis+'Value',valid?value.toFixed(1)+'°':'—')
-  txt(axis+'Source',valid?'IMU 추정':archive?'기록 없음':'측정 대기')
+  txt(axis+'Source',valid?'IMU 추정':'측정 대기')
  }
  const coverage=d.coverage
  const pct=coverage?.percent
- const valid=!archive&&d.online&&Number.isFinite(pct)&&pct>=0&&pct<=100
+ const valid=d.online&&Number.isFinite(pct)&&pct>=0&&pct<=100
  const meter=$('coverageMeter')
  if(valid)meter.setAttribute('aria-valuenow',pct)
  else meter.removeAttribute('aria-valuenow')
  meter.firstElementChild.style.width=(valid?pct:0)+'%'
  txt('progressValue',valid?Number(pct.toFixed(1))+'%':'—')
  txt('progressInfo',valid&&Number.isInteger(coverage.done)&&Number.isInteger(coverage.total)?
-  '완료 '+coverage.done+' / '+coverage.total+'행':archive?'기록에 완료 행 정보 없음':valid?'완료 행 기준':d.online&&!d.job?'작업 대기':'작업 정보 대기')
+  '완료 '+coverage.done+' / '+coverage.total+'행':valid?'완료 행 기준':d.online&&!d.job?'작업 대기':'작업 정보 대기')
 }
 function render(){
  renderSafety()
- let d=live,path=trail
- if(archive){
-  let i=records.findIndex(r=>r[0]>=at);if(i<0)i=records.length-1
-  const q=records[i];path=records.slice(0,i+1).map(r=>r.slice(3,6))
-  d={kind:q[1],row:q[2],rows:4,pos:q.slice(3,6),sensors:q.slice(6,9),heading:q[9],edges:{right:q[10]},patch:'v63r4_custom_area_20261216',state:i===records.length-1?'STOPPED_FAULT':'DRIVE'}
-  $('seek').value=at;txt('time',fmt(at)+' / '+fmt(records.at(-1)[0]))
- }
+ const d=live
  txt('conn',auth?'접속 키 필요':live.online?'● 연결됨 · '+(live.via==='USB'?'USB':'Wi-Fi'):'○ 연결 끊김')
  $('pair').hidden=!live.local||!live.lan
- $('vendor').hidden=archive||!live.online||live.via==='USB'
+ $('vendor').hidden=!live.online||live.via==='USB'
  if(!$('vendor').hidden)$('vendor').href='http://'+live.via+':8090/v63r3/flat-5m5-return-precision.html'
- txt('dest',archive?'보관 기록 · c138b9e4':live.online?'SC-01　·　'+live.via+':8091　/　'+(live.lan||'로컬 전용'):'SC-01')
- let alert=auth?'관제 PC에서 모바일 연결을 누른 뒤 QR을 스캔하세요.':!live.online?'실시간 통신 끊김 · 네트워크와 로봇 전원을 확인하세요.':[live.active?'실제 작업 진행 중 · '+(phases[live.kind]||live.state):'',warnings().length?'진단 경고 · 상세 내용 확인 필요':'',!live.encoder?'엔코더 준비 미확인':'',live.error].filter(Boolean).join('　/　')||'실시간 상태 수신 중'
- if(archive)alert='기록 재생 중 · 상단 비상정지는 실장치에 전송됩니다.'+(live.active?'　|　실제 장치 작업 진행 중':'')
- txt('alert',alert);$('alert').className=(!archive&&live.ready&&!warnings().length)?'good':''
- txt('mode',archive?'기록　12.16':live.online?'실시간':'오프라인')
- txt('legend',archive?'━ 추정 경로　┄ 계획선':planSegments.length||live.plan_segments?.length?'● 현재 위치　┄ N자 경로　━ R 후진복귀':'● 장치 추정 위치')
+ txt('dest',live.online?'SC-01　·　'+live.via+':8091　/　'+(live.lan||'로컬 전용'):'SC-01')
+ const alert=auth?'관제 PC에서 모바일 연결을 누른 뒤 QR을 스캔하세요.':!live.online?'실시간 통신 끊김 · 네트워크와 로봇 전원을 확인하세요.':[live.active?'실제 작업 진행 중 · '+(phases[live.kind]||live.state):'',warnings().length?'진단 경고 · 상세 내용 확인 필요':'',!live.encoder?'엔코더 준비 미확인':'',live.error].filter(Boolean).join('　/　')||'실시간 상태 수신 중'
+ txt('alert',alert);$('alert').className=(live.ready&&!warnings().length)?'good':''
+ txt('mode',live.online?'실시간':'오프라인')
+ txt('legend',planSegments.length||live.plan_segments?.length?'● 현재 위치　┄ N자 경로　━ R 후진복귀':'● 장치 추정 위치')
  renderInstruments(d)
- draw(path,d.pos)
+ draw(trail,d.pos)
  $('stats').replaceChildren()
  const fields=[['작업 상태',phases[d.state]||d.state],['진행 단계',phases[d.kind]||d.kind],['현재 행',d.row?d.row+' / '+(d.rows||'—'):'—'],['방향 오차',d.heading==null?'—':num(d.heading)+'°']]
- if(!archive)fields.push(['구동부',d.base==='LOCKED'?'잠김':d.base],['엔코더',!d.online?'—':d.encoder?'준비':'미확인'],['진단',d.diag],['ROS',!d.online?'—':d.ros?'연결됨':'미연결'])
- else fields.push(['우측 경계',d.edges.right],['기록 종료','정렬 오류'])
+ fields.push(['구동부',d.base==='LOCKED'?'잠김':d.base],['엔코더',!d.online?'—':d.encoder?'준비':'미확인'],['진단',d.diag],['ROS',!d.online?'—':d.ros?'연결됨':'미연결'])
  for(const [k,v] of fields){const row=add($('stats'),'line',k);add(row,['미확인','FAULT','EDGE','오류 정지','정렬 오류'].includes(v)?'warn':'',v||'—','b')}
- txt('build',d.patch||'버전 미확인');txt('clock',archive?'기록':live.online?new Date(now).toLocaleTimeString('ko-KR'):'—')
+ txt('build',d.patch||'버전 미확인');txt('clock',live.online?new Date(now).toLocaleTimeString('ko-KR'):'—')
  $('ranges').replaceChildren()
  ;['전방','좌측','우측','후방'].forEach((label,j)=>{
   const i=[2,0,1,3][j],edge=d.edges?.[['left','right','front','rear'][i]]==='EDGE'
@@ -180,41 +160,10 @@ async function poll(){
  if(live.active&&live.pos?.[0]!=null){trail.push(live.pos);if(trail.length>3600)trail.shift()}
  render();setTimeout(poll,2000)
 }
-const fmt=v=>Math.floor(v/60)+':'+String(Math.floor(v%60)).padStart(2,'0')
-function pause(){playing=false;txt('play','재생')}
-function switchMode(on){
- stopCameras()
- $('driveActions').hidden=on
- for(const side of ['front','rear'])$(side+'Panel').hidden=on
- archive=on;pause();plan=null;txt('msg','')
- updateTabs($('overviewTab'))
- for(const id of ['events','playback'])$(id).hidden=!on
- $('controls').hidden=on;$('live').className=on?'':'sel';$('log').className=on?'sel':''
- render()
-}
-$('live').onclick=()=>switchMode(false)
-$('log').onclick=async()=>{
- try{records??=await api('replay')}catch(e){txt('alert',e.message);return}
- at=records.at(-1)[0];$('seek').max=at;$('seek').step=.01;switchMode(true)
-}
-$('seek').oninput=e=>{at=+$('seek').value;render()}
-$('rate').onclick=()=>{rate=({1:2,2:4,4:8,8:1})[rate];txt('rate',rate+'×')}
-$('play').onclick=()=>{if(playing)return pause();if(at>=records.at(-1)[0])at=0;playing=true;txt('play','일시정지')}
-setInterval(()=>{if(archive&&playing){at=Math.min(at+.1*rate,records.at(-1)[0]);if(at>=records.at(-1)[0])pause();render()}},100)
-for(const [s,t] of [[0,'1행 시작'],[67.23,'2행 시작'],[132.82,'3행 시작'],[200.48,'4행 시작'],[223.91,'복귀 회전'],[301.9,'우측 경계 감지'],[318.92,'우측 경계 재감지']]){
- add($('jumps'),'',fmt(s)+'　'+t,'button').onclick=()=>{
-  pause();at=s;render()
-  if(mobileLayout.matches){
-   openTab($('overviewTab'))
-   $('overviewTab').focus()
-  }
- }
-}
 $('pair').onclick=async()=>{const p=await api('pair');link=p.url;$('qr').src='data:image/png;base64,'+p.qr;txt('cert','자체 인증서 SHA-256　'+p.sha);$('modal').showModal()}
 $('copy').onclick=async()=>{await navigator.clipboard.writeText(link);txt('copy','복사 완료')}
 for(const id of ['length','width','uphillScale','downhillScale','xRatio','dockExit'])if($(id))$(id).oninput=()=>{plan=null;planSegments=[];expired=false;txt('msg','');buttons()}
 async function command(act,body){
- if(archive)return
  if(act!=='stop')busy=true
  buttons();txt('msg','요청 확인 중…')
  try{
@@ -255,16 +204,16 @@ function renderSafety(){
  txt('pair','모바일 연결')
  txt('safeState',d.online?'실장치 · '+(d.safety||'상태 미확인')+' / '+(d.base||'—'):'실장치 연결 미확인')
  $('estop').disabled=!d.online||sendingStop
- $('reset').disabled=!d.online||!d.local||!d.resettable||archive||sendingStop||resetBusy
- txt('safeHint',!d.online?'통신 미확인 · 현장 비상정지 장치를 사용하세요.':!d.local?'리셋은 관제 PC에서만 가능합니다.':archive?'기록 재생 중에도 비상정지는 실제 로봇에 적용됩니다.':d.resettable?'위험이 해소된 후에만 리셋하세요.':'비상정지 잠금과 구동 차단 확인 시 리셋 가능')
+ $('reset').disabled=!d.online||!d.local||!d.resettable||sendingStop||resetBusy
+ txt('safeHint',!d.online?'통신 미확인 · 현장 비상정지 장치를 사용하세요.':!d.local?'리셋은 관제 PC에서만 가능합니다.':d.resettable?'위험이 해소된 후에만 리셋하세요.':'비상정지 잠금과 구동 차단 확인 시 리셋 가능')
  const arr=d.issues||[]
- $('faults').hidden=archive||!arr.length
+ $('faults').hidden=!arr.length
  txt('issueTitle','진단 상세 · '+arr.length+'건　'+(issues[arr[0]]||arr[0]||''))
  $('issueList').replaceChildren()
  for(const v of arr)add($('issueList'),'',(issues[v]||'진단 항목')+'　'+v)
 }
 async function safetyRequest(reset){
- if(reset&&(!live.local||!live.resettable||archive||!confirm('기체의 안전과 주변을 직접 확인했습니까? 소프트웨어 비상정지 잠금을 해제합니다. 일반 FAULT는 해제되지 않습니다.')))return
+ if(reset&&(!live.local||!live.resettable||!confirm('기체의 안전과 주변을 직접 확인했습니까? 소프트웨어 비상정지 잠금을 해제합니다. 일반 FAULT는 해제되지 않습니다.')))return
  if(reset)resetBusy=true
  else sendingStop=true
  plan=null;live.enabled=false;buttons();renderSafety()
@@ -279,7 +228,7 @@ async function safetyRequest(reset){
 }
 $('estop').onclick=()=>{stopCameras();safetyRequest(false)}
 $('reset').onclick=()=>safetyRequest(true)
-setInterval(()=>{if(plan&&!archive)buttons()},1000)
+setInterval(()=>{if(plan)buttons()},1000)
 function cameraChannel(side){
  const preview=$(side+'Preview'),toggle=$(side)
  const info=message=>txt(side+'Info',message)
@@ -303,7 +252,7 @@ function cameraChannel(side){
   if(!on)return
  const updates=[]
  let failures=0
- const current=()=>generation===generationId&&enabled&&!archive&&!document.hidden
+ const current=()=>generation===generationId&&enabled&&!document.hidden
  async function receive(){
   if(!current())return
   const start=performance.now(), controller=new AbortController()
@@ -382,8 +331,6 @@ function updateTabs(tab){
  selectedTab=tab
  const mobile=mobileLayout.matches
  $('mobileTabs').hidden=!mobile
- $('camerasTab').hidden=archive
- txt('settingsTab',archive?'기록 구간':'작업 설정')
  for(const button of mobileTabs){
   const active=button===tab
   const panel=$(button.getAttribute('aria-controls'))
