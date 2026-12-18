@@ -2011,7 +2011,7 @@ class VerticalTrialRunner:
         rear_active = False
         saw_clear = False
         if returning:
-            self._dock_stats["extra_reverse_m"] = self.dock_exit_m
+            self._dock_stats["extra_reverse_m"] = leg.x_m
         if cleaning:
             for motor, driver in (("m1", drv1_0), ("m2", drv2_0)):
                 if driver.fault != 0:
@@ -2047,7 +2047,7 @@ class VerticalTrialRunner:
 
             if returning:
                 # The extra reverse allowance is beyond the dock, outside the approach distance.
-                to_origin = remaining / (self.counts_per_meter * scale) - self.dock_exit_m
+                to_origin = -prev_xy[0] - progress / (self.counts_per_meter * scale)
                 if not rear_active and to_origin <= DOCK_TOF_START_M:
                     if cycle:
                         self.ctrl.send_stop()

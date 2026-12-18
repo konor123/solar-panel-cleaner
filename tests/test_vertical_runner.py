@@ -249,9 +249,10 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert rows[-2]["action"] == "turn_for_reverse"
     rev_row = rows[-1]
     assert rev_row["action"] == "reverse_to_dock"
-    assert float(rev_row["cmd_dist_cm"]) == 320.0
+    assert float(rev_row["cmd_dist_cm"]) == 362.0
+    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.77)
     assert [int(rows[i]["target_counts"]) for i in (0, 2, 4, 6, 24)] == [
-        2_205_000, 16_200_000, 3_150_000, 9_000_000, 20_160_000,
+        2_205_000, 16_200_000, 3_150_000, 9_000_000, 22_806_000,
     ]
     with open(summary["files"]["jsonl"], encoding="utf-8") as stream:
         turns = [s for s in map(json.loads, stream) if s["action"] == "turn_for_reverse"]
@@ -259,6 +260,24 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert all(s["cmd"][0] != s["cmd"][2] and s["cmd"][1] == s["cmd"][3] for s in turns)
     assert all("arc_dx_m" not in s for s in turns)
     assert 0.85 <= float(rev_row["x_wheel_ratio"]) <= 1.15
+
+
+def test_return_extends_limit_without_delaying_rear_guard(tmp_path):
+    imu = MockImuReader()
+    ctrl = MockAiCr02Controller(imu, counts_per_step=300_000)
+    runner = VerticalTrialRunner(
+        ctrl, imu, dock_exit_m=0.25, out_dir=tmp_path, stop_file=tmp_path / "stop",
+        sleep_fn=lambda _: None, settle_s=0.0,
+    )
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    assert summary["legs"][-2]["target_x_m"] == -2.75
+    reverse = summary["legs"][-1]
+    assert reverse["target_x_m"] == pytest.approx(0.55)
+    assert reverse["cmd_dist_cm"] == 330.0
+    assert reverse["target_counts"] == 20_790_000
+    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.55)
+    assert 0.95 <= summary["dock_return"]["tof1_started_at_m"] <= 1.0
 
 
 def test_dry_run_wider_area_scales_to_eight_lanes(tmp_path):
