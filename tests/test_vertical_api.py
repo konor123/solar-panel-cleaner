@@ -151,7 +151,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         vp = plan["vertical_params"]
         assert vp["uphill_scale"] == 0.9
         assert vp["downhill_scale"] == 0.4
-        assert vp["x_uphill_wheel_ratio"] == 1.0
+        assert vp["x_uphill_wheel_ratio"] == 0.99
         assert vp["x_uphill_yaw_bias_deg"] == 0.0
         assert vp["cruise_code"] == 14
         assert vp["slow_code"] == 13

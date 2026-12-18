@@ -96,7 +96,7 @@ class VerticalDefaults:
     uphill_scale: float = 0.90
     downhill_scale: float = 0.40
     horizontal_scale: float = 1.00
-    x_uphill_wheel_ratio: float = 1.00
+    x_uphill_wheel_ratio: float = 0.99
     x_uphill_yaw_bias_deg: float = 0.0
     cruise_code: int = 14
     slow_code: int = 13

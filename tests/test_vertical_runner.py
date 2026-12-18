@@ -125,6 +125,14 @@ def test_x_leg_uphill_motor_and_differential_codes():
     assert compute_x_differential_codes("m1", 1_050_000, 1_000_000, 0.0, 0.0, 14, reverse=True) == (13, 14)
     assert compute_x_differential_codes("m1", 900_000, 1_000_000, -3.0, 0.0, 14, reverse=True) == (13, 14)
 
+    # 1% differential (ratio=0.99): adaptive forward deadband (15k) and anti-chatter reverse deadband (225k)
+    assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (12, 13)
+    assert compute_x_differential_codes("m1", 1_980_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (13, 13)
+    assert compute_x_differential_codes("m1", 1_850_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (13, 13)
+    assert compute_x_differential_codes("m1", 1_740_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (13, 12)
+    assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, -4.0, 0.0, 13, ratio=0.99) == (13, 13)
+    assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, -7.0, 0.0, 13, ratio=0.99) == (13, 12)
+
 
 def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     imu = MockImuReader()
@@ -153,7 +161,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert runner.slow_code == 13
     assert runner.downhill_code == 13
     assert runner.turn_code == 13
-    assert runner.x_uphill_wheel_ratio == pytest.approx(1.00)
+    assert runner.x_uphill_wheel_ratio == pytest.approx(0.99)
     assert runner.x_uphill_yaw_bias_deg == pytest.approx(0.0)
     assert runner.tof_edge_mm == 175
 

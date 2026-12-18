@@ -177,7 +177,7 @@ def compute_x_differential_codes(
     *,
     ratio: float = 0.95,
     reverse: bool = False,
-    deadband_counts: int = 45_000,
+    deadband_counts: int | None = None,
     downhill_tilt_limit_deg: float = -2.0,
     uphill_tilt_cap_deg: float = 3.5,
     min_code: int = 12,
@@ -226,10 +226,16 @@ def compute_x_differential_codes(
     if path_uphill_deg > uphill_tilt_cap_deg:
         return _apply(None)
 
+    eff_deadband = (
+        deadband_counts
+        if deadband_counts is not None
+        else min(45_000, max(10_000, int(round((1.0 - ratio) * 1_500_000))))
+    )
+    rev_deadband = max(225_000, 3 * eff_deadband)
     err_c = abs(uphill_counts) - ratio * abs(downhill_counts)
-    if err_c > deadband_counts:
+    if err_c > eff_deadband:
         return _apply(uphill_motor)
-    if err_c < -3 * deadband_counts:
+    if err_c < -rev_deadband:
         return _apply(downhill_motor)
     return _apply(None)
 
@@ -678,7 +684,7 @@ class VerticalTrialRunner:
         slow_code: int = 13,
         downhill_code: int = 13,
         turn_code: int = 13,
-        x_uphill_wheel_ratio: float = 1.00,
+        x_uphill_wheel_ratio: float = 0.99,
         x_uphill_yaw_bias_deg: float = 0.0,
         tof_edge_mm: int = 175,
         max_lanes: int | None = None,
@@ -1509,7 +1515,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--slow-code", type=int, default=13)
     parser.add_argument("--downhill-code", type=int, default=13)
     parser.add_argument("--turn-code", type=int, default=13)
-    parser.add_argument("--x-uphill-wheel-ratio", type=float, default=1.00)
+    parser.add_argument("--x-uphill-wheel-ratio", type=float, default=0.99)
     parser.add_argument("--x-uphill-yaw-bias-deg", type=float, default=0.0)
     parser.add_argument("--tof-edge-mm", type=int, default=175)
     parser.add_argument("--max-lanes", type=int, default=None)
