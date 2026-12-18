@@ -278,21 +278,63 @@ def compute_x_differential_codes(
     return _apply(None)
 
 
+def turn_uphill_drive_dir(target_yaw_imu_deg: float, turn_deg: int) -> int | None:
+    """Return motor drive dir (1=forward, 0=reverse) pushing uphill (+Y) during a 90-deg turn."""
+    if turn_deg == 0 or abs(turn_deg) >= 170:
+        return None
+    mid_yaw_deg = wrap_deg(target_yaw_imu_deg - 0.5 * turn_deg)
+    # In IMU yaw coords: -90 deg faces +Y uphill, +90 deg faces -Y downhill.
+    uphill_proj = -math.sin(math.radians(mid_yaw_deg))
+    if uphill_proj > 0.2:
+        return 1
+    if uphill_proj < -0.2:
+        return 0
+    return None
+
+
 def compute_turn_command(
     yaw_err_deg: float,
     turn_code: int = 13,
     slow_turn_code: int = MIN_DRIVE_CODE,
     slow_band_deg: float = 25.0,
+    *,
+    uphill_bias_dir: int | None = None,
+    uphill_boost_code: int | None = None,
+    bias_min_err_deg: float = 10.0,
 ) -> tuple[int, int, int, int]:
     """Return (m1_dir, m1_code, m2_dir, m2_code) for in-place yaw correction."""
     eff_turn = max(MIN_DRIVE_CODE, int(turn_code))
     eff_slow = max(MIN_DRIVE_CODE, int(slow_turn_code))
     code = eff_slow if abs(yaw_err_deg) <= slow_band_deg else eff_turn
+    m1_dir, m2_dir = (0, 1) if yaw_err_deg < 0.0 else (1, 0)
+    m1_code = code
+    m2_code = code
+    if uphill_bias_dir is not None and abs(yaw_err_deg) > bias_min_err_deg:
+        boost = clamp_code(
+            uphill_boost_code if uphill_boost_code is not None else eff_turn + 1,
+            MIN_DRIVE_CODE,
+            16,
+        )
+        if m1_dir == uphill_bias_dir:
+            m1_code = max(m1_code, boost)
+        if m2_dir == uphill_bias_dir:
+            m2_code = max(m2_code, boost)
+    return (m1_dir, m1_code, m2_dir, m2_code)
+
+
+def compute_reverse_arc_turn_command(
+    yaw_err_deg: float,
+    outer_code: int = 14,
+    inner_code: int = MIN_DRIVE_CODE,
+) -> tuple[int, int, int, int]:
+    """Return both-reverse (m1_dir, m1_code, m2_dir, m2_code) for an uphill/dock-ward reverse arc."""
+    eff_inner = clamp_code(inner_code, MIN_DRIVE_CODE, 16)
+    eff_outer = clamp_code(max(eff_inner + 1, outer_code), MIN_DRIVE_CODE + 1, 16)
     if yaw_err_deg < 0.0:
-        # CW / RIGHT turn (-yaw): LEFT (M2) forward, RIGHT (M1) reverse
-        return (0, code, 1, code)
-    # CCW / LEFT turn (+yaw): RIGHT (M1) forward, LEFT (M2) reverse
-    return (1, code, 0, code)
+        # CW (-yaw, +90 -> 0): both reverse, outer/right (M1) faster to curve uphill (+Y) toward dock (+X)
+        return (0, eff_outer, 0, eff_inner)
+    # Overshoot recovery CCW: keep both reversing, outer/left (M2) faster
+    return (0, eff_inner, 0, eff_outer)
 
 
 def tof_edge_triggered(
@@ -806,9 +848,11 @@ class VerticalTrialRunner:
         slow_code: int = 13,
         downhill_code: int = 13,
         turn_code: int = 13,
-        x_uphill_wheel_ratio: float = 0.99,
+        x_uphill_wheel_ratio: float = 0.988,
         exit_dock_uphill_bonus: float = 0.05,
         x_uphill_yaw_bias_deg: float = 0.0,
+        turn_uphill_bias: bool = True,
+        reverse_arc_turn: bool = True,
         tof_edge_mm: int = 175,
         max_lanes: int | None = None,
         side_tof_guard: bool = True,
@@ -841,6 +885,8 @@ class VerticalTrialRunner:
         self.x_uphill_wheel_ratio = x_uphill_wheel_ratio
         self.exit_dock_uphill_bonus = exit_dock_uphill_bonus
         self.x_uphill_yaw_bias_deg = x_uphill_yaw_bias_deg
+        self.turn_uphill_bias = turn_uphill_bias
+        self.reverse_arc_turn = reverse_arc_turn
         self.tof_edge_mm = tof_edge_mm
         self.max_lanes = max_lanes
         self.side_tof_guard = side_tof_guard
@@ -953,6 +999,7 @@ class VerticalTrialRunner:
         leg_rows: list[dict[str, Any]] = []
         overall_status = "COMPLETED"
         abort_reason: str | None = None
+        reverse_arc_dx_m = 0.0
         prev_xy = (0.0, 0.0)
         run_t0 = self._clock()
 
@@ -996,14 +1043,17 @@ class VerticalTrialRunner:
                 for idx, leg in enumerate(route):
                     target_yaw_imu = wrap_deg(leg.yaw_deg - 180.0)
                     if leg.turn_deg != 0:
-                        row, status, reason = self._execute_turn_leg(
+                        row, status, reason, arc_dx_m = self._execute_turn_leg(
                             idx, leg, target_yaw_imu, prev_xy, run_t0, jf
                         )
+                        if leg.action == "turn_for_reverse":
+                            reverse_arc_dx_m = arc_dx_m
+                        prev_xy = (leg.x_m + arc_dx_m, leg.y_m)
                     else:
                         row, status, reason = self._execute_straight_leg(
                             idx, leg, target_yaw_imu, prev_xy, run_t0, jf
                         )
-                    prev_xy = (leg.x_m, leg.y_m)
+                        prev_xy = (leg.x_m, leg.y_m)
                     leg_rows.append(row)
                     writer.writerow(row)
                     cf.flush()
@@ -1048,9 +1098,12 @@ class VerticalTrialRunner:
                 "x_uphill_wheel_ratio": self.x_uphill_wheel_ratio,
                 "exit_dock_uphill_bonus": self.exit_dock_uphill_bonus,
                 "x_uphill_yaw_bias_deg": self.x_uphill_yaw_bias_deg,
+                "turn_uphill_bias": self.turn_uphill_bias,
+                "reverse_arc_turn": self.reverse_arc_turn,
                 "tof_edge_mm": self.tof_edge_mm,
                 "max_lanes": self.max_lanes,
             },
+            "reverse_arc_dx_m": round(reverse_arc_dx_m, 4),
             "preflight": pre,
             "legs_completed": sum(1 for r in leg_rows if r["status"] == "OK"),
             "legs_total": len(route),
@@ -1072,7 +1125,7 @@ class VerticalTrialRunner:
         prev_xy: tuple[float, float],
         run_t0: float,
         jf: Any,
-    ) -> tuple[dict[str, Any], str, str | None]:
+    ) -> tuple[dict[str, Any], str, str | None, float]:
         t0 = self._clock()
         snap0 = self.imu.snapshot()
         yaw_start = snap0.yaw_deg
@@ -1084,10 +1137,31 @@ class VerticalTrialRunner:
         if abs(leg.turn_deg) >= 170:
             locked_180_sign = 1.0 if leg.turn_deg > 0 else -1.0
 
+        is_reverse_arc = leg.action == "turn_for_reverse" and self.reverse_arc_turn
+        pos1_0 = 0
+        pos2_0 = 0
+        pos1 = 0
+        pos2 = 0
+        last_drv1: DriverStatus | None = None
+        last_drv2: DriverStatus | None = None
+        prev_fwd_avg = 0.0
+        arc_dx_m = 0.0
+        if is_reverse_arc:
+            drv1_0 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+            drv2_0 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+            pos1_0 = drv1_0.pos if drv1_0.pos is not None else 0
+            pos2_0 = drv2_0.pos if drv2_0.pos is not None else 0
+            pos1, pos2 = pos1_0, pos2_0
+            last_drv1, last_drv2 = drv1_0, drv2_0
+
         status = "OK"
         reason: str | None = None
         cycle = 0
         min_effective_slow = max(MIN_DRIVE_CODE, self.turn_code - 1)
+        arc_inner = MIN_DRIVE_CODE
+        arc_outer = clamp_code(self.turn_code + 1, MIN_DRIVE_CODE + 1, 16)
+        uphill_dir = turn_uphill_drive_dir(target_yaw_imu, leg.turn_deg) if self.turn_uphill_bias else None
+        boost_code = clamp_code(self.turn_code + 1, MIN_DRIVE_CODE, 16)
         stall_since: float | None = None
         while True:
             stop_reason = self._check_stop()
@@ -1119,22 +1193,40 @@ class VerticalTrialRunner:
             if abs(yaw_err) <= 2.5:
                 break
 
-            if abs(snap.gyro_z_dps) >= 1.5:
-                stall_since = None
-            elif abs(yaw_err) <= 25.0 and min_effective_slow < self.turn_code:
-                if stall_since is None:
-                    stall_since = now
-                elif now - stall_since >= 1.5:
-                    min_effective_slow = self.turn_code
+            if is_reverse_arc:
+                if abs(snap.gyro_z_dps) >= 1.5:
                     stall_since = None
+                elif arc_outer < 15:
+                    if stall_since is None:
+                        stall_since = now
+                    elif now - stall_since >= 2.0:
+                        arc_outer = 15
+                        stall_since = None
+                else:
+                    stall_since = None
+                m1_dir, m1_code, m2_dir, m2_code = compute_reverse_arc_turn_command(
+                    yaw_err,
+                    outer_code=arc_outer,
+                    inner_code=arc_inner,
+                )
             else:
-                stall_since = None
-
-            m1_dir, m1_code, m2_dir, m2_code = compute_turn_command(
-                yaw_err,
-                turn_code=self.turn_code,
-                slow_turn_code=min_effective_slow,
-            )
+                if abs(snap.gyro_z_dps) >= 1.5:
+                    stall_since = None
+                elif abs(yaw_err) <= 25.0 and min_effective_slow < self.turn_code:
+                    if stall_since is None:
+                        stall_since = now
+                    elif now - stall_since >= 1.5:
+                        min_effective_slow = self.turn_code
+                        stall_since = None
+                else:
+                    stall_since = None
+                m1_dir, m1_code, m2_dir, m2_code = compute_turn_command(
+                    yaw_err,
+                    turn_code=self.turn_code,
+                    slow_turn_code=min_effective_slow,
+                    uphill_bias_dir=uphill_dir,
+                    uphill_boost_code=boost_code,
+                )
             self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
 
             tof_sample: dict[str, int | None] = {}
@@ -1156,21 +1248,48 @@ class VerticalTrialRunner:
                 status, reason = "ABORTED", edge
                 break
 
-            jf.write(
-                json.dumps(
-                    {
-                        "t_s": round(now - run_t0, 3),
-                        "leg_idx": idx,
-                        "action": leg.action,
-                        "yaw_deg": round(snap.yaw_deg, 2),
-                        "target_yaw_deg": round(target_yaw_imu, 2),
-                        "acc": [round(v, 3) for v in snap.acc_mps2],
-                        "cmd": [m1_dir, m1_code, m2_dir, m2_code],
-                        "tof_mm": tof_sample,
+            sample_doc: dict[str, Any] = {
+                "t_s": round(now - run_t0, 3),
+                "leg_idx": idx,
+                "action": leg.action,
+                "yaw_deg": round(snap.yaw_deg, 2),
+                "target_yaw_deg": round(target_yaw_imu, 2),
+                "acc": [round(v, 3) for v in snap.acc_mps2],
+                "cmd": [m1_dir, m1_code, m2_dir, m2_code],
+                "tof_mm": tof_sample,
+            }
+            if is_reverse_arc:
+                self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+                if cycle % 2 == 0:
+                    d1 = self._query_driver_in_motion(CMD_DRIVER_BUS4)
+                    last_drv1 = d1
+                    if d1.pos is not None:
+                        pos1 = d1.pos
+                    if d1.fault not in (None, 0):
+                        status, reason = "ABORTED", f"DRIVER_FAULT:m1={d1.fault}"
+                        break
+                else:
+                    d2 = self._query_driver_in_motion(CMD_DRIVER_BUS5)
+                    last_drv2 = d2
+                    if d2.pos is not None:
+                        pos2 = d2.pos
+                    if d2.fault not in (None, 0):
+                        status, reason = "ABORTED", f"DRIVER_FAULT:m2={d2.fault}"
+                        break
+                fwd_m1, fwd_m2, fwd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+                delta_avg_m = (fwd_avg - prev_fwd_avg) / self.counts_per_meter
+                prev_fwd_avg = fwd_avg
+                arc_dx_m += (-delta_avg_m) * math.cos(math.radians(snap.yaw_deg))
+                sample_doc["pos"] = [pos1, pos2]
+                sample_doc["fwd_counts"] = [fwd_m1, fwd_m2, round(fwd_avg, 1)]
+                if last_drv1 is not None and last_drv2 is not None:
+                    sample_doc["drv"] = {
+                        "m1": [last_drv1.voltage_v, last_drv1.current_ma, last_drv1.speed_erpm, last_drv1.fault],
+                        "m2": [last_drv2.voltage_v, last_drv2.current_ma, last_drv2.speed_erpm, last_drv2.fault],
                     }
-                )
-                + "\n"
-            )
+                sample_doc["arc_dx_m"] = round(arc_dx_m, 4)
+
+            jf.write(json.dumps(sample_doc) + "\n")
             cycle += 1
             self._sleep(0.05)
 
@@ -1180,6 +1299,26 @@ class VerticalTrialRunner:
         tilt_deg = math.degrees(
             math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))
         )
+        m1_cm = 0.0
+        m2_cm = 0.0
+        avg_cm = 0.0
+        arc_dx_credit_m = 0.0
+        if is_reverse_arc:
+            d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+            d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+            if d1_end.pos is not None:
+                pos1 = d1_end.pos
+            if d2_end.pos is not None:
+                pos2 = d2_end.pos
+            m1_end, m2_end, avg_end = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+            delta_end_m = (avg_end - prev_fwd_avg) / self.counts_per_meter
+            arc_dx_m += (-delta_end_m) * math.cos(math.radians(snap_end.yaw_deg))
+            to_cm = 100.0 / self.counts_per_meter
+            m1_cm = m1_end * to_cm
+            m2_cm = m2_end * to_cm
+            avg_cm = avg_end * to_cm
+            max_credit = min(0.80, max(0.0, -leg.x_m - 0.10))
+            arc_dx_credit_m = max(0.0, min(max_credit, arc_dx_m))
         row = self._format_leg_row(
             idx=idx,
             leg=leg,
@@ -1188,9 +1327,9 @@ class VerticalTrialRunner:
             scale_used=1.0,
             x_wheel_ratio="",
             target_counts=0,
-            m1_cm=0.0,
-            m2_cm=0.0,
-            avg_cm=0.0,
+            m1_cm=m1_cm,
+            m2_cm=m2_cm,
+            avg_cm=avg_cm,
             coast_cm=0.0,
             elapsed_s=self._clock() - t0,
             yaw_start=yaw_start,
@@ -1200,7 +1339,7 @@ class VerticalTrialRunner:
             tof_hist=tof_hist,
             status=status if status == "OK" else (reason or "ABORTED"),
         )
-        return row, status, reason
+        return row, status, reason, arc_dx_credit_m
 
     def _query_driver_in_motion(self, bus_cmd: int) -> DriverStatus:
         """Query a driver with a tight timeout so the 500 ms motor watchdog never starves."""
@@ -1692,9 +1831,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--slow-code", type=int, default=13)
     parser.add_argument("--downhill-code", type=int, default=13)
     parser.add_argument("--turn-code", type=int, default=13)
-    parser.add_argument("--x-uphill-wheel-ratio", type=float, default=0.99)
+    parser.add_argument("--x-uphill-wheel-ratio", type=float, default=0.988)
     parser.add_argument("--exit-dock-uphill-bonus", type=float, default=0.05)
     parser.add_argument("--x-uphill-yaw-bias-deg", type=float, default=0.0)
+    parser.add_argument("--no-turn-uphill-bias", action="store_true")
+    parser.add_argument("--no-reverse-arc-turn", action="store_true")
     parser.add_argument("--tof-edge-mm", type=int, default=175)
     parser.add_argument("--max-lanes", type=int, default=None)
     parser.add_argument("--no-side-tof-guard", action="store_true")
@@ -1751,6 +1892,8 @@ def main(argv: Sequence[str] | None = None) -> int:
             x_uphill_wheel_ratio=args.x_uphill_wheel_ratio,
             exit_dock_uphill_bonus=args.exit_dock_uphill_bonus,
             x_uphill_yaw_bias_deg=args.x_uphill_yaw_bias_deg,
+            turn_uphill_bias=not args.no_turn_uphill_bias,
+            reverse_arc_turn=not args.no_reverse_arc_turn,
             tof_edge_mm=args.tof_edge_mm,
             max_lanes=args.max_lanes,
             side_tof_guard=not args.no_side_tof_guard,

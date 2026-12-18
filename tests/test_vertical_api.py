@@ -132,7 +132,10 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["ok"] is True
             assert st["is_this_version"] is True
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
+            assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
+            assert st["vertical_config"]["turn_uphill_bias"] is True
+            assert st["vertical_config"]["reverse_arc_turn"] is True
             assert st["square_job"]["active"] is False
             assert st["square_job"]["state"] == "IDLE"
 
@@ -152,9 +155,11 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         vp = plan["vertical_params"]
         assert vp["uphill_scale"] == 0.9
         assert vp["downhill_scale"] == 0.4
-        assert vp["x_uphill_wheel_ratio"] == 0.99
+        assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
         assert vp["x_uphill_yaw_bias_deg"] == 0.0
+        assert vp["turn_uphill_bias"] is True
+        assert vp["reverse_arc_turn"] is True
         assert vp["cruise_code"] == 14
         assert vp["slow_code"] == 13
         assert vp["downhill_code"] == 13
@@ -201,7 +206,10 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         # 6. Running progress mapped from JSONL
         code, live_st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r3/status")
         assert code == 200
+        assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
+        assert live_st["vertical_config"]["turn_uphill_bias"] is True
+        assert live_st["vertical_config"]["reverse_arc_turn"] is True
         assert live_st["square_job"]["active"] is True
         assert live_st["square_job"]["state"] == "RUNNING"
         prog = live_st["square_job"]["progress"]
