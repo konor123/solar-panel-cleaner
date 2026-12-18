@@ -15,6 +15,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "msg/DriveCommand.msg"
   "msg/TofArray.msg"
   "msg/GridObservation.msg"
+  "msg/CameraGridFeatures.msg"
   "msg/LocalizationHealth.msg"
   "msg/DockingStatus.msg"
   "msg/HardwareStatus.msg"

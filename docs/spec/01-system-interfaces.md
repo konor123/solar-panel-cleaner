@@ -142,6 +142,7 @@ panel_map
 
 | 토픽 | 타입 | 발행 → 구독 | QoS |
 |---|---|---|---|
+| `/spc/vision/front/grid_features`, `/spc/vision/rear/grid_features` | `spc_interfaces/msg/CameraGridFeatures` | `spc_vision` → 차선 유지 관측·기록 (카메라별 ROI 기준) | `KEEP_LAST(10)`, `RELIABLE`, `VOLATILE` |
 | `/spc/grid_observation` | `spc_interfaces/msg/GridObservation` | `spc_vision` → `spc_localization`, `spc_control` | `KEEP_LAST(10)`, `RELIABLE`, `VOLATILE` |
 | `/spc/localization_health` | `spc_interfaces/msg/LocalizationHealth` | `spc_localization` → `spc_safety`, `spc_control`, `spc_docking`, `spc_mapping` | `KEEP_LAST(10)`, `RELIABLE`, `VOLATILE` |
 | `/spc/docking/status` | `spc_interfaces/msg/DockingStatus` | `spc_docking` → `spc_safety` | `KEEP_LAST(10)`, `RELIABLE`, `VOLATILE` |

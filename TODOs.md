@@ -9,7 +9,7 @@
 
 - [x] 실물 하드웨어·ROS 2·센서·테스트베드 감사 및 현장 기준선 문서화 ([docs/HARDWARE_AND_SYSTEM_AUDIT.md](docs/HARDWARE_AND_SYSTEM_AUDIT.md), [docs/FIELD_TEST_BASELINE.md](docs/FIELD_TEST_BASELINE.md), [docs/HARDWARE_SPECS_AND_INTERFACES.md](docs/HARDWARE_SPECS_AND_INTERFACES.md))
 - [x] P0–P3 자율주행 상세 계획 수립 ([docs/PLAN.md](docs/PLAN.md), 수평 `X`축 왕복 우선 및 `Y`축 자동 전환 금지 반영)
-- [x] ROS 2 Humble 인터페이스 스키마(`src/spc_interfaces/`: `.msg` 7종, `.srv` 2종) 및 무출력 안전 기본 파라미터([config/spc_params.yaml](config/spc_params.yaml)) 정의
+- [x] ROS 2 Humble 인터페이스 스키마(`src/spc_interfaces/`: `.msg` 8종, `.srv` 2종) 및 무출력 안전 기본 파라미터([config/spc_params.yaml](config/spc_params.yaml)) 정의
 - [x] 상세 기술 명세 및 현장 테스트 런북 작성 ([docs/spec/README.md](docs/spec/README.md), `01`–`04`)
 - [x] 순수 Python 핵심 안전·프로토콜·위치추정·제어·도킹·세로 주행 모듈 및 단위·회귀 테스트 스위트 620건 구현·통과 (`pytest -q`)
 
@@ -51,13 +51,21 @@
 
 ## P1: 이중 스케일 비전 위치 추정 및 수평(`X`축) 왕복 커버리지
 
+비전 통합은 **차선 유지 → 이동거리 보정 → 충전 도크 인식** 순서로 검증한다.
+
+1. **차선 유지** — [카메라별 차선 관측](docs/spec/03-vision-localization-control-docking.md#camera-lane)으로 횡편차와 방향 오차를 기록하고, 독립 실측 기준과 부호를 대조한 뒤 보호 차선 제어를 검증한다.
+2. **이동거리 보정** — 노출 단조시각, 셀 인덱스와 이음매를 기준 좌표에 연결하고 이동거리 오차를 실측한다.
+3. **충전 도크 인식** — 후방 카메라로 도크 태그를 식별하고 인계 거리와 정렬 오차를 검증한다.
+
 ### 현장 측량 · 카메라 · 온보드 부하
 - [ ] 4×3 모듈 외곽, 10×6 셀 양축 피치, 패널–데크 틈 폭·하중, 2행 도크 간섭 다각형, 차체 기준 `base_link` 센서 TF 줄자 실측
 - [ ] 전·후방 카메라 전 화각 30장 이상 재캘리브레이션 + 독립 보류 10장 검증(유효 ROI `p95 <= 5 mm`, 최대 `<= 10 mm`) 및 결합 `undistort + IPM` LUT 생성
 - [ ] 무팬 RK3576 조건(`640×360` / `960×540` 회색조 ROI) 30분 양안 캡처·로깅·제어 동시 포화 시험 통과(유효 `>= 10 Hz`, 처리 `p95 <= 80 ms`, 열 스로틀링·안전 마감 누락 `0건`)
 
 ### P1 ROS 2 노드 구현 및 보호 차선 검증 (Stage 3)
-- [ ] `spc_vision` 노드 구현 (`18%` 롤러 커버 정적 마스크 + 팽창 글레어 동적 마스크, `<= 1.5 mm/px` 검사, `16 cm` 격자 + `40–60 mm` 프레임 이음매 검출, 후방 태그·지지면 검증)
+- [x] 전·후방 `rgb8` 원영상 → 마스크·결합 IPM → 차선 횡편차·방향 오차, 셀 위상·이음매 후보 ROS 2 관측 경로 구현
+- [ ] 카메라별 차선 관측값을 공구 기준 횡편차·차체 방위 오차로 대조하고, 실측 보정으로 보호 차선 제어 연동
+- [ ] 후방 태그와 지지면 관측 검증
 - [ ] `spc_localization` 노드 구현 (5상태 패널 평면 EKF, 노출 시각 되감기·재전파, `CycleSlipGate` `E < 80 mm`·연속 3프레임 합의 재획득, 위상상관 VO 이상감지)
 - [ ] `spc_control` 노드 구현 (이산 코드 LUT 기반 10 Hz/100 Hz 계층 크래빙 보상, `X`축 왕복 플래너, `+Y` 차선 이동 비전/ToF 가드, 2행 `> 0.60 m` 도크 회피, `Y`축 자동 전환 금지)
 - [x] [합성 rosbag 회귀 시험](docs/spec/03-vision-localization-control-docking.md#p1-replay)에서 정상 관측 18건 수락, 양축 양방향 1셀 점프·글레어·프레임 유실·영상 정지 주입 시 무경보 오인덱스 `0회` 확인

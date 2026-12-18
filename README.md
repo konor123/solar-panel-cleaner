@@ -70,6 +70,10 @@ ros2 run spc_hw_bridge sensor_capture
 
 기본 `shadow` 모드는 카메라·IMU·TF 토픽을 구독하고 5초마다 수신 통계와 TF 관측 상태를 기록합니다. `mode:=vendor`는 서비스를 복원하거나 노드를 시작하지 않고 종료합니다. `mode:=autonomy`는 P0 미통과로 기동을 거부합니다.
 
+## P1 비전 통합
+
+1차 목표는 차선 유지입니다. 전·후방 원영상에서 [기준 격자선의 횡편차와 방향 오차](docs/spec/03-vision-localization-control-docking.md#camera-lane)를 관측합니다. 2차 목표는 이동거리 보정, 3차 목표는 충전 도크 인식입니다.
+
 ## P1 오프라인 검증
 
 ROS 2 Humble에서 [합성 rosbag 회귀 시험과 차선 측정값 판정](docs/spec/03-vision-localization-control-docking.md#p1-replay)을 실행할 수 있습니다. 합성 영상으로 셀 오인식·글레어·프레임 유실·영상 정지 시 위치 보정이 차단되는지 확인합니다.

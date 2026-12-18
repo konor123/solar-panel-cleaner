@@ -13,6 +13,7 @@ EXPECTED_MSGS = [
     "msg/DriveCommand.msg",
     "msg/TofArray.msg",
     "msg/GridObservation.msg",
+    "msg/CameraGridFeatures.msg",
     "msg/LocalizationHealth.msg",
     "msg/DockingStatus.msg",
     "msg/HardwareStatus.msg",
@@ -58,7 +59,7 @@ def _parse_ros_fields(text: str, is_srv: bool = False) -> list[tuple[str, str]]:
         else:
             ftype, name = line.split()
             assert re.fullmatch(r"[a-z][a-z0-9_]*", name), f"Bad field name: {name}"
-        base_type = re.sub(r"\[4\]$", "", ftype) if ftype.endswith("[4]") else ftype
+        base_type = re.sub(r"\[(4)?\]$", "", ftype)
         assert base_type in ALLOWED_BASE_TYPES, f"Disallowed ROS 2 type: {ftype}"
         fields.append((ftype, name))
     return fields

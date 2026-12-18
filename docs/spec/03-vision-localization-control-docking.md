@@ -26,6 +26,39 @@
 - 두 스케일은 상호 대체재가 아니다. 전역 격자가 셀 인덱스를 제공하고, 이중 프레임 이음새가 주기적 격자의 모듈로 위상을 교정한다.
 - 이음새 관측은 셀 내부가 아닌 프레임 경계에서만 매핑 특징으로 승격한다.
 
+<a id="camera-lane"></a>
+
+### 1.4 차선 유지용 원영상 관측
+
+전방과 후방을 각각 독립 프로세스로 실행한다. 각 프로세스는 수집기의 `rgb8` 영상을 받아 원영상에서 롤러·진동·글레어 마스크를 만들고 보정 LUT로 ROI와 마스크를 함께 투영한다.
+
+```bash
+colcon build --packages-up-to spc_vision
+source install/setup.bash
+ros2 run spc_vision camera_grid front front.json
+# 별도 터미널에서 동일 환경을 로드한 뒤 실행
+ros2 run spc_vision camera_grid rear rear.json
+```
+
+카메라별 JSON에는 다음 실측 보정값을 넣는다.
+
+| 필드 | 형식·단위 |
+|---|---|
+| `frame_id`, `calibration_id` | 수집기 프레임 `front_cam` 또는 `rear_cam`, 장착·ROI·기준선을 식별하는 보정 버전 문자열 |
+| `source_shape`, `roi_shape`, `width_m` | 각각 [높이, 너비] 픽셀과 ROI 가로 실폭(m). ROI는 정사각 지상 픽셀 |
+| `pixel_to_ray`, `intrinsics`, `distortion` | ROI 열·행에서 원 카메라 광선으로의 3×3 행렬, [fx, fy, cx, cy], [k1, k2, p1, p2, k3] |
+| `training_ids`, `residuals_by_image_mm` | 학습 사진 ID 문자열 배열, 별도 보류 사진 ID별 [dx, dy] 잔차 배열(mm). §1.1 기준 적용 |
+| `line_threshold`, `vibration_px` | 밝은 선의 하한(1–244), 원영상 롤러 진동 여유(0 이상 정수 픽셀) |
+| `lane` | `along`은 기준선 진행축(`rows` 또는 `columns`), `target_m`은 차체가 목표 차선에 정렬됐을 때 기준 격자선의 횡좌표, `window_m`은 탐색 반폭(0 초과 0.080 m 미만) |
+
+`/spc/vision/front/grid_features`와 `/spc/vision/rear/grid_features`는 입력 영상의 ROS 노출 시각과 프레임 ID, 보정 버전을 보존한다. 단위와 부호는 카메라별 보정 ROI 기준이다. 첫 픽셀 중심이 원점이며 `along=rows`이면 행 증가가 진행축의 양(+) 방향, 열 증가가 횡축의 양(+) 방향이다. `columns`이면 두 축이 바뀐다.
+
+- `lane_valid`일 때 `lane_offset_m`은 ROI 진행축 중점에서 본 기준선 횡좌표에서 `target_m`을 뺀 값이다. `lane_angle_rad`은 진행축을 따라 증가하는 횡좌표 기울기의 아크탄젠트다.
+- 25개 단면에서 3–6 mm 폭의 선과 160 mm 이웃선을 검사한다. 근·원단을 포함해 15개 이상 단면이 일치하고 직선 잔차가 2 px 이내여야 한다. 탐색창 내 복수 후보, 지지 부족, 잘못된 프레임 또는 시각 역행은 무효 관측을 낸다.
+- `phase_x_m`·`phase_y_m`은 각 축 유효 플래그와 함께 읽는 160 mm 주기 위상이다. `seams_x_m`·`seams_y_m`은 ROI에서 측정한 이음매 후보 중심이다. 한 셀 단위로 옮겨진 평행선은 단일 영상에서 같은 위상을 가질 수 있다.
+
+현장에서는 고정 차체를 기준으로 좌·우 변위와 양방향 회전의 실측값을 대조한다. 차체·공구 기준 오차와 영상 노출 시각의 단조시계 대응을 확인한 뒤 제어 및 거리 보정에 연결한다. 보호 차선 시험의 기준은 §3을 따른다.
+
 ## 2. P1 5상태 평면 EKF·셀 점프 무결성 게이트·VO 감시 (`spc_localization`)
 
 ### 2.1 상태와 운동학
