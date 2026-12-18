@@ -38,7 +38,7 @@ except ImportError:  # pragma: no cover - optional on non-hardware hosts
 _HERE = Path(__file__).resolve()
 _source_dirs = [_HERE.parent.parent]
 if len(_HERE.parents) > 2:
-    _source_dirs.extend(_HERE.parents[2] / pkg for pkg in ("spc_hw_bridge", "spc_vision"))
+    _source_dirs.extend(_HERE.parents[2] / pkg for pkg in ("spc_hw_bridge", "spc_vision", "spc_localization"))
 for _candidate in _source_dirs:
     if _candidate.is_dir():
         _cand_str = str(_candidate)
@@ -49,6 +49,7 @@ from spc_control.dock_return import (DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_
                                      DockReturnGuide, RearDockFeed, stationary_view, valid_rear_range)
 from spc_control.run_video import RecordingPreview, RunVideo
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, vertical_route
+from spc_control.vision_travel import VisionTravel
 from spc_control.vision_lane import (
     LiveVisionFeed,
     VisionControlDecision,
@@ -487,6 +488,7 @@ class DriverStatus:
     speed_erpm: int | None
     fault: int | None
     ack: bool
+    received_s: float | None = None
 
 
 class Imu760Parser:
@@ -938,6 +940,7 @@ class AiCr02Controller:
             speed_erpm=int(spd_m.group(1)) if spd_m else None,
             fault=int(fault_m.group(1)) if fault_m else None,
             ack=ack,
+            received_s=time.monotonic(),
         )
 
     def query_tof(self, ch_name: str, timeout_s: float = 0.22) -> int | None:
@@ -1463,6 +1466,8 @@ class VerticalTrialRunner:
             "valid_obs": 0,
             "seam_holds": 0,
             "active_trims": 0,
+            "travel_valid": 0,
+            "travel_adjustments_mm": {},
             "max_abs_trim_deg": 0.0,
             "mount_angle_deg": {},
         }
@@ -1919,7 +1924,11 @@ class VerticalTrialRunner:
         )
         cleaning = leg.action in ("uphill", "downhill") and not leg.reverse
         sign_dir = -1 if leg.reverse else 1
-        nominal_counts = target_counts
+        original_counts = nominal_counts = target_counts
+        travel = None
+        if (cleaning and self.vision_lane_mode != "off"
+                and hasattr(self._active_vision_source, "travel_observations")):
+            travel = VisionTravel(t0, self.counts_per_meter * scale / 1000, self.vision_lane_mode)
         downhill = leg.action == "downhill" and not leg.reverse
         m_dir = 0 if leg.reverse else 1
         short_leg = dist_m < 1.0 or leg.reverse
@@ -2226,6 +2235,22 @@ class VerticalTrialRunner:
 
             prev_m1, prev_m2 = fwd_m1, fwd_m2
             fwd_m1, fwd_m2, fwd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+            travel_sample = None
+            if travel is not None:
+                history = self._active_vision_source.travel_observations()
+                travel_sample = travel.update(
+                    history, (last_drv1, last_drv2), (fwd_m1, fwd_m2), self._clock(),
+                    allowed=(vis_dec is not None and not vis_dec.seam_hold
+                             and abs(wrap_deg(target_yaw_imu - snap.yaw_deg)) <= 5
+                             and not any(self._tof_counts.get(ch) for ch in active_tof)
+                             and fwd_avg < nominal_counts and target_counts == nominal_counts),
+                )
+                if travel_sample["valid"]:
+                    self._vision_stats["travel_valid"] += 1
+                if travel.applied_counts and nominal_counts == original_counts:
+                    target_counts = nominal_counts = original_counts - travel.applied_counts
+                    self._vision_stats["travel_adjustments_mm"][idx] = round(
+                        travel.applied_counts / travel.counts_per_mm, 2)
             if downhill and remaining <= near_counts:
                 advancing = (
                     all(d.ack and d.pos is not None and d.fault == 0 for d in (last_drv1, last_drv2))
@@ -2237,6 +2262,8 @@ class VerticalTrialRunner:
                 if target_counts == nominal_counts and fwd_avg >= nominal_counts and advancing and not tof_pending:
                     # Freeze the adjusted target once, even if the tracks diverge further.
                     target_counts += downhill_trim_counts(fwd_m1, fwd_m2, nominal_counts, self.counts_per_meter)
+                    if nominal_counts < original_counts:
+                        target_counts = min(target_counts, original_counts)
             sample_doc: dict[str, Any] = {
                 "t_s": round(self._clock() - run_t0, 3),
                 "leg_idx": idx,
@@ -2256,6 +2283,10 @@ class VerticalTrialRunner:
                 "target_counts": sign_dir * target_counts,
                 "tof_mm": tof_sample,
             }
+            if travel_sample is not None:
+                sample_doc["vision_travel"] = travel_sample
+                travel_sample["encoder_stamps_s"] = [last_drv1.received_s, last_drv2.received_s]
+                travel_sample["original_target_counts"] = original_counts
             if returning:
                 sample_doc["tof1_active"] = rear_active
             if downhill:

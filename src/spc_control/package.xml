@@ -7,6 +7,7 @@
   <license>Apache-2.0</license>
   <buildtool_depend>ament_cmake</buildtool_depend>
   <buildtool_depend>ament_cmake_python</buildtool_depend>
+  <exec_depend>spc_localization</exec_depend>
   <exec_depend>spc_vision</exec_depend>
   <export><build_type>ament_cmake</build_type></export>
 </package>

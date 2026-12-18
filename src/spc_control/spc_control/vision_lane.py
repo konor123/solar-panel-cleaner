@@ -11,6 +11,7 @@ import subprocess
 import tempfile
 import threading
 import time
+from collections import deque
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -22,7 +23,11 @@ try:
 except ImportError:  # pragma: no cover - optional on lightweight hosts without OpenCV
     cv2 = None  # type: ignore
 
-PITCH_MM = 160.0
+if cv2 is not None:
+    from spc_localization.grid_phase import transverse_phase
+
+from spc_localization.travel import PITCH_MM
+
 STRIP_CANDIDATE_HALF_WIDTHS_MM = (168, 160, 152, 144, 136)
 ACTIVE_CORRIDOR_HALF_WIDTH_MM = 105.0
 
@@ -41,6 +46,7 @@ class LaneObservation:
     cell_mid_mm: float | None
     timestamp_s: float
     processing_ms: float
+    phase_mm: float | None = None
 
 
 @dataclass(frozen=True)
@@ -210,15 +216,27 @@ class SeamGuardedLaneDetector:
         self.axis_angle = math.atan(-float(line[1] / line[0]))
 
         self.plane_to_image = homography
-        self.length = (rows - 1) * PITCH_MM
+        # Keep the nearest three cells in view when the far edge leaves the panel.
+        self.length = min(rows - 1, 3) * PITCH_MM
+        near = 0.0
+        if camera == "front" and np.mean(marks_arr[0, :, 1] - marks_arr[1, :, 1]) < 40:
+            extent = max(STRIP_CANDIDATE_HALF_WIDTHS_MM)
+            candidate = _project_points([[-extent, -2 * PITCH_MM], [extent, -2 * PITCH_MM]], homography)
+            if (candidate >= 0).all() and (candidate < [w - 1, h - 1]).all():
+                near = -2 * PITCH_MM
         self.depths = np.linspace(0.0, self.length, 65, dtype=np.float64)
+
+        self.axis_x += near * math.tan(self.axis_angle)
+        xy = np.stack(np.meshgrid(np.arange(-55, 56, 2), np.arange(self.length + 1) + near), axis=-1)
+        phase_map = _project_points(xy, homography).astype(np.float32)
+        self.phase_u, self.phase_v = (np.ascontiguousarray(phase_map[..., i]) for i in (0, 1))
 
         chosen_hw: int | None = None
         chosen_coords: np.ndarray | None = None
         chosen_cross: np.ndarray | None = None
         for hw in STRIP_CANDIDATE_HALF_WIDTHS_MM:
             cross = np.arange(-hw, hw + 1, dtype=np.float64)
-            xy = np.stack(np.meshgrid(cross, self.depths), axis=-1)
+            xy = np.stack(np.meshgrid(cross, self.depths + near), axis=-1)
             denominators = xy @ homography[2, :2] + homography[2, 2]
             if float(denominators.min()) * float(denominators.max()) <= 0.0:
                 continue
@@ -365,12 +383,20 @@ class SeamGuardedLaneDetector:
             )
 
         line_lists = self._candidates(strip)
+        # Learn only a tightly clustered pitch supported across the strip.
+        widths = [b - a for lines in line_lists for i, a in enumerate(lines)
+                  for b in lines[i + 1:] if abs(b - a - PITCH_MM) <= 18]
+        pitch = PITCH_MM
+        if len(widths) >= 28:
+            median = statistics.median(widths)
+            if sum(abs(w - median) <= 4 for w in widths) >= 28:
+                pitch = median
         row_mids: list[list[float]] = []
         for lines in line_lists:
             mids: list[float] = []
             for idx_a, a in enumerate(lines):
                 for b in lines[idx_a + 1 :]:
-                    if abs((b - a) - PITCH_MM) <= 10.0:
+                    if abs((b - a) - pitch) <= 10.0:
                         mids.append(0.5 * (a + b))
             row_mids.append(mids)
 
@@ -479,7 +505,7 @@ class SeamGuardedLaneDetector:
             pred_mid = float(intercept + float(depth) * slope)
             single_cands: list[float] = []
             for pos in lines:
-                for cand_mid in (pos + 0.5 * PITCH_MM, pos - 0.5 * PITCH_MM):
+                for cand_mid in (pos + 0.5 * pitch, pos - 0.5 * pitch):
                     if abs(cand_mid - pred_mid) <= 5.0:
                         single_cands.append(cand_mid)
             if len(single_cands) == 1:
@@ -501,6 +527,9 @@ class SeamGuardedLaneDetector:
             )
 
         offset_mm = float(self.axis_x - intercept)
+        phase = None
+        if cv2 is not None and abs(math.degrees(math.atan(float(slope)))) <= 5.0:
+            phase = transverse_phase(_remap_bilinear(gray, self.phase_u, self.phase_v), fit_pitch=True)
         angle_deg = math.degrees(self.axis_angle - math.atan(float(slope)))
         return LaneObservation(
             camera=self.camera,
@@ -511,6 +540,7 @@ class SeamGuardedLaneDetector:
             offset_mm=offset_mm,
             angle_deg=angle_deg,
             cell_mid_mm=float(intercept),
+            phase_mm=phase,
             timestamp_s=timestamp_s,
             processing_ms=(time.perf_counter() - t0) * 1000.0,
         )
@@ -817,6 +847,7 @@ class LiveVisionFeed:
         self._lock = threading.Lock()
         self._slots: dict[str, tuple[bytes, float] | None] = {"front": None, "rear": None}
         self._expected_mid: dict[str, float | None] = {"front": None, "rear": None}
+        self._history = {cam: deque(maxlen=40) for cam in self.detectors}
         self._latest_obs: dict[str, LaneObservation | None] = {"front": None, "rear": None}
         self._invalid_since: dict[str, float | None] = {"front": None, "rear": None}
         self._stats: dict[str, dict[str, Any]] = {
@@ -844,6 +875,10 @@ class LiveVisionFeed:
     def latest_observations(self) -> dict[str, LaneObservation | None]:
         with self._lock:
             return dict(self._latest_obs)
+
+    def travel_observations(self):
+        with self._lock:
+            return {cam: tuple(samples) for cam, samples in self._history.items()}
 
     def stats(self) -> dict[str, dict[str, Any]]:
         with self._lock:
@@ -881,6 +916,7 @@ class LiveVisionFeed:
                 obs = self.detectors[cam].observe(gray, expected_mid_mm=exp_mid, timestamp_s=ts)
                 with self._lock:
                     self._latest_obs[cam] = obs
+                    self._history[cam].append(obs)
                     st = self._stats[cam]
                     st["decoded"] += 1
                     st["proc_ms"].append(obs.processing_ms)

@@ -10,7 +10,8 @@ from pathlib import Path
 import cv2
 import numpy as np
 
-from spc_localization.travel import PITCH_MM, StraightTravel
+from spc_localization.grid_phase import transverse_phase
+from spc_localization.travel import StraightTravel
 if __package__:
     from .camera_lane_replay import CameraLaneReplay, load_marks
 else:
@@ -33,23 +34,7 @@ class TravelGrid:
         if not lane["valid"] or abs(lane["angle_deg"] - self.reference_angle) > 3:
             return None
         strip = cv2.remap(gray, self.map, None, cv2.INTER_LINEAR).astype(float)
-        background = cv2.blur(strip, (1, 35))
-        votes = ((strip > 100) & (strip - background > 28)).mean(axis=1)
-        edges = np.diff(np.pad((votes > .5).astype(np.int8), 1))
-        centres = []
-        for start, end in zip(np.flatnonzero(edges == 1), np.flatnonzero(edges == -1)):
-            if start == 0 or end == len(votes):
-                continue
-            if end - start > 18:
-                return None
-            if end - start >= 2:
-                centres.append(np.average(np.arange(start, end), weights=votes[start:end]))
-        if len(centres) < 2 or not np.any(np.abs(np.diff(centres) - PITCH_MM) <= 6):
-            return None
-        offsets = (np.array(centres) - centres[0] + PITCH_MM / 2) % PITCH_MM - PITCH_MM / 2
-        if np.ptp(offsets) > 6:
-            return None
-        return float((centres[0] + offsets.mean()) % PITCH_MM)
+        return transverse_phase(strip)
 
 
 def image(path):
