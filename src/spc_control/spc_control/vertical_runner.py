@@ -1167,23 +1167,24 @@ class VerticalTrialRunner:
                 self._active_vision_ctrl = vision_ctrl
                 self._active_vision_source = active_vision_source
                 initial_stop = self._check_stop()
-                if guided and not initial_stop:
-                    if source is None:
-                        initial_stop = "DOCK_CAMERA_REQUIRED"
-                    else:
-                        reference, initial_stop = stationary_view(source, self._clock, self._sleep, self._check_stop)
-                        heading = self.imu.snapshot().yaw_deg
-                        if not math.isfinite(heading):
-                            initial_stop = "DOCK_INVALID_HEADING"
-                        elif reference is not None:
-                            self._dock_guide = DockReturnGuide(reference, heading)
-                            self._dock_stats["reference"] = asdict(reference)
-                            self._dock_stats["reference_yaw_deg"] = self._dock_guide.yaw_deg
+                if guided:
+                    self._dock_stats["docked_yaw_deg"] = self.imu.snapshot().yaw_deg
+                    if not initial_stop and not math.isfinite(self._dock_stats["docked_yaw_deg"]):
+                        initial_stop = "DOCK_INVALID_HEADING"
+                if guided and source is None and not initial_stop:
+                    initial_stop = "DOCK_CAMERA_REQUIRED"
+                if guided and not initial_stop and any(
+                    not valid_rear_range(mm) or mm > self.tof_edge_mm for mm in pre["tof_mm"].values()
+                ):
+                    initial_stop = "DOCK_DEPARTURE_DOWNWARD_TOF"
                 if initial_stop:
                     overall_status, abort_reason = "ABORTED", initial_stop
                 else:
                     self.ctrl.prepare_drive()
                 for idx, leg in enumerate(route if not initial_stop else ()):
+                    if guided and leg.action == "reverse_to_dock" and self._dock_guide is None:
+                        overall_status, abort_reason = "ABORTED", "DOCK_EXIT_REFERENCE_MISSING"
+                        break
                     target_yaw_imu = wrap_deg(leg.yaw_deg - 180.0)
                     if leg.turn_deg != 0:
                         row, status, reason, arc_dx_m = self._execute_turn_leg(
@@ -1197,6 +1198,18 @@ class VerticalTrialRunner:
                             idx, leg, target_yaw_imu, prev_xy, run_t0, jf, dock_source=source
                         )
                         prev_xy = (leg.x_m, leg.y_m)
+                    if guided and status == "OK" and leg.action == "exit_dock":
+                        reference, reason = stationary_view(source, self._clock, self._sleep, self._check_stop)
+                        heading = self.imu.snapshot().yaw_deg
+                        if not math.isfinite(heading):
+                            reason = "DOCK_INVALID_HEADING"
+                        if reason:
+                            status, row["status"] = "ABORTED", reason
+                        else:
+                            exit_range = self.ctrl.query_tof("tof1")
+                            self._dock_guide = DockReturnGuide(reference, heading, self.dock_exit_m, exit_range)
+                            self._dock_stats.update(reference=asdict(reference), reference_yaw_deg=heading,
+                                                    reference_stage="after_exit", reference_tof1_mm=exit_range)
                     leg_rows.append(row)
                     writer.writerow(row)
                     cf.flush()
@@ -1666,19 +1679,12 @@ class VerticalTrialRunner:
             if dock is not None:
                 view = dock_source.latest()
                 now = self._clock()
-                dock_dec = dock.update(view, now, to_origin, t0, snap.yaw_deg)
+                dock_dec = dock.update(view, now, to_origin, t0, snap.yaw_deg, rear_mm)
                 self._dock_stats["last_decision"] = asdict(dock_dec)
                 if dock_dec.fault:
                     status, reason = "ABORTED", dock_dec.fault
                     break
-                if dock_dec.phase == "verify":
-                    if not valid_rear_range(rear_mm):
-                        status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
-                        break
-                    if dock_dec.span_ratio > 1.05 or rear_mm > DOCK_RANGE_MAX_MM + 25:
-                        status, reason = "ABORTED", "DOCK_RANGE_DISAGREEMENT"
-                        break
-            guiding = dock_dec is not None and dock_dec.phase in ("guide", "verify")
+            guiding = dock_dec is not None and dock_dec.phase == "guide"
             if not guiding and self._active_vision_ctrl is not None and self._active_vision_source is not None:
                 obs_map = self._active_vision_source.latest_observations()
                 remaining_m = max(0.0, float(remaining) / self.counts_per_meter)
@@ -1866,7 +1872,8 @@ class VerticalTrialRunner:
         fwd_m1_end, fwd_m2_end, fwd_avg_end = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
         coast_counts = sign_dir * (fwd_avg_end - stop_cmd_avg)
 
-        if returning and status == "OK" and any(
+        capture_exit = leg.action == "exit_dock" and dock_source is not None
+        if (returning or capture_exit) and status == "OK" and any(
             drv.speed_erpm != 0 or drv.fault != 0 for drv in (d1_end, d2_end)
         ):
             status, reason = "ABORTED", "DOCK_STOP_UNVERIFIED"
@@ -1892,7 +1899,7 @@ class VerticalTrialRunner:
             range_or_limit = fault == "DOCK_FINAL_VIEW_MISSING" and (confirmed or sign_dir * stop_cmd_avg >= target_counts)
             if final is not None or range_or_limit:
                 heading = self.imu.snapshot().yaw_deg
-                if not math.isfinite(heading) or abs(wrap_deg(heading - dock.yaw_deg)) > 2.:
+                if not math.isfinite(heading) or abs(wrap_deg(heading - self._dock_stats["docked_yaw_deg"])) > 2.:
                     fault = "DOCK_FINAL_HEADING"
                 elif range_or_limit:
                     fault = None

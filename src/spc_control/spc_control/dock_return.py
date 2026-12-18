@@ -1,4 +1,4 @@
-"""Visual servo for reversing to a stationary, dock-aligned departure pose."""
+"""Visual steering from a dock reference captured after pulling out."""
 
 from __future__ import annotations
 
@@ -30,6 +30,15 @@ class DockView:
         return (all(map(math.isfinite, (self.stamp, self.u, self.v, self.span, self.roll)))
                 and 0 <= now - self.stamp <= .35 and 0 < self.u < 1 and 0 < self.v < 1
                 and 0 < self.span < 1)
+
+    def lateral_error(self, ref):
+        return self.u - (.5 + (ref.u - .5) * self.span / ref.span)
+
+    def aligned_at_dock(self, exit_view):
+        # Inside the exit position the contacts can grow in the image or disappear.
+        return (self.span >= .95 * exit_view.span
+                and abs(self.lateral_error(exit_view)) <= .10 * self.span
+                and abs(self.roll - exit_view.roll) <= 3)
 
     def matches(self, ref):
         return (abs(self.span / ref.span - 1) <= .05
@@ -94,7 +103,7 @@ def stationary_view(source, clock, sleep, check_stop, *, expected=None):
         sample = source.latest()
         if sample is None or not sample.fresh(clock()) or sample.stamp <= start:
             samples.clear()
-        elif expected is not None and not sample.matches(expected):
+        elif expected is not None and not sample.aligned_at_dock(expected):
             saw_mismatch = True
             samples.clear()
         elif not samples or sample.stamp != samples[-1].stamp:
@@ -106,7 +115,7 @@ def stationary_view(source, clock, sleep, check_stop, *, expected=None):
                                                 for key in ("u", "v", "span", "roll"))), None
         sleep(.025)
     if expected is None:
-        return None, "DOCK_START_REFERENCE_MISSING"
+        return None, "DOCK_EXIT_REFERENCE_MISSING"
     return None, "DOCK_FINAL_POSE_UNVERIFIED" if saw_mismatch else "DOCK_FINAL_VIEW_MISSING"
 
 
@@ -120,16 +129,18 @@ class DockDecision:
 
 
 class DockReturnGuide:
-    def __init__(self, reference, yaw_deg):
+    def __init__(self, reference, yaw_deg, exit_distance_m, exit_range_mm):
         self.reference = reference
         self.yaw_deg = yaw_deg
+        self.exit_distance_m = exit_distance_m
+        self.exit_range_mm = exit_range_mm
         self.reset_tracking()
 
     def reset_tracking(self):
         self.last = None
         self.locked = False
 
-    def update(self, sample, now, remaining_m, since, yaw_deg):
+    def update(self, sample, now, remaining_m, since, yaw_deg, rear_mm=None):
         if not math.isfinite(yaw_deg):
             return DockDecision("stop", fault="DOCK_INVALID_HEADING")
         fresh = sample is not None and sample.fresh(now) and sample.stamp >= since
@@ -137,8 +148,11 @@ class DockReturnGuide:
             self.reset_tracking()
             return DockDecision("search")
         ratio = sample.span / self.reference.span
-        if ratio >= .97 and remaining_m > .25:
+        if ratio >= .97 and remaining_m > self.exit_distance_m + .25:
             return DockDecision("stop", span_ratio=ratio, fault="DOCK_ENCODER_DISAGREEMENT")
+        if (ratio >= .97 and valid_rear_range(self.exit_range_mm) and valid_rear_range(rear_mm)
+                and rear_mm > self.exit_range_mm + max(25, .05 * self.exit_range_mm)):
+            return DockDecision("stop", span_ratio=ratio, fault="DOCK_RANGE_DISAGREEMENT")
         if self.last and sample.stamp - self.last.stamp > .35:
             self.reset_tracking()
         if self.last and (sample.stamp < self.last.stamp or not .70 <= sample.span/self.last.span <= 1.35
@@ -149,16 +163,15 @@ class DockReturnGuide:
             self.locked = True
         self.last = sample
         # Perspective scales the fixed lateral camera offset with the contact span.
-        error = sample.u - (.5 + (self.reference.u - .5) * ratio)
-        if ratio >= .97:
-            return DockDecision("verify", error_u=error, span_ratio=ratio)
+        error = sample.lateral_error(self.reference)
         if not self.locked:
             return DockDecision("acquire", error_u=error, span_ratio=ratio)
         if abs(error) > .16:
             return DockDecision("stop", error_u=error, span_ratio=ratio, fault="DOCK_ALIGNMENT_LIMIT")
         # In native rear-camera pixels, image right requires clockwise (negative) yaw.
         # Blend back to departure heading on the last part of the approach.
-        limit = 3. * min(1., (.97 - ratio) / .20)
+        distance_to_dock = (rear_mm - DOCK_STOP_MM) / 1000 if valid_rear_range(rear_mm) else remaining_m
+        limit = 3. * min(1., max(0., distance_to_dock / .10))
         relative_yaw = math.remainder(yaw_deg - self.yaw_deg, 360.)
         bearing_target = relative_yaw - 150. * error
         return DockDecision("guide", max(-limit, min(limit, bearing_target)), error, ratio)

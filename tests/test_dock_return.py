@@ -32,7 +32,7 @@ def test_rear_jpeg_and_missing_contact():
 
 def test_acquisition_and_observation_time():
     ref = DockView(0., .55, .68, .12, 0.)
-    guide = DockReturnGuide(ref, 0)
+    guide = DockReturnGuide(ref, 0, .35, 465)
     sample = DockView(1., .55, .63, .06, 0.)
     assert guide.update(None, 1., 1.5, 1., 0.).phase == "search"
     assert guide.update(sample, 1., .8, 1., 0.).phase == "acquire"
@@ -67,15 +67,27 @@ class ReturnPlant(MockAiCr02Controller):
         self.commands = []
         self.final_stop = False
 
-    def prepare_drive(self):
-        super().prepare_drive()
-        self.depth += self.travel + (.2 if self.fault_mode == "late_dock" else 0.)
-        self.returning = True
+        self.forward = 0.
+        self.outbound_legs = 0
+        self.exit_observations = 0
+
+    def route(self, exit_distance):
+        return [Leg("exit_dock", -exit_distance, 0., 180.),
+                Leg("shift_lane", -self.travel, 0., 180.),
+                Leg("reverse_to_dock", exit_distance, 0., 180., reverse=True)]
 
     def sleep(self, seconds):
         self.time += seconds
 
     def set_tracks(self, d1, c1, d2, c2):
+        if d1 == d2 == 1:
+            endpoint = .35 if self.outbound_legs == 0 else self.travel
+            step = min(.005, max(0., endpoint - self.forward))
+            self.forward += step
+            self.depth += step
+            self.pos1 += round(step * 1_000_000)
+            self.pos2 -= round(step * 1_000_000)
+            return
         assert d1 == d2 == 0
         self.commands.append((c1, c2))
         step = .005
@@ -91,6 +103,12 @@ class ReturnPlant(MockAiCr02Controller):
     def send_stop(self, disable=False):
         super().send_stop(disable)
         self.final_stop = self.returning
+        if not self.returning and self.forward:
+            self.outbound_legs += 1
+            if self.outbound_legs == 2:
+                self.returning = True
+                if self.fault_mode == "late_dock":
+                    self.depth += .2
 
     def query_tof(self, ch_name, timeout_s=.22):
         if ch_name != "tof1":
@@ -109,6 +127,9 @@ class ReturnPlant(MockAiCr02Controller):
         return round(112 + 1000 * (self.depth - self.depth_at_dock))
 
     def latest(self):
+        if not self.returning:
+            assert self.outbound_legs == 1 and self.forward == pytest.approx(.35)
+            self.exit_observations += 1
         if self.fault_mode == "no_reference":
             return None
         offset = self.offset if self.returning else 0.
@@ -123,7 +144,7 @@ class ReturnPlant(MockAiCr02Controller):
                 stamp -= .5
         if self.final_stop and self.fault_mode == "coast":
             offset += .035
-        depth = self.depth + (.15 if self.returning and self.fault_mode == "undershoot" else 0.)
+        depth = self.depth + (.55 if self.final_stop and self.fault_mode == "undershoot" else 0.)
         if self.returning and self.fault_mode == "early_face":
             depth = self.depth_at_dock
         return DockView(stamp, .5 + .65 * (offset / depth + math.tan(math.radians(self.imu.yaw_deg))),
@@ -137,7 +158,7 @@ def run_approach(tmp_path, offset, fault=None):
                                  out_dir=tmp_path, stop_file=tmp_path / "stop",
                                  counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
                                  clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
-    runner._build_route = lambda: [Leg("reverse_to_dock", plant.travel + runner.dock_exit_m, 0., 180., reverse=True)]
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
     summary = runner.run()
     return plant, summary
 
@@ -146,19 +167,21 @@ def run_approach(tmp_path, offset, fault=None):
 def test_closed_loop_return_from_both_sides(tmp_path, offset):
     plant, summary = run_approach(tmp_path, offset)
     assert summary["status"] == "COMPLETED", summary["abort_reason"]
+    assert plant.exit_observations >= 3
+    assert summary["dock_return"]["reference_stage"] == "after_exit"
     assert summary["dock_return"]["visual_pose_verified"]
     assert abs(plant.offset) < abs(offset) / 2
     assert abs(plant.depth - plant.depth_at_dock) < .016
     assert plant.stopped_cleanly and summary["dock_return"]["guided_samples"] > 5
     with open(summary["files"]["jsonl"]) as stream:
-        samples = [json.loads(line) for line in stream]
+        samples = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
     first = next(s for s in samples if s["dock"]["phase"] == "guide")
     assert (first["cmd"][1] - first["cmd"][3]) * offset > 0
     assert all(abs(s["dock"]["trim_deg"]) <= 3. for s in samples)
 
 
 @pytest.mark.parametrize("fault,reason", [
-    ("no_reference", "DOCK_START_REFERENCE_MISSING"), ("coast", "DOCK_FINAL_POSE_UNVERIFIED"),
+    ("no_reference", "DOCK_EXIT_REFERENCE_MISSING"), ("coast", "DOCK_FINAL_POSE_UNVERIFIED"),
     ("undershoot", "DOCK_FINAL_POSE_UNVERIFIED"), ("early_face", "DOCK_ENCODER_DISAGREEMENT"),
 ])
 def test_failed_return_is_stopped_and_unverified(tmp_path, fault, reason):
@@ -167,6 +190,8 @@ def test_failed_return_is_stopped_and_unverified(tmp_path, fault, reason):
     assert not summary["dock_return"]["visual_pose_verified"] and plant.stopped_cleanly
     if fault in ("no_reference", "early_face"):
         assert plant.commands == []
+    if fault == "no_reference":
+        assert plant.forward == pytest.approx(.35)
     if fault == "undershoot":
         assert 158 <= len(plant.commands) <= 160
 
@@ -176,7 +201,7 @@ def test_tracking_loss_continues_route_and_reacquires(tmp_path, fault):
     plant, summary = run_approach(tmp_path, .012, fault)
     assert summary["status"] == "COMPLETED", summary["abort_reason"]
     with open(summary["files"]["jsonl"]) as stream:
-        rows = [json.loads(line) for line in stream]
+        rows = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
     phases = [row["dock"]["phase"] for row in rows]
     first_loss = phases.index("search", phases.index("guide"))
     fallback = rows[first_loss]
@@ -258,12 +283,12 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch):
     plant = ReturnPlant(imu, 0., None)
     def sleep(dt):
         plant.sleep(dt)
-        callbacks[0]("rear", payload, plant.time)
+        callbacks[0]("rear", payload if plant.forward >= .35 else b"", plant.time)
 
     runner = VerticalTrialRunner(plant, imu, vision_lane_mode="off", out_dir=tmp_path,
                                  counts_per_meter=1_000_000, stop_file=tmp_path / "stop",
                                  clock_fn=lambda: plant.time, sleep_fn=sleep, settle_s=.1)
-    runner._build_route = lambda: [Leg("reverse_to_dock", .8, 0., 180., reverse=True)]
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
     result = runner.run(record_video=True)
     assert "reference" in result["dock_return"]
     assert result["abort_reason"] == "DOCK_ENCODER_DISAGREEMENT"
