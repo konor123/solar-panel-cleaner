@@ -380,6 +380,7 @@ class ImuSnapshot:
     acc_mps2: tuple[float, float, float]
     sample_count: int
     age_s: float
+    acc_mono_s: float | None = None
 
 
 @dataclass(frozen=True)
@@ -478,6 +479,7 @@ class Imu760Reader:
         self._yaw_deg = 0.0
         self._gyro_z_dps = 0.0
         self._acc = (0.0, 0.0, 0.0)
+        self._acc_mono_s: float | None = None
         self._sample_count = 0
         self._last_rx_mono = 0.0
         self._prev_sample_us: int | None = None
@@ -537,6 +539,7 @@ class Imu760Reader:
                 acc_mps2=self._acc,
                 sample_count=self._sample_count,
                 age_s=age,
+                acc_mono_s=self._acc_mono_s,
             )
 
     def _run(self) -> None:
@@ -558,6 +561,7 @@ class Imu760Reader:
                     self._last_rx_mono = now
                     self._sample_count += 1
                     if pkt.acc_mps2 is not None:
+                        self._acc_mono_s = now
                         ax0, ay0, az0 = self._acc
                         if ax0 == 0.0 and ay0 == 0.0 and az0 == 0.0:
                             self._acc = pkt.acc_mps2
@@ -1004,7 +1008,7 @@ class VerticalTrialRunner:
         run_t0 = self._clock()
 
         with (
-            open(jsonl_path, "w", encoding="utf-8") as jf,
+            open(jsonl_path, "w", encoding="utf-8", buffering=1) as jf,
             open(csv_path, "w", encoding="utf-8", newline="") as cf,
         ):
             fieldnames = [
@@ -1255,6 +1259,7 @@ class VerticalTrialRunner:
                 "yaw_deg": round(snap.yaw_deg, 2),
                 "target_yaw_deg": round(target_yaw_imu, 2),
                 "acc": [round(v, 3) for v in snap.acc_mps2],
+                "acc_mono_s": snap.acc_mono_s,
                 "cmd": [m1_dir, m1_code, m2_dir, m2_code],
                 "tof_mm": tof_sample,
             }
@@ -1574,6 +1579,7 @@ class VerticalTrialRunner:
                         "yaw_deg": round(snap.yaw_deg, 2),
                         "target_yaw_deg": round(target_yaw_imu, 2),
                         "acc": [round(v, 3) for v in snap.acc_mps2],
+                        "acc_mono_s": snap.acc_mono_s,
                         "cmd": [m_dir, m1_code, m_dir, m2_code],
                         "pos": [pos1, pos2],
                         "drv": {

@@ -55,6 +55,26 @@ _COVERAGE_PREFIXES = (
 )
 
 
+def _sample_attitude(sample: dict[str, Any], now: float) -> dict[str, float] | None:
+    """Sensor-axis inclination from specific force, positive toward raised +Y / +X."""
+    stamp = sample.get("acc_mono_s")
+    acc = sample.get("acc")
+    if not isinstance(stamp, (int, float)) or not 0 <= now - stamp <= 2.5:
+        return None
+    if not isinstance(acc, list) or len(acc) != 3:
+        return None
+    if not all(type(v) in (int, float) and math.isfinite(v) for v in acc):
+        return None
+    ax, ay, az = acc
+    if math.hypot(ax, ay, az) < 0.1:
+        return None
+    return {
+        "roll_deg": round(math.degrees(math.atan2(ay, az)), 2),
+        "pitch_deg": round(math.degrees(math.atan2(ax, math.hypot(ay, az))), 2),
+        "age_s": round(now - stamp, 3),
+    }
+
+
 def resolve_board_id(explicit: str | None = None) -> str:
     """Return the board identifier from *explicit* or device-tree serial."""
     if explicit and explicit.strip():
@@ -974,6 +994,7 @@ class VerticalApiController:
             tof_ages = {k: (0.2 if tof[k] is not None else None) for k in ("2", "3", "4")}
 
         return {
+            "attitude": _sample_attitude(samples[-1], time.monotonic()) if active and samples else None,
             "active": active,
             "state": state,
             "job_id": job.job_id,
@@ -1207,6 +1228,7 @@ class VerticalApiController:
                         "y": pos["y_m"],
                         "yaw": round(math.radians(pos["yaw_deg"]), 4),
                     },
+                    "attitude": snap.get("attitude"),
                     "coverage": {"done": done_rows, "total": total_rows, "percent": pct},
                     "dirt_front": {"decision_valid": False},
                     "dirt_rear": {"decision_valid": False},

@@ -7,7 +7,7 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from spc_control.vertical_api import SerialTofKeeper, VerticalApiController, build_plan_segments, make_handler
+from spc_control.vertical_api import _sample_attitude, SerialTofKeeper, VerticalApiController, build_plan_segments, make_handler
 from spc_control.vertical_route import vertical_route
 
 
@@ -22,6 +22,15 @@ def _http_json(port: int, method: str, path: str, body: dict[str, Any] | None = 
         return resp.status, json.loads(raw)
     finally:
         conn.close()
+
+
+def test_live_tilt_requires_recent_accelerometer_sample():
+    sample = {"acc": [0, -4.9, 8.487], "acc_mono_s": 10.0}
+    assert _sample_attitude(sample, 11.0) == {"roll_deg": -30.0, "pitch_deg": 0.0, "age_s": 1.0}
+    assert _sample_attitude({**sample, "acc": [4.9, 0, 8.487]}, 10.0)["pitch_deg"] == 30.0
+    for invalid in ({"acc": [1, 2, 3]}, {**sample, "acc": [0, 0, 0]}, {**sample, "acc": [None, 0, 9]}):
+        assert _sample_attitude(invalid, 10.0) is None
+    assert _sample_attitude(sample, 12.6) is None
 
 
 def test_build_plan_segments_tracks_vertical_n_route():
@@ -50,6 +59,8 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             json.dumps(
                 {
                     "t_s": 5.0,
+                    "acc": [0.0, -4.9, 8.487],
+                    "acc_mono_s": time.monotonic(),
                     "leg_idx": 2,
                     "action": "uphill",
                     "yaw_deg": -90.0,
@@ -122,6 +133,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert t["base"]["state"] == "LOCKED"
         assert t["base"]["locked"] is True
         assert t["base"]["output_enabled"] is False
+        assert t["attitude"] is None
         assert t["task"]["state"] == "IDLE"
         assert t["diagnostics"]["state"] == "OK"
 
@@ -202,6 +214,11 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
 
         code, rec = _http_json(port, "GET", f"/api/v1/multisensor/area-coverage-v63r2/start-receipt?request_id={req_id}")
         assert code == 200 and rec["found"] is True and rec["job_id"] == start_res["job_id"]
+
+        code, tel = _http_json(port, "GET", "/api/v1/device/telemetry")
+        assert code == 200
+        assert tel["telemetry"]["attitude"]["roll_deg"] == -30.0
+        assert tel["telemetry"]["attitude"]["pitch_deg"] == 0.0
 
         # 6. Running progress mapped from JSONL
         code, live_st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r3/status")
