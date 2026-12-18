@@ -1,7 +1,7 @@
 # Solar Panel Cleaner 작업 목록 (TODOs)
 
 > **현재 안전 상태: P0 미통과 (NO-GO)**
-> P0 안전 게이트를 모두 통과하기 전까지 무가드 실주행·자율 후진·무인 자동충전을 금지한다. 상세 절차와 판정표는 [docs/spec/04-field-test-runbook.md](docs/spec/04-field-test-runbook.md)를 따른다.
+> P0 안전 게이트를 모두 통과하기 전까지 무가드 실주행·자율 후진·무인 자동충전을 금지한다. 상세 안전 기준과 판정표는 [docs/spec/02-hardware-protocol-and-safety.md](docs/spec/02-hardware-protocol-and-safety.md) 및 [docs/spec/04-field-test-runbook.md](docs/spec/04-field-test-runbook.md)를 따른다.
 
 ---
 
@@ -11,7 +11,7 @@
 - [x] P0–P3 자율주행 상세 계획 수립 ([docs/PLAN.md](docs/PLAN.md), 수평 `X`축 왕복 우선 및 `Y`축 자동 전환 금지 반영)
 - [x] ROS 2 Humble 인터페이스 스키마(`src/spc_interfaces/`: `.msg` 7종, `.srv` 2종) 및 무출력 안전 기본 파라미터([config/spc_params.yaml](config/spc_params.yaml)) 정의
 - [x] 상세 기술 명세 및 현장 테스트 런북 작성 ([docs/spec/README.md](docs/spec/README.md), `01`–`04`)
-- [x] 순수 Python 핵심 안전·프로토콜·위치추정·제어·도킹 계약 모듈 및 최소 단위 테스트 스위트 37건 구현·통과 (`pytest -v`)
+- [x] 순수 Python 핵심 안전·프로토콜·위치추정·제어·도킹·세로 주행 모듈 및 단위·회귀 테스트 스위트 620건 구현·통과 (`pytest -q`)
 
 ---
 
@@ -37,35 +37,15 @@
 
 ---
 
-## P0: 안전 · 전원 · 직렬 · 제동 게이트 (절대 선행)
+## 세로(`Y`축) N자 주행 MVP 및 격리 제어 (`:8091`)
 
-### 전장 · 배터리 BMS · 회생제동
-- [ ] 차체 적색 E-Stop 물리 회로 차단 배선 계측 및 확인
-- [ ] 6S `22.2 V 16,000 mAh` 배터리팩 정격 BMS(셀별 전압·온도·과전류·단락 보호) 적용 및 퓨즈·접촉기 구성 확인
-- [ ] 유자격 전장 담당자 입회 하 보호 시험전원·전자부하 환경에서 만충 차단 + 비상 하강 회생제동 피크·열·에너지 정격 여유 입증
-- [ ] 후면 충전 접점 양측 물리 절연 및 분리 상태 잔류 전압 `0 V` 확인
-
-### `/dev/ttyS5` 직렬 스케줄링 · ToF · 접촉 차단
-- [ ] `0x70`/`0x71`/`0x72` 단일 채널 응답 주기(`76–94 ms`) 대조 및 `TOF1` 질의 opcode·4채널 일괄 질의(`tof_all_query`) 지원 여부 확인
-- [ ] `0x65 00` 유효 CRC 송신 프레임(`A5 5A 02 65 00 FB 50 3C`) MCU 수락, 롤러 브러시 실제 정지, 응답 프레임 CRC 유무 확인
-- [ ] `DRIVER_QUERY`(`0x66`/`0x67`) 직렬 점유 지연 실측 및 정지거리 역산 기반 양수 `derived_tof_deadline_ms` 도출(`<= 0`이면 `ARM` 금지)
-- [ ] 30분 최대 부하 + 드라이버 무응답 스트레스 시험에서 ToF 누락 및 확정 마감 초과 `0건` 확인
-- [ ] 패널 위 `TOF2`/`TOF3`/`TOF4` 실측(중앙값·최소·최대)으로 저상 바닥 `276 mm` 오인 방지 창 확정 후 [config/spc_params.yaml](config/spc_params.yaml) 반영
-- [ ] 비접촉 광학 한계에 대비한 독립 접촉식 선행 차단 경로 연동 확인
-
-### 비구동 정지 유지 (Stage 1D) 및 구속 동적 시험대 (Stage 2)
-- [ ] 저상 경사 복제대 + 정격 이중 포획/테더 환경에서 완전 정전 `max(10분, 실제 최대 회수시간)` 누적 변위 `<= 2 mm`, 지속 크리프 `0` 검증
-- [ ] `UART4`/`UART5`(STM32 하류 RS-485) 인코더 통신 경로 추적 및 좌우 출력축 10회전 × 양방향 × 3회 축 마킹 대조(반복편차 `<= 1%`)
-- [ ] 평지 줄자 실거리·회전 시험으로 `100:1` 감속비 및 유효 윤거(`0.41` vs `0.42 m`) 확정
-- [ ] 구속 시험대에서 이산 속도 코드 `12–19` 양방향·경사별 `(v_x, v_y, omega)`, 데드밴드, 최소 유지시간, 히스테리시스, 전류, 동적 정지거리 `D` LUT 실측
-- [ ] 구속 동적 시험대에서 고장 5종(편제동·SBC/MCU 정지·정전·ToF 가림/오인·E-Stop) 각 30회 이상 주입 시 미검출·침범·자동 재출발 `0회` 확인
-- [ ] 전체 정지 여유 부등식 `L > 1.5 * max(D, 외부 실측 변위) + 오차 상한 + 유지 여유` 실측 통과 확인
-
-### P0 ROS 2 노드 구현
-- [ ] `spc_bringup`의 실측 정적 TF·승인 지도 배포와 [`autonomy` 진입 5단계](docs/spec/01-system-interfaces.md) 연동
-- [ ] 기존 웹·API 없이 현장 상태·최초 정지 원인 표시, 수동 래치 복구, 통신·전원 복귀 후 자동 재무장 0건 확인
-- [ ] `spc_hw_bridge` 노드 구현 (`AI_CR02_v1.0` 비차단 직렬 스케줄러, `IMU760` 파서, V4L2 캡처, `2B` 4대 게이트 및 롤러 기본 OFF 강제)
-- [ ] `spc_safety` 노드 구현 (`SafetyGate` 상태 머신, `/spc/set_arm_state`·`/spc/reset_safety_latch` 서비스, `20 Hz` 명령 중재, 소프트 지오펜스 및 래치)
+- [x] `3 m × 2 m` 세로 N자 6차선 경로 생성기 구현 ([`vertical_route.py`](src/spc_control/spc_control/vertical_route.py), 도크 좌측 이탈 `0.50 m` → 우회전 90° → 세로 왕복 → 도크 앞 정렬 및 직선 후진 복귀)
+- [x] 온보드 독립 주행 실행기 및 1·2차 현장 시험 반영 보정 구현 ([`vertical_runner.py`](src/spc_control/spc_control/vertical_runner.py): 업힐 배율 `0.90`, 다운힐 배율 `0.40`, `X`축 상측 바퀴 1% 차동 기본값 `0.99` + IMU 수평 보정, 저속 주행·회전 스톨 복구 및 직렬 교차 프로세스 락)
+- [x] AI-CR02 ToF 모드·시작·정지 opcode(`0x10`–`0x42`) 확장 ([`ai_cr02.py`](src/spc_hw_bridge/spc_hw_bridge/ai_cr02.py)) 및 부팅·대기 중 ToF 상시 활성화 유지 (`SerialTofKeeper`, 실패 백오프·UART 절단 방지)
+- [x] 온보드 `/userdata/solar_panel_cleaner_ws/trial_routes/` 격리 HTTP 제어 API(`:8091`, [`vertical_api.py`](src/spc_control/spc_control/vertical_api.py)) 배포 및 `spc-vertical-api` 서비스 기동
+- [x] Android 원격 제어 앱(`v2.2.0` Release) 및 현장 관제 대시보드 연동
+- [ ] 3차 세로 N자 주행 시험 완주 확인, 상세 주행 로그 회수·분석 및 업힐·다운힐·`X`축 최종 보정치 확정 ([현장 비교 시험표](docs/spec/04-field-test-runbook.md))
+- [ ] 온보드 재부팅 시 강신호 2.4 GHz AP 자동 우선 연결 안정화
 
 ---
 

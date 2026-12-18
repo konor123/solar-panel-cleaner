@@ -50,3 +50,7 @@ metadata.yaml
 .DS_Store
 Thumbs.db
 *.swp
+
+# Local code index & private field handover records
+.codegraph/
+references/*_HANDOVER_*.md
