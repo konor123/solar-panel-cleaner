@@ -345,8 +345,11 @@ def test_tracking_loss_continues_route_and_reacquires(tmp_path, fault):
     fallback = rows[first_loss]
     assert fallback["dock"]["trim_deg"] == 0
     assert fallback["dock"]["target_yaw_deg"] == fallback["target_yaw_deg"]
+    assert fallback["dock"]["steering"] == "route"
     assert plant.stopped_cleanly
     result = summary["dock_return"]
+    assert result["route_samples"] == sum(row["dock"]["steering"] == "route" for row in rows)
+    assert result["route_samples"] + result["guided_samples"] == len(plant.commands)
     assert result["tof1_confirmed"] and result["completion_basis"] == "tof1"
     if fault == "temporary":
         first_lock = phases.index("acquire", first_loss)
@@ -502,6 +505,101 @@ def test_rear_ranging_only_during_final_metre(tmp_path, fault):
     assert events[-1] == ("off", len(plant.commands), True)
     if fault:
         assert len(plant.commands) == 80
+
+def test_expiry_before_command_uses_route_without_skipping_cycle(tmp_path, monkeypatch):
+    original = DockReturnGuide.update
+    expired = []
+
+    def expire(self, sample, *args):
+        decision = original(self, sample, *args)
+        if decision.phase == "guide" and not expired:
+            expired.append(len(plant.commands))
+            plant.sleep(.36)
+        return decision
+
+    monkeypatch.setattr(DockReturnGuide, "update", expire)
+    imu = MockImuReader()
+    plant = ReturnPlant(imu, .012, None)
+    runner = VerticalTrialRunner(plant, imu, horizontal_scale=1., dock_source=plant,
+                                 counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
+                                 out_dir=tmp_path, stop_file=tmp_path / "stop",
+                                 clock_fn=lambda: plant.time, sleep_fn=plant.sleep)
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    with open(summary["files"]["jsonl"]) as stream:
+        rows = [row for row in map(json.loads, stream) if row["action"] == "reverse_to_dock"]
+    fallback = rows[expired[0]]
+    assert fallback["dock"]["steering"] == "route" and fallback["dock"]["trim_deg"] == 0
+    assert fallback["cmd"] == [0, 13, 0, 13]
+    assert rows[expired[0] + 1]["dock"]["phase"] == "acquire"
+    assert rows[expired[0] + 2]["dock"]["steering"] == "guide"
+
+
+@pytest.mark.parametrize("failure,expected", [
+    ("delayed", None),
+    ("no_range", "DOCK_REAR_RANGE_UNAVAILABLE"),
+    ("no_driver", "DOCK_REAR_TRANSITION_UNVERIFIED"),
+    ("fault", "DRIVER_FAULT:m1=7,m2=0"),
+    ("stop", "STOP_FILE_TRIGGERED"),
+    ("in_motion", "DOCK_ENCODER_UNAVAILABLE"),
+])
+def test_route_fallback_waits_for_stationary_sensor_handover(tmp_path, failure, expected):
+    stop = tmp_path / "stop"
+
+    class Handover(ReturnPlant):
+        travel = 1.4
+        rear_reads = front_reads = driver_reads = 0
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof1":
+                self.rear_reads += 1
+                if failure == "stop":
+                    stop.touch()
+                if self.rear_reads == 1 or failure == "no_range":
+                    return None
+            elif ch_name == "tof4" and self.rear_reads:
+                self.front_reads += 1
+                if self.front_reads == 1:
+                    return None
+            return super().query_tof(ch_name, timeout_s)
+
+        def query_driver(self, bus_cmd, timeout_s=.45):
+            d = super().query_driver(bus_cmd, timeout_s)
+            if self.front_reads >= 2:
+                self.driver_reads += 1
+                if failure == "fault" and self.driver_reads == 1:
+                    return replace(d, fault=7)
+                if failure == "no_driver" or self.driver_reads == 1:
+                    return replace(d, pos=None)
+                if failure == "in_motion" and len(self.commands) > 80:
+                    return replace(d, fault=None)
+            return d
+
+        def set_tracks(self, d1, c1, d2, c2):
+            if self.returning and len(self.commands) == 80:
+                assert self.driver_reads >= 4 and self.front_reads >= 2
+            super().set_tracks(d1, c1, d2, c2)
+
+    imu = MockImuReader()
+    plant = Handover(imu, 0., "vision_crash")
+    runner = VerticalTrialRunner(plant, imu, horizontal_scale=1., dock_source=plant,
+                                 out_dir=tmp_path, stop_file=stop, counts_per_meter=1_000_000,
+                                 clock_fn=lambda: plant.time, sleep_fn=plant.sleep)
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    summary = runner.run()
+    result = summary["dock_return"]
+    assert summary["abort_reason"] == expected and plant.stopped_cleanly
+    assert result["guided_samples"] == 0
+    if failure == "delayed":
+        assert result["tof1_ready_attempts"] == 4
+        assert result["tof1_confirmed"] and result["route_samples"] == 280
+    elif failure == "in_motion":
+        assert len(plant.commands) == 81
+        assert result["missing_driver_fields"] == ["m1.fault", "m2.fault"]
+    else:
+        assert len(plant.commands) == 80
+
 
 def test_camera_cadence_is_independent_of_serial_cycle(camera):
     guide = DockReturnGuide(None, 0., .35)

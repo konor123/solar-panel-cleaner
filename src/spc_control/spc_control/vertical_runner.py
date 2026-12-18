@@ -141,6 +141,7 @@ DEFAULT_HORIZONTAL_SCALE = 0.60
 DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
 DOCK_TOF_START_M = 1.0
+DOCK_SENSOR_READY_TIMEOUT_S = 3.0
 SAFE_STOP_X_TOL_DEG = 10.0
 SAFE_STOP_X_DONE_DEG = 5.0
 SAFE_STOP_ALIGN_TIMEOUT_S = 22.0
@@ -1472,12 +1473,12 @@ class VerticalTrialRunner:
             "mount_angle_deg": {},
         }
         has_return = any(leg.action == "reverse_to_dock" for leg in route)
-        # Only an explicitly simulated, camera-free trial may run the encoder-only return.
         guided = has_return and (record_video or self.dock_source is not None
                                  or not isinstance(self.ctrl, MockAiCr02Controller))
         dock_feed = None
         self._dock_guide = None
-        self._dock_stats = {"required": guided, "visual_pose_verified": False, "guided_samples": 0}
+        self._dock_stats = {"required": guided, "visual_pose_verified": False,
+                            "guided_samples": 0, "route_samples": 0}
         self._dock_stats["tof1_confirmed"] = False
         self._dock_stats["stop_threshold_mm"] = DOCK_STOP_MM
         self._dock_stats["tof1_start_distance_m"] = DOCK_TOF_START_M
@@ -1884,6 +1885,42 @@ class VerticalTrialRunner:
             readings[channel] = self._query_driver_in_motion(channel)
         return readings[CMD_DRIVER_BUS4], readings[CMD_DRIVER_BUS5]
 
+    def _verify_dock_transition(self) -> tuple[tuple[int, int] | None, str | None]:
+        """Keep the tracks stopped while ToF1 initializes on the shared serial link."""
+        deadline = self._clock() + DOCK_SENSOR_READY_TIMEOUT_S
+        reason = "DOCK_REAR_TRANSITION_UNVERIFIED"
+        attempts = 0
+        while self._clock() < deadline:
+            stop = self._check_stop()
+            if stop:
+                return None, stop
+            attempts += 1
+            self._dock_stats["tof1_ready_attempts"] = attempts
+            rear = self.ctrl.query_tof("tof1", timeout_s=.4)
+            self._dock_stats["approach_tof1_mm"] = rear
+            if valid_rear_range(rear) and rear <= DOCK_STOP_MM:
+                return None, "DOCK_REAR_OBSTACLE"
+            if not valid_rear_range(rear):
+                reason = "DOCK_REAR_RANGE_UNAVAILABLE"
+                self._sleep(.1)
+                continue
+            front = self.ctrl.query_tof("tof4")
+            self._dock_stats["transition_tof4_mm"] = front
+            if front is None or not 0 < front <= self.tof_edge_mm:
+                reason = "DOCK_FRONT_TRANSITION_UNVERIFIED"
+                self._sleep(.1)
+                continue
+            d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+            d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+            if any(d.fault not in (None, 0) for d in (d1, d2)):
+                return None, f"DRIVER_FAULT:m1={d1.fault},m2={d2.fault}"
+            if (all(d.ack and d.fault == 0 and d.speed_erpm == 0 for d in (d1, d2))
+                    and d1.pos is not None and d2.pos is not None and self._clock() <= deadline):
+                return (d1.pos, d2.pos), None
+            reason = "DOCK_REAR_TRANSITION_UNVERIFIED"
+            self._sleep(.1)
+        return None, reason
+
     def _execute_straight_leg(
         self,
         idx: int,
@@ -2021,13 +2058,11 @@ class VerticalTrialRunner:
                     if not rear_active:
                         status, reason = "ABORTED", "DOCK_REAR_START_FAILED"
                         break
-                    if cycle:
-                        d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
-                        d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
-                        if d1.pos is None or d2.pos is None or d1.fault != 0 or d2.fault != 0:
-                            status, reason = "ABORTED", "DOCK_REAR_TRANSITION_UNVERIFIED"
-                            break
-                        pos1, pos2 = d1.pos, d2.pos
+                    positions, reason = self._verify_dock_transition()
+                    if positions is None:
+                        status = "ABORTED"
+                        break
+                    pos1, pos2 = positions
                     continue
 
             if leg.action == "downhill":
@@ -2071,17 +2106,14 @@ class VerticalTrialRunner:
                         view = dock_source.latest()
                         dock_dec = dock.update(view, self._clock(), to_origin, t0, snap.yaw_deg, rear_mm)
                 except Exception as exc:
+                    view = frames = None
                     dock.reset_tracking()
                     dock_dec = DockDecision("search", fault=f"DOCK_VISION_ERROR:{type(exc).__name__}")
                 if dock_dec.fault == "DOCK_INVALID_HEADING":
                     self._dock_stats["last_decision"] = asdict(dock_dec)
                     status, reason = "ABORTED", dock_dec.fault
                     break
-                if dock_dec.fault:
-                    self._record_dock_vision_fault(dock_dec.fault)
-                self._dock_stats["last_decision"] = asdict(dock_dec)
-            guiding = dock_dec is not None and dock_dec.phase == "guide"
-            if not guiding and self._active_vision_ctrl is not None and self._active_vision_source is not None:
+            if not returning and self._active_vision_ctrl is not None and self._active_vision_source is not None:
                 obs_map = self._active_vision_source.latest_observations()
                 remaining_m = max(0.0, remaining / (self.counts_per_meter * scale))
                 vis_dec = self._active_vision_ctrl.update(
@@ -2104,6 +2136,20 @@ class VerticalTrialRunner:
                     abs_trim = round(abs(vis_dec.trim_deg), 3)
                     if abs_trim > self._vision_stats["max_abs_trim_deg"]:
                         self._vision_stats["max_abs_trim_deg"] = abs_trim
+            if returning:
+                snap = self.imu.snapshot()
+                if not math.isfinite(snap.yaw_deg):
+                    status, reason = "ABORTED", "DOCK_INVALID_HEADING"
+                    break
+                if dock_dec is None:
+                    dock_dec = DockDecision("search")
+                if dock_dec.phase == "guide" and not view.fresh(self._clock()):
+                    dock.reset_tracking()
+                    dock_dec = DockDecision("search")
+                if dock_dec.fault:
+                    self._record_dock_vision_fault(dock_dec.fault)
+                self._dock_stats["last_decision"] = asdict(dock_dec)
+            guiding = dock_dec is not None and dock_dec.phase == "guide"
             effective_target_yaw = (
                 wrap_deg(base_effective_target_yaw + vis_dec.trim_deg)
                 if vis_dec is not None
@@ -2142,12 +2188,9 @@ class VerticalTrialRunner:
                 if stop_reason:
                     status, reason = "ABORTED", stop_reason
                     break
-                if guiding and not view.fresh(self._clock()):
-                    dock.reset_tracking()
-                    continue
             self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
-            if guiding:
-                self._dock_stats["guided_samples"] += 1
+            if returning:
+                self._dock_stats["guided_samples" if guiding else "route_samples"] += 1
             if cleaning and cycle == 0:
                 stop_reason = self._check_stop()
                 if stop_reason:
@@ -2204,6 +2247,10 @@ class VerticalTrialRunner:
             if returning or remaining <= near_counts or use_x_diff:
                 d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle, refresh=not returning)
                 if returning and any(d.pos is None or d.fault is None for d in (d1, d2)):
+                    self._dock_stats["missing_driver_fields"] = [
+                        f"{motor}.{field}" for motor, d in (("m1", d1), ("m2", d2))
+                        for field in ("pos", "fault") if getattr(d, field) is None
+                    ]
                     status, reason = "ABORTED", "DOCK_ENCODER_UNAVAILABLE"
                     break
                 last_drv1, last_drv2 = d1, d2
@@ -2295,7 +2342,8 @@ class VerticalTrialRunner:
                 sample_doc["tof_mm"]["tof1"] = rear_mm
                 sample_doc["tof1_mono_s"] = rear_stamp
             if dock_dec is not None:
-                sample_doc["dock"] = {**asdict(dock_dec), "target_yaw_deg": effective_target_yaw,
+                sample_doc["dock"] = {**asdict(dock_dec), "steering": "guide" if guiding else "route",
+                                      "target_yaw_deg": effective_target_yaw,
                                       "frame_stamp": view.stamp if view is not None else None}
                 if frames is not None and frames.previous is not None and view is not None:
                     sample_doc["dock"]["frame_gap_ms"] = round((view.stamp - frames.previous.stamp) * 1000, 2)
