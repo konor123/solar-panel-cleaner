@@ -64,6 +64,8 @@ def test_compute_straight_codes_forward_and_reverse_signs():
 
 def test_compute_turn_command_directions_and_slowdown():
     # Right turn (-90 deg): M1 (right) reverse 0, M2 (left) forward 1
+    assert compute_turn_command(-90.0) == (0, 13, 1, 13)
+    assert compute_turn_command(-20.0) == (0, 12, 1, 12)
     assert compute_turn_command(-90.0, turn_code=14, slow_turn_code=13) == (0, 14, 1, 14)
     assert compute_turn_command(-10.0, turn_code=14, slow_turn_code=13) == (0, 13, 1, 13)
     # Left turn (+90 deg): M1 (right) forward 1, M2 (left) reverse 0
@@ -110,10 +112,10 @@ def test_x_leg_uphill_motor_and_differential_codes():
     assert compute_x_differential_codes("m1", 950_000, 1_000_000, 0.0, 0.0, 14) == (14, 14)
     # Sagging downhill (yaw=+3 -> path_uphill=-3 < -2): force m1 slower immediately
     assert compute_x_differential_codes("m1", 900_000, 1_000_000, 3.0, 0.0, 14) == (13, 14)
-    # Over uphill cap (+11 deg): relax to equal even if m1 ahead of 0.95
-    assert compute_x_differential_codes("m1", 1_100_000, 1_000_000, -11.0, 0.0, 14) == (14, 14)
-    # Over +13 deg: trim back toward target with downhill motor slower
-    assert compute_x_differential_codes("m1", 1_100_000, 1_000_000, -14.0, 0.0, 14) == (14, 13)
+    # Over uphill cap (+4 deg > 3.5): relax to equal even if m1 ahead of 0.95
+    assert compute_x_differential_codes("m1", 1_100_000, 1_000_000, -4.0, 0.0, 14) == (14, 14)
+    # Over +3.5 + 3.0 (+7 deg): trim back toward target with downhill motor slower
+    assert compute_x_differential_codes("m1", 1_100_000, 1_000_000, -7.0, 0.0, 14) == (14, 13)
 
     # +X forward (return_to_staging, m2 uphill, target_yaw=180)
     assert compute_x_differential_codes("m2", 1_050_000, 1_000_000, 180.0, 180.0, 15) == (15, 14)
@@ -145,10 +147,14 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         clock_fn=fake_clock,
         settle_s=0.05,
     )
-    assert runner.uphill_scale == pytest.approx(1.00)
+    assert runner.uphill_scale == pytest.approx(0.90)
     assert runner.downhill_scale == pytest.approx(0.40)
-    assert runner.downhill_code == 14
-    assert runner.x_uphill_wheel_ratio == pytest.approx(0.95)
+    assert runner.cruise_code == 14
+    assert runner.slow_code == 13
+    assert runner.downhill_code == 13
+    assert runner.turn_code == 13
+    assert runner.x_uphill_wheel_ratio == pytest.approx(1.00)
+    assert runner.x_uphill_yaw_bias_deg == pytest.approx(0.0)
     assert runner.tof_edge_mm == 175
 
     summary = runner.run()
@@ -164,7 +170,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert 0.85 <= float(rows[0]["x_wheel_ratio"]) <= 1.02
     assert rows[1]["action"] == "turn_uphill"
     assert rows[2]["action"] == "uphill"
-    assert float(rows[2]["scale_used"]) == pytest.approx(1.0)
+    assert float(rows[2]["scale_used"]) == pytest.approx(0.9)
     assert float(rows[2]["acc_x_end"]) > 2.5
     assert rows[6]["action"] == "downhill"
     assert float(rows[6]["scale_used"]) == pytest.approx(0.4)
@@ -173,7 +179,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     rev_row = rows[-1]
     assert rev_row["action"] == "reverse_to_dock"
     assert float(rev_row["cmd_dist_cm"]) == pytest.approx(300.0)
-    assert 0.85 <= float(rev_row["x_wheel_ratio"]) <= 1.02
+    assert 0.85 <= float(rev_row["x_wheel_ratio"]) <= 1.15
 
 
 def test_dry_run_wider_area_scales_to_eight_lanes(tmp_path):
@@ -238,3 +244,88 @@ def test_wrong_turn_direction_gravity_aborts(tmp_path):
     assert "WRONG_TURN_DIRECTION_GRAVITY" in (summary["abort_reason"] or "")
     assert ctrl.stopped_cleanly is True
     assert math.isclose(wrap_deg(-180.0), 180.0) or math.isclose(wrap_deg(-180.0), -180.0)
+
+
+def test_imu_horizontal_hold_tight_deadband_and_yaw_bias(tmp_path):
+    # Pure IMU hold uses tight 0.8 deg deadband vs 1.5 deg on Y legs
+    assert compute_straight_codes(0.5, 13, reverse=False, deadband_deg=0.8) == (13, 13)
+    assert compute_straight_codes(1.0, 13, reverse=False, deadband_deg=0.8) == (13, 12)
+    assert compute_straight_codes(-1.0, 13, reverse=True, deadband_deg=0.8) == (13, 12)
+
+    imu = MockImuReader()
+    ctrl = MockAiCr02Controller(imu, counts_per_step=1_500_000)
+    t = [0.0]
+
+    def fake_sleep(dt: float) -> None:
+        t[0] += dt
+
+    def fake_clock() -> float:
+        t[0] += 0.05
+        return t[0]
+
+    runner = VerticalTrialRunner(
+        ctrl,
+        imu,
+        x_uphill_wheel_ratio=1.0,
+        x_uphill_yaw_bias_deg=4.0,
+        out_dir=tmp_path,
+        stop_file=tmp_path / "nonexistent_stop",
+        sleep_fn=fake_sleep,
+        clock_fn=fake_clock,
+        settle_s=0.05,
+    )
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    assert summary["params"]["x_uphill_yaw_bias_deg"] == pytest.approx(4.0)
+    records = [json.loads(line) for line in open(summary["files"]["jsonl"], encoding="utf-8") if line.strip()]
+    exit_cmds = [r["cmd"] for r in records if r["action"] == "exit_dock"]
+    rev_cmds = [r["cmd"] for r in records if r["action"] == "reverse_to_dock"]
+    assert exit_cmds and any(c[1] != c[3] for c in exit_cmds)
+    assert rev_cmds and any(c[1] != c[3] for c in rev_cmds)
+    assert summary["legs"][0]["yaw_end_deg"] < 0.0
+    assert summary["legs"][-1]["yaw_end_deg"] > 2.5
+
+
+def test_turn_stall_recovery_and_downhill_final_step(tmp_path):
+    imu = MockImuReader()
+    t = [0.0]
+    turn_cmds: list[tuple[int, int, int, int]] = []
+    downhill_cmds: list[tuple[int, int, int, int]] = []
+
+    class StallOnceController(MockAiCr02Controller):
+        def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
+            if m1_dir != m2_dir:
+                turn_cmds.append((m1_dir, m1_code, m2_dir, m2_code))
+                if m1_code < 13 and len(turn_cmds) < 40:
+                    # Simulate stall when slow_turn_code=12 without rotating IMU
+                    self.enabled = True
+                    return
+            else:
+                if abs(self.imu.yaw_deg - 90.0) < 10.0:
+                    downhill_cmds.append((m1_dir, m1_code, m2_dir, m2_code))
+            super().set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+
+    ctrl = StallOnceController(imu, counts_per_step=400_000)
+
+    def fake_sleep(dt: float) -> None:
+        t[0] += dt
+
+    def fake_clock() -> float:
+        t[0] += 0.5
+        return t[0]
+
+    runner = VerticalTrialRunner(
+        ctrl,
+        imu,
+        max_lanes=2,
+        out_dir=tmp_path,
+        stop_file=tmp_path / "nonexistent_stop",
+        sleep_fn=fake_sleep,
+        clock_fn=fake_clock,
+        settle_s=0.05,
+    )
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    assert any(c[1] == 12 for c in turn_cmds)
+    assert any(c[1] == 13 for c in turn_cmds)
+    assert any(c[1] == 12 and c[3] == 12 for c in downhill_cmds)

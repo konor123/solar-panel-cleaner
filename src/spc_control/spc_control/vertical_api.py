@@ -93,14 +93,15 @@ class VerticalDefaults:
     dock_exit_m: float = 0.50
     brush_width_m: float = 0.50
     counts_per_meter: float = 9_000_000.0
-    uphill_scale: float = 1.00
+    uphill_scale: float = 0.90
     downhill_scale: float = 0.40
     horizontal_scale: float = 1.00
-    x_uphill_wheel_ratio: float = 0.95
-    cruise_code: int = 15
-    slow_code: int = 14
-    downhill_code: int = 14
-    turn_code: int = 14
+    x_uphill_wheel_ratio: float = 1.00
+    x_uphill_yaw_bias_deg: float = 0.0
+    cruise_code: int = 14
+    slow_code: int = 13
+    downhill_code: int = 13
+    turn_code: int = 13
     tof_edge_mm: int = 175
 
 
@@ -117,6 +118,7 @@ class StoredPlan:
     downhill_scale: float
     horizontal_scale: float
     x_uphill_wheel_ratio: float
+    x_uphill_yaw_bias_deg: float
     counts_per_meter: float
     cruise_code: int
     slow_code: int
@@ -227,6 +229,8 @@ def _systemd_run_launcher(
         str(plan.turn_code),
         "--x-uphill-wheel-ratio",
         str(plan.x_uphill_wheel_ratio),
+        "--x-uphill-yaw-bias-deg",
+        str(plan.x_uphill_yaw_bias_deg),
         "--tof-edge-mm",
         str(plan.tof_edge_mm),
         "--out-dir",
@@ -309,6 +313,9 @@ class VerticalApiController:
         x_ratio = _finite_float(
             body.get("x_uphill_wheel_ratio", d.x_uphill_wheel_ratio), "x_uphill_wheel_ratio", 0.5, 1.0
         )
+        x_yaw_bias = _finite_float(
+            body.get("x_uphill_yaw_bias_deg", d.x_uphill_yaw_bias_deg), "x_uphill_yaw_bias_deg", -5.0, 5.0
+        )
         counts_per_meter = _finite_float(
             body.get("counts_per_meter", d.counts_per_meter), "counts_per_meter", 100_000.0, 50_000_000.0
         )
@@ -339,6 +346,7 @@ class VerticalApiController:
                 "downhill_scale": downhill_scale,
                 "horizontal_scale": horizontal_scale,
                 "x_uphill_wheel_ratio": x_ratio,
+                "x_uphill_yaw_bias_deg": x_yaw_bias,
                 "counts_per_meter": counts_per_meter,
                 "cruise_code": cruise_code,
                 "slow_code": slow_code,
@@ -361,6 +369,7 @@ class VerticalApiController:
             downhill_scale=downhill_scale,
             horizontal_scale=horizontal_scale,
             x_uphill_wheel_ratio=x_ratio,
+            x_uphill_yaw_bias_deg=x_yaw_bias,
             counts_per_meter=counts_per_meter,
             cruise_code=cruise_code,
             slow_code=slow_code,
@@ -396,7 +405,11 @@ class VerticalApiController:
                     "uphill_scale": uphill_scale,
                     "downhill_scale": downhill_scale,
                     "x_uphill_wheel_ratio": x_ratio,
+                    "x_uphill_yaw_bias_deg": x_yaw_bias,
+                    "cruise_code": cruise_code,
+                    "slow_code": slow_code,
                     "downhill_code": downhill_code,
+                    "turn_code": turn_code,
                     "tof_edge_mm": tof_edge_mm,
                 },
                 "segments": segments,
@@ -781,7 +794,11 @@ class VerticalApiController:
                     "uphill_scale": plan.uphill_scale,
                     "downhill_scale": plan.downhill_scale,
                     "x_uphill_wheel_ratio": plan.x_uphill_wheel_ratio,
+                    "x_uphill_yaw_bias_deg": plan.x_uphill_yaw_bias_deg,
+                    "cruise_code": plan.cruise_code,
+                    "slow_code": plan.slow_code,
                     "downhill_code": plan.downhill_code,
+                    "turn_code": plan.turn_code,
                     "tof_edge_mm": plan.tof_edge_mm,
                 }
             else:
@@ -792,7 +809,11 @@ class VerticalApiController:
                     "uphill_scale": d.uphill_scale,
                     "downhill_scale": d.downhill_scale,
                     "x_uphill_wheel_ratio": d.x_uphill_wheel_ratio,
+                    "x_uphill_yaw_bias_deg": d.x_uphill_yaw_bias_deg,
+                    "cruise_code": d.cruise_code,
+                    "slow_code": d.slow_code,
                     "downhill_code": d.downhill_code,
+                    "turn_code": d.turn_code,
                     "tof_edge_mm": d.tof_edge_mm,
                 }
 

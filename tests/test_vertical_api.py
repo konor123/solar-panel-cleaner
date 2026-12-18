@@ -148,6 +148,15 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert plan["rows"] == 6
         assert plan["length_m"] == 2.0
         assert plan["width_m"] == 3.0
+        vp = plan["vertical_params"]
+        assert vp["uphill_scale"] == 0.9
+        assert vp["downhill_scale"] == 0.4
+        assert vp["x_uphill_wheel_ratio"] == 1.0
+        assert vp["x_uphill_yaw_bias_deg"] == 0.0
+        assert vp["cruise_code"] == 14
+        assert vp["slow_code"] == 13
+        assert vp["downhill_code"] == 13
+        assert vp["turn_code"] == 13
         assert plan["segments"][-1]["kind"] == "reverse_to_dock"
 
         # 5. Start + idempotency + receipt

@@ -179,7 +179,7 @@ def compute_x_differential_codes(
     reverse: bool = False,
     deadband_counts: int = 45_000,
     downhill_tilt_limit_deg: float = -2.0,
-    uphill_tilt_cap_deg: float = 10.0,
+    uphill_tilt_cap_deg: float = 3.5,
     min_code: int = 12,
     max_code: int = 16,
 ) -> tuple[int, int]:
@@ -236,9 +236,9 @@ def compute_x_differential_codes(
 
 def compute_turn_command(
     yaw_err_deg: float,
-    turn_code: int = 14,
-    slow_turn_code: int = 13,
-    slow_band_deg: float = 18.0,
+    turn_code: int = 13,
+    slow_turn_code: int = 12,
+    slow_band_deg: float = 25.0,
 ) -> tuple[int, int, int, int]:
     """Return (m1_dir, m1_code, m2_dir, m2_code) for in-place yaw correction."""
     code = slow_turn_code if abs(yaw_err_deg) <= slow_band_deg else turn_code
@@ -671,14 +671,15 @@ class VerticalTrialRunner:
         length_y_m: float = 2.0,
         brush_width_m: float = 0.50,
         counts_per_meter: float = DEFAULT_COUNTS_PER_METER,
-        uphill_scale: float = 1.00,
+        uphill_scale: float = 0.90,
         downhill_scale: float = 0.40,
         horizontal_scale: float = 1.00,
-        cruise_code: int = 15,
-        slow_code: int = 14,
-        downhill_code: int = 14,
-        turn_code: int = 14,
-        x_uphill_wheel_ratio: float = 0.95,
+        cruise_code: int = 14,
+        slow_code: int = 13,
+        downhill_code: int = 13,
+        turn_code: int = 13,
+        x_uphill_wheel_ratio: float = 1.00,
+        x_uphill_yaw_bias_deg: float = 0.0,
         tof_edge_mm: int = 175,
         max_lanes: int | None = None,
         side_tof_guard: bool = True,
@@ -690,6 +691,8 @@ class VerticalTrialRunner:
     ) -> None:
         if not math.isfinite(x_uphill_wheel_ratio) or not (0.5 < x_uphill_wheel_ratio <= 1.0):
             raise ValueError(f"x_uphill_wheel_ratio must be in (0.5, 1.0], got {x_uphill_wheel_ratio}")
+        if not math.isfinite(x_uphill_yaw_bias_deg) or abs(x_uphill_yaw_bias_deg) > 5.0:
+            raise ValueError(f"x_uphill_yaw_bias_deg must be in [-5.0, 5.0], got {x_uphill_yaw_bias_deg}")
         self.ctrl = controller
         self.imu = imu
         self.dock_exit_m = dock_exit_m
@@ -705,6 +708,7 @@ class VerticalTrialRunner:
         self.downhill_code = downhill_code
         self.turn_code = turn_code
         self.x_uphill_wheel_ratio = x_uphill_wheel_ratio
+        self.x_uphill_yaw_bias_deg = x_uphill_yaw_bias_deg
         self.tof_edge_mm = tof_edge_mm
         self.max_lanes = max_lanes
         self.side_tof_guard = side_tof_guard
@@ -894,6 +898,7 @@ class VerticalTrialRunner:
                 "downhill_code": self.downhill_code,
                 "turn_code": self.turn_code,
                 "x_uphill_wheel_ratio": self.x_uphill_wheel_ratio,
+                "x_uphill_yaw_bias_deg": self.x_uphill_yaw_bias_deg,
                 "tof_edge_mm": self.tof_edge_mm,
                 "max_lanes": self.max_lanes,
             },
@@ -933,6 +938,8 @@ class VerticalTrialRunner:
         status = "OK"
         reason: str | None = None
         cycle = 0
+        min_effective_slow = max(12, self.turn_code - 1)
+        stall_since: float | None = None
         while True:
             stop_reason = self._check_stop()
             if stop_reason:
@@ -940,7 +947,7 @@ class VerticalTrialRunner:
                 break
             now = self._clock()
             elapsed = now - t0
-            if elapsed > 35.0:
+            if elapsed > 75.0:
                 status, reason = "ABORTED", f"TURN_TIMEOUT:{leg.action}"
                 break
 
@@ -950,7 +957,7 @@ class VerticalTrialRunner:
                 yaw_err = math.copysign(abs(yaw_err), locked_180_sign)
 
             if leg.action == "turn_uphill":
-                if elapsed > 3.5 and snap.yaw_deg > 5.0:
+                if elapsed > 5.0 and snap.yaw_deg > 5.0:
                     status, reason = "ABORTED", f"WRONG_TURN_DIRECTION_GRAVITY:yaw={snap.yaw_deg:.1f}"
                     break
                 if snap.yaw_deg < -45.0 and snap.acc_mps2[0] < -1.2:
@@ -963,10 +970,21 @@ class VerticalTrialRunner:
             if abs(yaw_err) <= 2.5:
                 break
 
+            if abs(snap.gyro_z_dps) >= 1.5:
+                stall_since = None
+            elif abs(yaw_err) <= 25.0 and min_effective_slow < self.turn_code:
+                if stall_since is None:
+                    stall_since = now
+                elif now - stall_since >= 1.5:
+                    min_effective_slow = self.turn_code
+                    stall_since = None
+            else:
+                stall_since = None
+
             m1_dir, m1_code, m2_dir, m2_code = compute_turn_command(
                 yaw_err,
                 turn_code=self.turn_code,
-                slow_turn_code=max(12, self.turn_code - 1),
+                slow_turn_code=min_effective_slow,
             )
             self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
 
@@ -1092,7 +1110,8 @@ class VerticalTrialRunner:
         signed_target = sign_dir * target_counts
         m_dir = 0 if leg.reverse else 1
         short_leg = dist_m < 1.0 or leg.reverse
-        slow_counts = round(0.30 * self.counts_per_meter)
+        slow_counts = round(0.40 * self.counts_per_meter)
+        downhill_slow_counts = round(0.25 * self.counts_per_meter)
         near_counts = round(0.35 * self.counts_per_meter)
         dock_gap_counts = round(self.dock_exit_m * self.counts_per_meter)
 
@@ -1115,10 +1134,16 @@ class VerticalTrialRunner:
         reason: str | None = None
         cycle = 0
         stop_cmd_avg = 0.0
-        timeout_s = max(35.0, dist_m * 40.0 + 15.0)
+        timeout_s = max(65.0, dist_m * 80.0 + 25.0)
         checked_first_motion = leg.action != "exit_dock"
         uphill_motor = x_leg_uphill_motor(leg)
         use_x_diff = uphill_motor is not None and self.x_uphill_wheel_ratio < 1.0
+        effective_target_yaw = target_yaw_imu
+        if uphill_motor is not None and self.x_uphill_yaw_bias_deg != 0.0:
+            if (uphill_motor == "m1" and not leg.reverse) or (uphill_motor == "m2" and leg.reverse):
+                effective_target_yaw = wrap_deg(target_yaw_imu - self.x_uphill_yaw_bias_deg)
+            else:
+                effective_target_yaw = wrap_deg(target_yaw_imu + self.x_uphill_yaw_bias_deg)
 
         while True:
             stop_reason = self._check_stop()
@@ -1135,7 +1160,7 @@ class VerticalTrialRunner:
             progress = sign_dir * fwd_avg
             remaining = target_counts - progress
 
-            if not checked_first_motion and elapsed >= 3.0:
+            if not checked_first_motion and elapsed >= 4.0:
                 checked_first_motion = True
                 if abs(fwd_m1) <= 10_000 or abs(fwd_m2) <= 10_000:
                     status, reason = "ABORTED", f"NO_ENCODER_MOTION:m1={fwd_m1},m2={fwd_m2}"
@@ -1149,11 +1174,10 @@ class VerticalTrialRunner:
                 break
 
             if leg.action == "downhill":
-                base_code = (
-                    min(self.downhill_code, self.slow_code)
-                    if (short_leg or remaining <= slow_counts)
-                    else self.downhill_code
-                )
+                if remaining <= downhill_slow_counts:
+                    base_code = max(12, min(self.downhill_code, self.slow_code) - 1)
+                else:
+                    base_code = min(self.downhill_code, self.slow_code) if short_leg else self.downhill_code
             else:
                 base_code = (
                     self.slow_code if (short_leg or remaining <= slow_counts) else self.cruise_code
@@ -1167,15 +1191,16 @@ class VerticalTrialRunner:
                     up_c,
                     dn_c,
                     snap.yaw_deg,
-                    target_yaw_imu,
+                    effective_target_yaw,
                     base_code,
                     ratio=self.x_uphill_wheel_ratio,
                     reverse=leg.reverse,
                 )
             else:
-                yaw_err = wrap_deg(target_yaw_imu - snap.yaw_deg)
+                deadband = 0.8 if uphill_motor is not None else 1.5
+                yaw_err = wrap_deg(effective_target_yaw - snap.yaw_deg)
                 m1_code, m2_code = compute_straight_codes(
-                    yaw_err, base_code, reverse=leg.reverse
+                    yaw_err, base_code, reverse=leg.reverse, deadband_deg=deadband
                 )
             self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
 
@@ -1477,14 +1502,15 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--length-y-m", type=float, default=2.0)
     parser.add_argument("--brush-width-m", type=float, default=0.50)
     parser.add_argument("--counts-per-meter", type=float, default=DEFAULT_COUNTS_PER_METER)
-    parser.add_argument("--uphill-scale", type=float, default=1.00)
+    parser.add_argument("--uphill-scale", type=float, default=0.90)
     parser.add_argument("--downhill-scale", type=float, default=0.40)
     parser.add_argument("--horizontal-scale", type=float, default=1.00)
-    parser.add_argument("--cruise-code", type=int, default=15)
-    parser.add_argument("--slow-code", type=int, default=14)
-    parser.add_argument("--downhill-code", type=int, default=14)
-    parser.add_argument("--turn-code", type=int, default=14)
-    parser.add_argument("--x-uphill-wheel-ratio", type=float, default=0.95)
+    parser.add_argument("--cruise-code", type=int, default=14)
+    parser.add_argument("--slow-code", type=int, default=13)
+    parser.add_argument("--downhill-code", type=int, default=13)
+    parser.add_argument("--turn-code", type=int, default=13)
+    parser.add_argument("--x-uphill-wheel-ratio", type=float, default=1.00)
+    parser.add_argument("--x-uphill-yaw-bias-deg", type=float, default=0.0)
     parser.add_argument("--tof-edge-mm", type=int, default=175)
     parser.add_argument("--max-lanes", type=int, default=None)
     parser.add_argument("--no-side-tof-guard", action="store_true")
@@ -1539,6 +1565,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             downhill_code=args.downhill_code,
             turn_code=args.turn_code,
             x_uphill_wheel_ratio=args.x_uphill_wheel_ratio,
+            x_uphill_yaw_bias_deg=args.x_uphill_yaw_bias_deg,
             tof_edge_mm=args.tof_edge_mm,
             max_lanes=args.max_lanes,
             side_tof_guard=not args.no_side_tof_guard,
