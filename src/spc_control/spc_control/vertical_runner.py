@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import argparse
 import csv
+import errno
 import json
 import math
 import os
@@ -17,6 +18,11 @@ from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable, Sequence
+
+try:
+    import termios  # type: ignore
+except ImportError:  # pragma: no cover - optional on non-POSIX hosts
+    termios = None  # type: ignore
 
 try:
     import fcntl  # type: ignore
@@ -97,6 +103,10 @@ except ImportError:  # pragma: no cover - flat bundle fallback
     )
 
 CMD_M2_SPD = 0x54
+MIN_DRIVE_CODE = 13
+_FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
+    (OSError, termios.error) if termios is not None else (OSError,)
+)
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
@@ -131,7 +141,7 @@ def wrap_deg(angle_deg: float) -> float:
     return wrapped
 
 
-def clamp_code(code: int, min_code: int = 12, max_code: int = 16) -> int:
+def clamp_code(code: int, min_code: int = MIN_DRIVE_CODE, max_code: int = 16) -> int:
     """Clamp discrete AI-CR02 speed code."""
     return max(min_code, min(max_code, int(code)))
 
@@ -164,7 +174,7 @@ def compute_straight_codes(
     base_code: int,
     reverse: bool = False,
     deadband_deg: float = 1.5,
-    min_code: int = 12,
+    min_code: int = MIN_DRIVE_CODE,
     max_code: int = 16,
 ) -> tuple[int, int]:
     """Compute (m1_right_code, m2_left_code) differential steering trim."""
@@ -208,7 +218,7 @@ def compute_x_differential_codes(
     deadband_counts: int | None = None,
     downhill_tilt_limit_deg: float = -2.0,
     uphill_tilt_cap_deg: float = 3.5,
-    min_code: int = 12,
+    min_code: int = MIN_DRIVE_CODE,
     max_code: int = 16,
 ) -> tuple[int, int]:
     """Compute (m1_right_code, m2_left_code) holding an uphill-wheel drive ratio on X legs."""
@@ -271,11 +281,13 @@ def compute_x_differential_codes(
 def compute_turn_command(
     yaw_err_deg: float,
     turn_code: int = 13,
-    slow_turn_code: int = 12,
+    slow_turn_code: int = MIN_DRIVE_CODE,
     slow_band_deg: float = 25.0,
 ) -> tuple[int, int, int, int]:
     """Return (m1_dir, m1_code, m2_dir, m2_code) for in-place yaw correction."""
-    code = slow_turn_code if abs(yaw_err_deg) <= slow_band_deg else turn_code
+    eff_turn = max(MIN_DRIVE_CODE, int(turn_code))
+    eff_slow = max(MIN_DRIVE_CODE, int(slow_turn_code))
+    code = eff_slow if abs(yaw_err_deg) <= slow_band_deg else eff_turn
     if yaw_err_deg < 0.0:
         # CW / RIGHT turn (-yaw): LEFT (M2) forward, RIGHT (M1) reverse
         return (0, code, 1, code)
@@ -581,6 +593,7 @@ class AiCr02Controller:
         self._last_m1_spd: int | None = None
         self._last_m2_dir: int | None = None
         self._last_m2_spd: int | None = None
+        self._tracks_refresh_count = 0
 
     def close(self) -> None:
         """Close serial port and release advisory bus lock."""
@@ -604,7 +617,18 @@ class AiCr02Controller:
 
     def _send(self, payload: bytes, pace_s: float = 0.018) -> None:
         self._ser.write(encode_frame(payload))
-        self._ser.flush()
+        for attempt in range(3):
+            try:
+                self._ser.flush()
+                break
+            except _FLUSH_EINTR_ERRORS as exc:
+                err_no = getattr(exc, "errno", None)
+                if err_no is None and exc.args and isinstance(exc.args[0], int):
+                    err_no = exc.args[0]
+                if err_no != errno.EINTR:
+                    raise
+                if attempt >= 2:
+                    break
         if pace_s > 0.0:
             time.sleep(pace_s)
 
@@ -650,6 +674,7 @@ class AiCr02Controller:
         self._last_m1_spd = None
         self._last_m2_dir = None
         self._last_m2_spd = None
+        self._tracks_refresh_count = 0
 
     def send_stop(self, disable: bool = False) -> None:
         """Stop drive motors immediately; optionally disable outputs, engage brake, and stop roller."""
@@ -664,19 +689,24 @@ class AiCr02Controller:
         self._last_m1_spd = None
         self._last_m2_dir = None
         self._last_m2_spd = None
+        self._tracks_refresh_count = 0
 
     def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
-        """Send changed direction/speed commands and refresh both motor enables."""
-        if m1_dir != self._last_m1_dir:
+        """Send changed (and periodic refresh) direction/speed commands and refresh both enables."""
+        m1_code = clamp_code(m1_code, MIN_DRIVE_CODE, 20)
+        m2_code = clamp_code(m2_code, MIN_DRIVE_CODE, 20)
+        self._tracks_refresh_count += 1
+        force_resend = self._tracks_refresh_count % 10 == 0
+        if force_resend or m1_dir != self._last_m1_dir:
             self._send(bytes([CMD_M1_DIR, m1_dir]))
             self._last_m1_dir = m1_dir
-        if m1_code != self._last_m1_spd:
+        if force_resend or m1_code != self._last_m1_spd:
             self._send(bytes([CMD_M1_SPD, m1_code]))
             self._last_m1_spd = m1_code
-        if m2_dir != self._last_m2_dir:
+        if force_resend or m2_dir != self._last_m2_dir:
             self._send(bytes([CMD_M2_DIR, m2_dir]))
             self._last_m2_dir = m2_dir
-        if m2_code != self._last_m2_spd:
+        if force_resend or m2_code != self._last_m2_spd:
             self._send(bytes([CMD_M2_SPD, m2_code]))
             self._last_m2_spd = m2_code
         self._send(bytes([CMD_M1_EN, 0x01]))
@@ -777,6 +807,7 @@ class VerticalTrialRunner:
         downhill_code: int = 13,
         turn_code: int = 13,
         x_uphill_wheel_ratio: float = 0.99,
+        exit_dock_uphill_bonus: float = 0.05,
         x_uphill_yaw_bias_deg: float = 0.0,
         tof_edge_mm: int = 175,
         max_lanes: int | None = None,
@@ -789,6 +820,8 @@ class VerticalTrialRunner:
     ) -> None:
         if not math.isfinite(x_uphill_wheel_ratio) or not (0.5 < x_uphill_wheel_ratio <= 1.0):
             raise ValueError(f"x_uphill_wheel_ratio must be in (0.5, 1.0], got {x_uphill_wheel_ratio}")
+        if not math.isfinite(exit_dock_uphill_bonus) or not (0.0 <= exit_dock_uphill_bonus <= 0.30):
+            raise ValueError(f"exit_dock_uphill_bonus must be in [0.0, 0.30], got {exit_dock_uphill_bonus}")
         if not math.isfinite(x_uphill_yaw_bias_deg) or abs(x_uphill_yaw_bias_deg) > 5.0:
             raise ValueError(f"x_uphill_yaw_bias_deg must be in [-5.0, 5.0], got {x_uphill_yaw_bias_deg}")
         self.ctrl = controller
@@ -801,11 +834,12 @@ class VerticalTrialRunner:
         self.uphill_scale = uphill_scale
         self.downhill_scale = downhill_scale
         self.horizontal_scale = horizontal_scale
-        self.cruise_code = cruise_code
-        self.slow_code = slow_code
-        self.downhill_code = downhill_code
-        self.turn_code = turn_code
+        self.cruise_code = max(MIN_DRIVE_CODE, int(cruise_code))
+        self.slow_code = max(MIN_DRIVE_CODE, int(slow_code))
+        self.downhill_code = max(MIN_DRIVE_CODE, int(downhill_code))
+        self.turn_code = max(MIN_DRIVE_CODE, int(turn_code))
         self.x_uphill_wheel_ratio = x_uphill_wheel_ratio
+        self.exit_dock_uphill_bonus = exit_dock_uphill_bonus
         self.x_uphill_yaw_bias_deg = x_uphill_yaw_bias_deg
         self.tof_edge_mm = tof_edge_mm
         self.max_lanes = max_lanes
@@ -1012,6 +1046,7 @@ class VerticalTrialRunner:
                 "downhill_code": self.downhill_code,
                 "turn_code": self.turn_code,
                 "x_uphill_wheel_ratio": self.x_uphill_wheel_ratio,
+                "exit_dock_uphill_bonus": self.exit_dock_uphill_bonus,
                 "x_uphill_yaw_bias_deg": self.x_uphill_yaw_bias_deg,
                 "tof_edge_mm": self.tof_edge_mm,
                 "max_lanes": self.max_lanes,
@@ -1052,7 +1087,7 @@ class VerticalTrialRunner:
         status = "OK"
         reason: str | None = None
         cycle = 0
-        min_effective_slow = max(12, self.turn_code - 1)
+        min_effective_slow = max(MIN_DRIVE_CODE, self.turn_code - 1)
         stall_since: float | None = None
         while True:
             stop_reason = self._check_stop()
@@ -1167,22 +1202,27 @@ class VerticalTrialRunner:
         )
         return row, status, reason
 
+    def _query_driver_in_motion(self, bus_cmd: int) -> DriverStatus:
+        """Query a driver with a tight timeout so the 500 ms motor watchdog never starves."""
+        try:
+            return self.ctrl.query_driver(bus_cmd, timeout_s=0.18)
+        except TypeError:
+            return self.ctrl.query_driver(bus_cmd)
+
     def _poll_both_drivers(
         self, m_dir: int, m1_code: int, m2_code: int, cycle: int
     ) -> tuple[DriverStatus, DriverStatus]:
-        """Query both motor drivers with alternating order while refreshing watchdog."""
-        self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
-        t_q = self._clock()
+        """Query both motor drivers with alternating order while refreshing watchdog before each."""
         if cycle % 2 == 0:
-            d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
-            if self._clock() - t_q > 0.14:
-                self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
-            d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+            self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            d1 = self._query_driver_in_motion(CMD_DRIVER_BUS4)
+            self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            d2 = self._query_driver_in_motion(CMD_DRIVER_BUS5)
         else:
-            d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
-            if self._clock() - t_q > 0.14:
-                self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
-            d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+            self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            d2 = self._query_driver_in_motion(CMD_DRIVER_BUS5)
+            self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            d1 = self._query_driver_in_motion(CMD_DRIVER_BUS4)
         return d1, d2
 
     def _execute_straight_leg(
@@ -1204,6 +1244,7 @@ class VerticalTrialRunner:
             raise RuntimeError(f"missing initial encoder Pos on leg {idx} ({leg.action})")
         pos1_0, pos2_0 = drv1_0.pos, drv2_0.pos
         pos1, pos2 = pos1_0, pos2_0
+        last_drv1, last_drv2 = drv1_0, drv2_0
 
         dist_m = math.hypot(leg.x_m - prev_xy[0], leg.y_m - prev_xy[1])
         if leg.action == "uphill":
@@ -1251,7 +1292,10 @@ class VerticalTrialRunner:
         timeout_s = max(65.0, dist_m * 80.0 + 25.0)
         checked_first_motion = leg.action != "exit_dock"
         uphill_motor = x_leg_uphill_motor(leg)
-        use_x_diff = uphill_motor is not None and self.x_uphill_wheel_ratio < 1.0
+        leg_x_ratio = self.x_uphill_wheel_ratio
+        if leg.action == "exit_dock" and self.exit_dock_uphill_bonus > 0.0:
+            leg_x_ratio = max(0.55, self.x_uphill_wheel_ratio - self.exit_dock_uphill_bonus)
+        use_x_diff = uphill_motor is not None and leg_x_ratio < 1.0
         effective_target_yaw = target_yaw_imu
         if uphill_motor is not None and self.x_uphill_yaw_bias_deg != 0.0:
             if (uphill_motor == "m1" and not leg.reverse) or (uphill_motor == "m2" and leg.reverse):
@@ -1289,7 +1333,7 @@ class VerticalTrialRunner:
 
             if leg.action == "downhill":
                 if remaining <= downhill_slow_counts:
-                    base_code = max(12, min(self.downhill_code, self.slow_code) - 1)
+                    base_code = max(MIN_DRIVE_CODE, min(self.downhill_code, self.slow_code) - 1)
                 else:
                     base_code = min(self.downhill_code, self.slow_code) if short_leg else self.downhill_code
             else:
@@ -1300,6 +1344,8 @@ class VerticalTrialRunner:
             if use_x_diff and uphill_motor is not None:
                 up_c = fwd_m1 if uphill_motor == "m1" else fwd_m2
                 dn_c = fwd_m2 if uphill_motor == "m1" else fwd_m1
+                x_downhill_tilt = -1.0 if leg.action == "exit_dock" else -2.0
+                x_uphill_cap = 5.0 if leg.action == "exit_dock" else 3.5
                 m1_code, m2_code = compute_x_differential_codes(
                     uphill_motor,
                     up_c,
@@ -1307,8 +1353,10 @@ class VerticalTrialRunner:
                     snap.yaw_deg,
                     effective_target_yaw,
                     base_code,
-                    ratio=self.x_uphill_wheel_ratio,
+                    ratio=leg_x_ratio,
                     reverse=leg.reverse,
+                    downhill_tilt_limit_deg=x_downhill_tilt,
+                    uphill_tilt_cap_deg=x_uphill_cap,
                 )
             else:
                 deadband = 0.8 if uphill_motor is not None else 1.5
@@ -1331,6 +1379,7 @@ class VerticalTrialRunner:
                         tof_sample["tof3"] = self.ctrl.query_tof("tof3")
                 elif cycle % 3 == 2 and self.side_tof_guard and leg.action != "exit_dock":
                     tof_sample["tof2"] = self.ctrl.query_tof("tof2")
+                    self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
                     tof_sample["tof3"] = self.ctrl.query_tof("tof3")
                 else:
                     tof_sample["tof4"] = self.ctrl.query_tof("tof4")
@@ -1349,6 +1398,7 @@ class VerticalTrialRunner:
 
             if remaining <= near_counts or use_x_diff:
                 d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle)
+                last_drv1, last_drv2 = d1, d2
                 if d1.pos is not None:
                     pos1 = d1.pos
                 if d2.pos is not None:
@@ -1357,14 +1407,18 @@ class VerticalTrialRunner:
                     status, reason = "ABORTED", f"DRIVER_FAULT:m1={d1.fault},m2={d2.fault}"
                     break
             elif cycle % 3 == 0:
-                d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+                self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+                d1 = self._query_driver_in_motion(CMD_DRIVER_BUS4)
+                last_drv1 = d1
                 if d1.pos is not None:
                     pos1 = d1.pos
                 if d1.fault not in (None, 0):
                     status, reason = "ABORTED", f"DRIVER_FAULT:m1={d1.fault}"
                     break
             elif cycle % 3 == 1:
-                d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+                self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+                d2 = self._query_driver_in_motion(CMD_DRIVER_BUS5)
+                last_drv2 = d2
                 if d2.pos is not None:
                     pos2 = d2.pos
                 if d2.fault not in (None, 0):
@@ -1383,6 +1437,10 @@ class VerticalTrialRunner:
                         "acc": [round(v, 3) for v in snap.acc_mps2],
                         "cmd": [m_dir, m1_code, m_dir, m2_code],
                         "pos": [pos1, pos2],
+                        "drv": {
+                            "m1": [last_drv1.voltage_v, last_drv1.current_ma, last_drv1.speed_erpm, last_drv1.fault],
+                            "m2": [last_drv2.voltage_v, last_drv2.current_ma, last_drv2.speed_erpm, last_drv2.fault],
+                        },
                         "fwd_counts": [fwd_m1, fwd_m2, round(fwd_avg, 1)],
                         "target_counts": signed_target,
                         "tof_mm": tof_sample,
@@ -1602,7 +1660,7 @@ class MockAiCr02Controller:
             if m1_code != m2_code:
                 self.imu.step_motion(m1_dir, m1_code, m2_dir, m2_code, 0.04)
 
-    def query_driver(self, bus_cmd: int) -> DriverStatus:
+    def query_driver(self, bus_cmd: int, timeout_s: float = 0.45) -> DriverStatus:
         pos = self.pos1 if bus_cmd == CMD_DRIVER_BUS4 else self.pos2
         return DriverStatus(
             bus_cmd=bus_cmd,
@@ -1635,6 +1693,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--downhill-code", type=int, default=13)
     parser.add_argument("--turn-code", type=int, default=13)
     parser.add_argument("--x-uphill-wheel-ratio", type=float, default=0.99)
+    parser.add_argument("--exit-dock-uphill-bonus", type=float, default=0.05)
     parser.add_argument("--x-uphill-yaw-bias-deg", type=float, default=0.0)
     parser.add_argument("--tof-edge-mm", type=int, default=175)
     parser.add_argument("--max-lanes", type=int, default=None)
@@ -1690,6 +1749,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             downhill_code=args.downhill_code,
             turn_code=args.turn_code,
             x_uphill_wheel_ratio=args.x_uphill_wheel_ratio,
+            exit_dock_uphill_bonus=args.exit_dock_uphill_bonus,
             x_uphill_yaw_bias_deg=args.x_uphill_yaw_bias_deg,
             tof_edge_mm=args.tof_edge_mm,
             max_lanes=args.max_lanes,

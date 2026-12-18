@@ -1,4 +1,5 @@
 import csv
+import errno
 import json
 import math
 import struct
@@ -8,6 +9,10 @@ import pytest
 from spc_control.vertical_route import Leg
 from spc_control.vertical_runner import (
     CMD_DRIVER_BUS4,
+    CMD_DRIVER_BUS5,
+    CMD_M2_SPD,
+    MIN_DRIVE_CODE,
+    AiCr02Controller,
     DriverStatus,
     Imu760Parser,
     MockAiCr02Controller,
@@ -20,6 +25,13 @@ from spc_control.vertical_runner import (
     tof_edge_triggered,
     wrap_deg,
     x_leg_uphill_motor,
+)
+from spc_hw_bridge.ai_cr02 import (
+    CMD_M1_DIR,
+    CMD_M1_EN,
+    CMD_M1_SPD,
+    CMD_M2_DIR,
+    CMD_M2_EN,
 )
 
 
@@ -60,14 +72,17 @@ def test_compute_straight_codes_forward_and_reverse_signs():
     assert compute_straight_codes(3.0, 14, reverse=True) == (13, 14)
     # Reverse, need CW (-yaw_err): right track (M1) backs faster than left track (M2)
     assert compute_straight_codes(-3.0, 14, reverse=True) == (14, 13)
-    # At min_code=12, bump the faster wheel to 13 instead of going below 12
-    assert compute_straight_codes(3.0, 12, reverse=False) == (13, 12)
+    # At MIN_DRIVE_CODE=13 (even if 12 requested), never drop below 13; bump the faster wheel to 14
+    assert compute_straight_codes(3.0, 13, reverse=False) == (14, 13)
+    assert compute_straight_codes(-3.0, 13, reverse=False) == (13, 14)
+    assert compute_straight_codes(3.0, 12, reverse=False) == (14, 13)
 
 
 def test_compute_turn_command_directions_and_slowdown():
-    # Right turn (-90 deg): M1 (right) reverse 0, M2 (left) forward 1
+    # Right turn (-90 deg): M1 (right) reverse 0, M2 (left) forward 1; floor at MIN_DRIVE_CODE=13
     assert compute_turn_command(-90.0) == (0, 13, 1, 13)
-    assert compute_turn_command(-20.0) == (0, 12, 1, 12)
+    assert compute_turn_command(-20.0) == (0, 13, 1, 13)
+    assert compute_turn_command(-20.0, slow_turn_code=12) == (0, 13, 1, 13)
     assert compute_turn_command(-90.0, turn_code=14, slow_turn_code=13) == (0, 14, 1, 14)
     assert compute_turn_command(-10.0, turn_code=14, slow_turn_code=13) == (0, 13, 1, 13)
     # Left turn (+90 deg): M1 (right) forward 1, M2 (left) reverse 0
@@ -127,13 +142,13 @@ def test_x_leg_uphill_motor_and_differential_codes():
     assert compute_x_differential_codes("m1", 1_050_000, 1_000_000, 0.0, 0.0, 14, reverse=True) == (13, 14)
     assert compute_x_differential_codes("m1", 900_000, 1_000_000, -3.0, 0.0, 14, reverse=True) == (13, 14)
 
-    # 1% differential (ratio=0.99): adaptive forward deadband (15k) and anti-chatter reverse deadband (225k)
-    assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (12, 13)
+    # 1% differential (ratio=0.99) at base=13: never drops to 12; trims by bumping faster side to 14
+    assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (13, 14)
     assert compute_x_differential_codes("m1", 1_980_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (13, 13)
     assert compute_x_differential_codes("m1", 1_850_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (13, 13)
-    assert compute_x_differential_codes("m1", 1_740_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (13, 12)
+    assert compute_x_differential_codes("m1", 1_740_000, 2_000_000, 0.0, 0.0, 13, ratio=0.99) == (14, 13)
     assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, -4.0, 0.0, 13, ratio=0.99) == (13, 13)
-    assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, -7.0, 0.0, 13, ratio=0.99) == (13, 12)
+    assert compute_x_differential_codes("m1", 2_000_000, 2_000_000, -7.0, 0.0, 13, ratio=0.99) == (14, 13)
 
 
 def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
@@ -164,6 +179,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert runner.downhill_code == 13
     assert runner.turn_code == 13
     assert runner.x_uphill_wheel_ratio == pytest.approx(0.99)
+    assert runner.exit_dock_uphill_bonus == pytest.approx(0.05)
     assert runner.x_uphill_yaw_bias_deg == pytest.approx(0.0)
     assert runner.tof_edge_mm == 175
 
@@ -257,10 +273,10 @@ def test_wrong_turn_direction_gravity_aborts(tmp_path):
 
 
 def test_imu_horizontal_hold_tight_deadband_and_yaw_bias(tmp_path):
-    # Pure IMU hold uses tight 0.8 deg deadband vs 1.5 deg on Y legs
+    # Pure IMU hold uses tight 0.8 deg deadband vs 1.5 deg on Y legs, keeping MIN_DRIVE_CODE=13
     assert compute_straight_codes(0.5, 13, reverse=False, deadband_deg=0.8) == (13, 13)
-    assert compute_straight_codes(1.0, 13, reverse=False, deadband_deg=0.8) == (13, 12)
-    assert compute_straight_codes(-1.0, 13, reverse=True, deadband_deg=0.8) == (13, 12)
+    assert compute_straight_codes(1.0, 13, reverse=False, deadband_deg=0.8) == (14, 13)
+    assert compute_straight_codes(-1.0, 13, reverse=True, deadband_deg=0.8) == (14, 13)
 
     imu = MockImuReader()
     ctrl = MockAiCr02Controller(imu, counts_per_step=1_500_000)
@@ -277,6 +293,7 @@ def test_imu_horizontal_hold_tight_deadband_and_yaw_bias(tmp_path):
         ctrl,
         imu,
         x_uphill_wheel_ratio=1.0,
+        exit_dock_uphill_bonus=0.0,
         x_uphill_yaw_bias_deg=4.0,
         out_dir=tmp_path,
         stop_file=tmp_path / "nonexistent_stop",
@@ -306,8 +323,8 @@ def test_turn_stall_recovery_and_downhill_final_step(tmp_path):
         def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
             if m1_dir != m2_dir:
                 turn_cmds.append((m1_dir, m1_code, m2_dir, m2_code))
-                if m1_code < 13 and len(turn_cmds) < 40:
-                    # Simulate stall when slow_turn_code=12 without rotating IMU
+                if m1_code < 14 and len(turn_cmds) < 40:
+                    # Simulate stall when slow_turn_code=13 without rotating IMU
                     self.enabled = True
                     return
             else:
@@ -327,6 +344,10 @@ def test_turn_stall_recovery_and_downhill_final_step(tmp_path):
     runner = VerticalTrialRunner(
         ctrl,
         imu,
+        cruise_code=14,
+        slow_code=14,
+        downhill_code=14,
+        turn_code=14,
         max_lanes=2,
         out_dir=tmp_path,
         stop_file=tmp_path / "nonexistent_stop",
@@ -336,9 +357,10 @@ def test_turn_stall_recovery_and_downhill_final_step(tmp_path):
     )
     summary = runner.run()
     assert summary["status"] == "COMPLETED"
-    assert any(c[1] == 12 for c in turn_cmds)
     assert any(c[1] == 13 for c in turn_cmds)
-    assert any(c[1] == 12 and c[3] == 12 for c in downhill_cmds)
+    assert any(c[1] == 14 for c in turn_cmds)
+    assert any(c[1] == 13 and c[3] == 13 for c in downhill_cmds)
+    assert all(c[1] >= MIN_DRIVE_CODE and c[3] >= MIN_DRIVE_CODE for c in turn_cmds + downhill_cmds)
 
 
 def test_preflight_reinitializes_tofs_only_when_unavailable(tmp_path):
@@ -415,3 +437,195 @@ def test_preflight_retries_driver_query_after_drain(tmp_path):
     assert ctrl.drv1_attempts == 2
     assert ctrl.drains == [0.05, 0.3]
     assert pre["drv1"]["fault"] == 0 and pre["drv1"]["voltage_v"] == 24
+
+
+def test_exit_dock_5pct_uphill_bonus_and_zero_code_12_in_default_dry_run(tmp_path):
+    imu = MockImuReader()
+    ctrl = MockAiCr02Controller(imu, counts_per_step=120_000)
+    t = [0.0]
+
+    runner = VerticalTrialRunner(
+        ctrl,
+        imu,
+        out_dir=tmp_path,
+        stop_file=tmp_path / "nonexistent_stop",
+        sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+        clock_fn=lambda: (t.__setitem__(0, t[0] + 0.05) or t[0]),
+        settle_s=0.02,
+    )
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    assert summary["params"]["exit_dock_uphill_bonus"] == pytest.approx(0.05)
+
+    by_idx = {r["leg_idx"]: r for r in summary["legs"]}
+    exit_ratio = float(by_idx[0]["x_wheel_ratio"])
+    shift_ratios = [float(r["x_wheel_ratio"]) for r in summary["legs"] if r["action"] == "shift_lane"]
+    rev_ratio = float(by_idx[24]["x_wheel_ratio"])
+
+    # Only exit_dock gets the +5% uphill trim (~0.94); shift_lane & reverse_to_dock stay near 0.99.
+    assert 0.88 <= exit_ratio <= 0.96
+    assert all(0.96 <= sr <= 1.02 for sr in shift_ratios)
+    assert 0.96 <= rev_ratio <= 1.02
+    assert exit_ratio < min(shift_ratios) - 0.02
+
+    records = [json.loads(line) for line in open(summary["files"]["jsonl"], encoding="utf-8") if line.strip()]
+    assert records
+    assert all(min(r["cmd"][1], r["cmd"][3]) >= MIN_DRIVE_CODE for r in records)
+    straight_recs = [r for r in records if "pos" in r]
+    assert straight_recs
+    assert all(r["drv"]["m1"] == [24, 100, 0, 0] and r["drv"]["m2"] == [24, 100, 0, 0] for r in straight_recs)
+
+
+def test_controller_hard_guard_periodic_resend_eintr_and_watchdog_refresh(tmp_path):
+    class FakeSerial:
+        def __init__(self, flush_eintr_failures: int = 0, raise_eio: bool = False) -> None:
+            self.writes: list[bytes] = []
+            self.flush_eintr_failures = flush_eintr_failures
+            self.raise_eio = raise_eio
+            self.flush_calls = 0
+
+        @property
+        def in_waiting(self) -> int:
+            return 0
+
+        def reset_input_buffer(self) -> None:
+            return
+
+        def read(self, _n: int = 1) -> bytes:
+            return b""
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            return len(data)
+
+        def flush(self) -> None:
+            self.flush_calls += 1
+            if self.raise_eio:
+                raise OSError(errno.EIO, "io error")
+            if self.flush_calls <= self.flush_eintr_failures:
+                raise OSError(errno.EINTR, "Interrupted system call")
+
+        def close(self) -> None:
+            return
+
+    def _make_fake_ctrl(fake_ser: FakeSerial) -> AiCr02Controller:
+        ctrl_obj = object.__new__(AiCr02Controller)
+        ctrl_obj._lock_fd = None
+        ctrl_obj._ser = fake_ser
+        from spc_hw_bridge.ai_cr02 import AiCr02StreamParser
+
+        ctrl_obj._parser = AiCr02StreamParser(capture_text=True)
+        ctrl_obj._last_m1_dir = None
+        ctrl_obj._last_m1_spd = None
+        ctrl_obj._last_m2_dir = None
+        ctrl_obj._last_m2_spd = None
+        ctrl_obj._tracks_refresh_count = 0
+        return ctrl_obj
+
+    # 1. Hard guard clamps codes < 13 to 13, and every 10th call forces dir/spd resend
+    ser1 = FakeSerial()
+    c1 = _make_fake_ctrl(ser1)
+    c1._send = lambda payload, pace_s=0.018: AiCr02Controller._send(c1, payload, pace_s=0.0)  # type: ignore[method-assign]
+    c1.set_tracks(1, 12, 1, 11)
+    assert c1._last_m1_spd == 13 and c1._last_m2_spd == 13
+    # Call #1 sent 6 frames (dir1, spd1, dir2, spd2, en1, en2)
+    assert len(ser1.writes) == 6
+    assert ser1.writes[1][3] == CMD_M1_SPD and ser1.writes[1][4] == 13
+    assert ser1.writes[3][3] == CMD_M2_SPD and ser1.writes[3][4] == 13
+    # Calls #2..#9 send only 2 enable frames each
+    for _ in range(8):
+        before = len(ser1.writes)
+        c1.set_tracks(1, 13, 1, 13)
+        assert len(ser1.writes) - before == 2
+        assert ser1.writes[before][3] == CMD_M1_EN and ser1.writes[before + 1][3] == CMD_M2_EN
+    # Call #10 forces full 6-frame resend (including dir/spd)
+    before10 = len(ser1.writes)
+    c1.set_tracks(1, 13, 1, 13)
+    assert len(ser1.writes) - before10 == 6
+    assert [w[3] for w in ser1.writes[before10:]] == [
+        CMD_M1_DIR,
+        CMD_M1_SPD,
+        CMD_M2_DIR,
+        CMD_M2_SPD,
+        CMD_M1_EN,
+        CMD_M2_EN,
+    ]
+
+    # 2. EINTR handling on flush(): retries up to 2 times without duplicating write()
+    ser2 = FakeSerial(flush_eintr_failures=2)
+    c2 = _make_fake_ctrl(ser2)
+    c2._send(bytes([CMD_M1_EN, 0x01]), pace_s=0.0)
+    assert len(ser2.writes) == 1
+    assert ser2.flush_calls == 3
+
+    ser3 = FakeSerial(flush_eintr_failures=5)
+    c3 = _make_fake_ctrl(ser3)
+    c3._send(bytes([CMD_M1_EN, 0x01]), pace_s=0.0)  # breaks cleanly after 3 attempts without crashing
+    assert len(ser3.writes) == 1
+    assert ser3.flush_calls == 3
+
+    ser4 = FakeSerial(raise_eio=True)
+    c4 = _make_fake_ctrl(ser4)
+    with pytest.raises(OSError):
+        c4._send(bytes([CMD_M1_EN, 0x01]), pace_s=0.0)
+
+    # 3. Motion polling refreshes set_tracks before every driver query & between tof2/tof3
+    imu = MockImuReader()
+    t = [0.0]
+
+    class TraceCtrl(MockAiCr02Controller):
+        def __init__(self, imu_ref: MockImuReader) -> None:
+            super().__init__(imu_ref, counts_per_step=400_000)
+            self.events: list[tuple[str, Any]] = []
+            self.timeouts_seen: list[float] = []
+
+        def prepare_drive(self) -> None:
+            self.events.append(("prepare_drive", None))
+            super().prepare_drive()
+
+        def send_stop(self, disable: bool = False) -> None:
+            self.events.append(("send_stop", disable))
+            super().send_stop(disable=disable)
+
+        def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
+            self.events.append(("set_tracks", (m1_dir, m1_code, m2_dir, m2_code)))
+            super().set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+
+        def query_driver(self, bus_cmd: int, timeout_s: float = 0.45) -> DriverStatus:
+            self.events.append(("query_driver", bus_cmd))
+            self.timeouts_seen.append(timeout_s)
+            return super().query_driver(bus_cmd, timeout_s=timeout_s)
+
+        def query_tof(self, ch_name: str, timeout_s: float = 0.22) -> int | None:
+            self.events.append(("query_tof", ch_name))
+            return super().query_tof(ch_name, timeout_s=timeout_s)
+
+    trace = TraceCtrl(imu)
+    runner = VerticalTrialRunner(
+        trace,
+        imu,
+        max_lanes=2,
+        out_dir=tmp_path,
+        stop_file=tmp_path / "nonexistent_stop",
+        sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+        clock_fn=lambda: (t.__setitem__(0, t[0] + 0.02) or t[0]),
+        settle_s=0.01,
+    )
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    # Verify every in-motion query_driver (excluding preflight & post-leg send_stop settle) is immediately
+    # preceded by set_tracks, and tof2 -> tof3 pairs always have set_tracks in between.
+    evs = trace.events
+    start_idx = next(i for i, e in enumerate(evs) if e[0] == "prepare_drive")
+    assert 0.18 in trace.timeouts_seen
+    in_motion = False
+    for i in range(start_idx, len(evs)):
+        kind, val = evs[i]
+        if kind == "set_tracks":
+            in_motion = True
+        elif kind == "send_stop":
+            in_motion = False
+        elif kind == "query_tof" and val == "tof3" and in_motion and evs[i - 1][0] == "query_tof":
+            pytest.fail(f"Missing set_tracks between consecutive ToF queries at {i}: {evs[i-2:i+2]}")
+        elif kind == "query_driver" and in_motion and evs[i - 1][0] != "set_tracks":
+            pytest.fail(f"Missing set_tracks immediately before in-motion query_driver at {i}: {evs[i-2:i+2]}")

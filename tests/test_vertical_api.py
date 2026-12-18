@@ -132,6 +132,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["ok"] is True
             assert st["is_this_version"] is True
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
+            assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
             assert st["square_job"]["active"] is False
             assert st["square_job"]["state"] == "IDLE"
 
@@ -152,12 +153,23 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert vp["uphill_scale"] == 0.9
         assert vp["downhill_scale"] == 0.4
         assert vp["x_uphill_wheel_ratio"] == 0.99
+        assert vp["exit_dock_uphill_bonus"] == 0.05
         assert vp["x_uphill_yaw_bias_deg"] == 0.0
         assert vp["cruise_code"] == 14
         assert vp["slow_code"] == 13
         assert vp["downhill_code"] == 13
         assert vp["turn_code"] == 13
         assert plan["segments"][-1]["kind"] == "reverse_to_dock"
+
+        # 4b. Reject speed codes below MIN_DRIVE_CODE=13
+        for field in ("cruise_code", "slow_code", "downhill_code", "turn_code"):
+            bad_code, bad_res = _http_json(
+                port,
+                "POST",
+                "/api/v1/multisensor/area-coverage-v63r2/coverage-plan",
+                {"length_m": 2.0, "width_m": 3.0, field: 12},
+            )
+            assert bad_code == 400 and bad_res["ok"] is False
 
         # 5. Start + idempotency + receipt
         req_id = "0123456789abcdef0123456789abcdef"
@@ -189,6 +201,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         # 6. Running progress mapped from JSONL
         code, live_st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r3/status")
         assert code == 200
+        assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
         assert live_st["square_job"]["active"] is True
         assert live_st["square_job"]["state"] == "RUNNING"
         prog = live_st["square_job"]["progress"]

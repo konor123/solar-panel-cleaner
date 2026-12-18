@@ -104,6 +104,7 @@ class VerticalDefaults:
     downhill_scale: float = 0.40
     horizontal_scale: float = 1.00
     x_uphill_wheel_ratio: float = 0.99
+    exit_dock_uphill_bonus: float = 0.05
     x_uphill_yaw_bias_deg: float = 0.0
     cruise_code: int = 14
     slow_code: int = 13
@@ -125,6 +126,7 @@ class StoredPlan:
     downhill_scale: float
     horizontal_scale: float
     x_uphill_wheel_ratio: float
+    exit_dock_uphill_bonus: float
     x_uphill_yaw_bias_deg: float
     counts_per_meter: float
     cruise_code: int
@@ -236,6 +238,8 @@ def _systemd_run_launcher(
         str(plan.turn_code),
         "--x-uphill-wheel-ratio",
         str(plan.x_uphill_wheel_ratio),
+        "--exit-dock-uphill-bonus",
+        str(plan.exit_dock_uphill_bonus),
         "--x-uphill-yaw-bias-deg",
         str(plan.x_uphill_yaw_bias_deg),
         "--tof-edge-mm",
@@ -486,16 +490,19 @@ class VerticalApiController:
         x_ratio = _finite_float(
             body.get("x_uphill_wheel_ratio", d.x_uphill_wheel_ratio), "x_uphill_wheel_ratio", 0.5, 1.0
         )
+        exit_dock_uphill_bonus = _finite_float(
+            body.get("exit_dock_uphill_bonus", d.exit_dock_uphill_bonus), "exit_dock_uphill_bonus", 0.0, 0.30
+        )
         x_yaw_bias = _finite_float(
             body.get("x_uphill_yaw_bias_deg", d.x_uphill_yaw_bias_deg), "x_uphill_yaw_bias_deg", -5.0, 5.0
         )
         counts_per_meter = _finite_float(
             body.get("counts_per_meter", d.counts_per_meter), "counts_per_meter", 100_000.0, 50_000_000.0
         )
-        cruise_code = _finite_int(body.get("cruise_code", d.cruise_code), "cruise_code", 12, 16)
-        slow_code = _finite_int(body.get("slow_code", d.slow_code), "slow_code", 12, 16)
-        downhill_code = _finite_int(body.get("downhill_code", d.downhill_code), "downhill_code", 12, 16)
-        turn_code = _finite_int(body.get("turn_code", d.turn_code), "turn_code", 12, 16)
+        cruise_code = _finite_int(body.get("cruise_code", d.cruise_code), "cruise_code", 13, 16)
+        slow_code = _finite_int(body.get("slow_code", d.slow_code), "slow_code", 13, 16)
+        downhill_code = _finite_int(body.get("downhill_code", d.downhill_code), "downhill_code", 13, 16)
+        turn_code = _finite_int(body.get("turn_code", d.turn_code), "turn_code", 13, 16)
         tof_edge_mm = _finite_int(body.get("tof_edge_mm", d.tof_edge_mm), "tof_edge_mm", 80, 600)
 
         route = vertical_route(
@@ -519,6 +526,7 @@ class VerticalApiController:
                 "downhill_scale": downhill_scale,
                 "horizontal_scale": horizontal_scale,
                 "x_uphill_wheel_ratio": x_ratio,
+                "exit_dock_uphill_bonus": exit_dock_uphill_bonus,
                 "x_uphill_yaw_bias_deg": x_yaw_bias,
                 "counts_per_meter": counts_per_meter,
                 "cruise_code": cruise_code,
@@ -542,6 +550,7 @@ class VerticalApiController:
             downhill_scale=downhill_scale,
             horizontal_scale=horizontal_scale,
             x_uphill_wheel_ratio=x_ratio,
+            exit_dock_uphill_bonus=exit_dock_uphill_bonus,
             x_uphill_yaw_bias_deg=x_yaw_bias,
             counts_per_meter=counts_per_meter,
             cruise_code=cruise_code,
@@ -578,6 +587,7 @@ class VerticalApiController:
                     "uphill_scale": uphill_scale,
                     "downhill_scale": downhill_scale,
                     "x_uphill_wheel_ratio": x_ratio,
+                    "exit_dock_uphill_bonus": exit_dock_uphill_bonus,
                     "x_uphill_yaw_bias_deg": x_yaw_bias,
                     "cruise_code": cruise_code,
                     "slow_code": slow_code,
@@ -984,6 +994,7 @@ class VerticalApiController:
                     "uphill_scale": plan.uphill_scale,
                     "downhill_scale": plan.downhill_scale,
                     "x_uphill_wheel_ratio": plan.x_uphill_wheel_ratio,
+                    "exit_dock_uphill_bonus": plan.exit_dock_uphill_bonus,
                     "x_uphill_yaw_bias_deg": plan.x_uphill_yaw_bias_deg,
                     "cruise_code": plan.cruise_code,
                     "slow_code": plan.slow_code,
@@ -999,6 +1010,7 @@ class VerticalApiController:
                     "uphill_scale": d.uphill_scale,
                     "downhill_scale": d.downhill_scale,
                     "x_uphill_wheel_ratio": d.x_uphill_wheel_ratio,
+                    "exit_dock_uphill_bonus": d.exit_dock_uphill_bonus,
                     "x_uphill_yaw_bias_deg": d.x_uphill_yaw_bias_deg,
                     "cruise_code": d.cruise_code,
                     "slow_code": d.slow_code,
