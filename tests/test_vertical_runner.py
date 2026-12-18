@@ -125,7 +125,7 @@ def test_tof_edge_triggered_consecutive_and_invalid():
     assert tof_edge_triggered({"tof4": 98}, 220, consec, 2) is None  # resets
     assert tof_edge_triggered({"tof4": 0xFFFF}, 220, consec, 2) is None
     reason = tof_edge_triggered({"tof4": 0xFFFF}, 220, consec, 2)
-    assert reason == "TOF_EDGE:TOF4=65535"
+    assert reason == "TOF_INVALID:TOF4=65535"
 
 
 def test_imu760_parser_decodes_and_rejects_bad_crc():
@@ -425,7 +425,7 @@ def test_preflight_reinitializes_tofs_only_when_unavailable(tmp_path):
     pre_ok = runner_ok.preflight()
     assert pre_ok["tof_reinitialized"] is False
     assert ctrl_ok.enable_tof_calls == []
-    assert pre_ok["tof_mm"] == {"tof2": 80, "tof3": 120, "tof4": 98}
+    assert pre_ok["tof_mm"] == {"tof4": 98}
 
     class RecoveringTofController(MockAiCr02Controller):
         def __init__(self, imu_ref):
@@ -447,8 +447,8 @@ def test_preflight_reinitializes_tofs_only_when_unavailable(tmp_path):
     )
     pre_rec = runner_rec.preflight()
     assert pre_rec["tof_reinitialized"] is True
-    assert ctrl_rec.enable_tof_calls == [(0, ("tof2", "tof3", "tof4", "tof1"))]
-    assert pre_rec["tof_mm"] == {"tof2": 72, "tof3": 126, "tof4": 85}
+    assert ctrl_rec.enable_tof_calls == [(0, ("tof4", "tof1"))]
+    assert pre_rec["tof_mm"] == {"tof4": 85}
 
 
 def test_preflight_retries_driver_query_after_drain(tmp_path):
@@ -832,14 +832,14 @@ def test_tof_edge_triggered_sustained_hold_duration():
             )
             is None
         )
-    # A None timeout preserves streak without tripping
+    # A timeout counts as another missing measurement before the hold expires.
     assert (
         tof_edge_triggered(
             {"tof4": None}, 175, consec, 3, ("tof4",), first_trigger_s=edge_since, now_s=11.5, hold_s=2.0
         )
         is None
     )
-    assert consec["tof4"] == 3
+    assert consec["tof4"] == 4
     # Valid panel reading resets both count and timer
     assert (
         tof_edge_triggered(
@@ -859,7 +859,7 @@ def test_tof_edge_triggered_sustained_hold_duration():
     reason = tof_edge_triggered(
         {"tof4": 0xFFFF}, 175, consec, 3, ("tof4",), first_trigger_s=edge_since, now_s=14.1, hold_s=2.0
     )
-    assert reason == "TOF_EDGE:TOF4=65535"
+    assert reason == "TOF_INVALID:TOF4=65535"
 
 
 def test_choose_safe_stop_x_yaw_directions_and_bias():
@@ -883,7 +883,7 @@ def test_choose_safe_stop_x_yaw_directions_and_bias():
 @pytest.mark.parametrize(
     "target_leg_idx,mode,expected_prefix",
     [
-        (2, "tof_edge_high", "TOF_EDGE:TOF4=65535"),
+        (2, "tof_edge_high", "TOF_INVALID:TOF4=65535"),
         (6, "tof_edge_400", "TOF_EDGE:TOF4=400"),
         (6, "stop_file", "STOP_FILE_TRIGGERED"),
     ],

@@ -78,9 +78,11 @@ try:
         CMD_TOF2_MODE,
         CMD_TOF2_QUERY,
         CMD_TOF2_START,
+        CMD_TOF2_STOP,
         CMD_TOF3_MODE,
         CMD_TOF3_QUERY,
         CMD_TOF3_START,
+        CMD_TOF3_STOP,
         CMD_TOF4_MODE,
         CMD_TOF4_QUERY,
         CMD_TOF4_START,
@@ -108,9 +110,11 @@ except ImportError:  # pragma: no cover - flat bundle fallback
         CMD_TOF2_MODE,
         CMD_TOF2_QUERY,
         CMD_TOF2_START,
+        CMD_TOF2_STOP,
         CMD_TOF3_MODE,
         CMD_TOF3_QUERY,
         CMD_TOF3_START,
+        CMD_TOF3_STOP,
         CMD_TOF4_MODE,
         CMD_TOF4_QUERY,
         CMD_TOF4_START,
@@ -130,6 +134,7 @@ STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
 DEFAULT_TOF_EDGE_HOLD_S = 2.0
+ACTIVE_TOFS = ("tof4", "tof1")
 SAFE_STOP_X_TOL_DEG = 10.0
 SAFE_STOP_X_DONE_DEG = 5.0
 SAFE_STOP_ALIGN_TIMEOUT_S = 22.0
@@ -377,9 +382,7 @@ def tof_edge_triggered(
         if ch not in distances_mm:
             continue
         val = distances_mm[ch]
-        if val is None:
-            continue
-        if val == 0xFFFF or val > threshold_mm:
+        if val is None or val <= 0 or val >= 0xFFFF or val > threshold_mm:
             consecutive_counts[ch] = consecutive_counts.get(ch, 0) + 1
             elapsed = 0.0
             if first_trigger_s is not None and now_s is not None:
@@ -389,6 +392,10 @@ def tof_edge_triggered(
                 hold_s <= 0.0 or first_trigger_s is None or now_s is None or elapsed >= hold_s
             )
             if consecutive_counts[ch] >= required_consecutive and held_long_enough:
+                if val is None:
+                    return f"TOF_TIMEOUT:{ch.upper()}"
+                if val <= 0 or val >= 0xFFFF:
+                    return f"TOF_INVALID:{ch.upper()}={val}"
                 return f"TOF_EDGE:{ch.upper()}={val}"
         else:
             consecutive_counts[ch] = 0
@@ -403,6 +410,7 @@ def should_align_x_on_abort(abort_reason: str | None) -> bool:
         return False
     return not abort_reason.startswith(
         (
+            "TOF_TIMEOUT:",
             "DRIVER_FAULT",
             "IMU_TIMEOUT",
             "WRONG_TURN_DIRECTION_GRAVITY",
@@ -419,6 +427,8 @@ def choose_safe_stop_x_yaw(
     abort_reason: str | None = None,
 ) -> tuple[float, float, int | None]:
     """Select (target_x_yaw_deg, yaw_err_deg, uphill_bias_dir) to park across the slope."""
+    if abort_reason:
+        abort_reason = abort_reason.replace("TOF_INVALID:", "TOF_EDGE:", 1)
     err_0 = wrap_deg(0.0 - current_yaw_deg)
     err_180 = wrap_deg(180.0 - current_yaw_deg)
     if abs(err_0) <= SAFE_STOP_X_TOL_DEG:
@@ -756,6 +766,9 @@ class AiCr02Controller:
         if pace_s > 0.0:
             time.sleep(pace_s)
 
+    tof_log: Any = None
+    _tof_rx: bytearray | None = None
+
     def _drain_into_parser(self, max_wait_s: float = 0.0) -> list[Any]:
         frames: list[Any] = []
         deadline = time.monotonic() + max_wait_s
@@ -763,6 +776,8 @@ class AiCr02Controller:
             waiting = self._ser.in_waiting
             chunk = self._ser.read(waiting if waiting > 0 else (1 if max_wait_s > 0 else 0))
             if chunk:
+                if self._tof_rx is not None:
+                    self._tof_rx.extend(chunk)
                 frames.extend(self._parser.feed(chunk))
             if time.monotonic() >= deadline:
                 break
@@ -773,10 +788,20 @@ class AiCr02Controller:
         self._drain_into_parser(wait_s)
         self._parser.text_lines.clear()
 
+    def stop_side_tofs(self) -> dict[str, bool]:
+        """Request stop ranging on the two side channels while stationary."""
+        replies = {}
+        for name, cmd in (("tof2", CMD_TOF2_STOP), ("tof3", CMD_TOF3_STOP)):
+            self.drain(0.02)
+            self._send(bytes([cmd]))
+            self._drain_into_parser(0.25)
+            replies[name] = any(f"cmd=0x{cmd:02x}" in line.lower() for line in self._parser.text_lines)
+        return replies
+
     def enable_tofs(
         self,
         mode: int = 0,
-        channels: Sequence[str] = ("tof2", "tof3", "tof4", "tof1"),
+        channels: Sequence[str] = ACTIVE_TOFS,
     ) -> None:
         """Configure ToF mode and start continuous ranging without stopping sensors."""
         for ch in channels:
@@ -909,39 +934,80 @@ class AiCr02Controller:
         cmd = _TOF_CMDS[ch_name]
         self._drain_into_parser(0.0)
         self._parser.text_lines.clear()
-        self._send(bytes([cmd]), pace_s=0.0)
+        started = time.monotonic()
+        raw = bytearray()
+        self._tof_rx = raw
+        crc0, framing0 = self._parser.crc_errors, self._parser.framing_errors
+        frames_hex: list[str] = []
         ack = False
         tagged = None
         other_channel = False
         distances: set[int] = set()
-        deadline = time.monotonic() + timeout_s
-        while time.monotonic() < deadline:
-            frames = self._drain_into_parser(.005)
-            distances.update(decode_tof_distance_mm(f.payload) for f in frames if len(f.payload) == 2)
-            for line in self._parser.text_lines:
-                if f"cmd=0x{cmd:02x}" in line.lower():
-                    ack = True
-                match = _RE_TOF_TEXT.search(line)
-                if match and match[1] == ch_name[-1]:
-                    tagged = int(match[2])
-                elif match:
-                    other_channel = True
-                elif f"TOF{ch_name[-1]}: FAIL" in line:
-                    tagged = 0xFFFF
-            self._parser.text_lines.clear()
-            if ch_name != "tof1":
-                # Downward channels also support labelled diagnostics on their own.
-                if tagged is not None:
-                    return tagged
-                if 0xFFFF in distances:
-                    return 0xFFFF
-            if ack and tagged is not None and tagged in distances:
-                return tagged
-        if ch_name != "tof1" and distances:
-            if ack and not other_channel and len(distances) == 1:
-                return distances.pop()
-            return 0xFFFF
-        return None
+        value = None
+        result = "io_error"
+        try:
+            self._send(bytes([cmd]), pace_s=0.0)
+            deadline = time.monotonic() + timeout_s
+            while time.monotonic() < deadline:
+                frames = self._drain_into_parser(.005)
+                frames_hex.extend(f.raw.hex() for f in frames)
+                distances.update(decode_tof_distance_mm(f.payload) for f in frames if len(f.payload) == 2)
+                for line in self._parser.text_lines:
+                    if f"cmd=0x{cmd:02x}" in line.lower():
+                        ack = True
+                    match = _RE_TOF_TEXT.search(line)
+                    if match and match[1] == ch_name[-1]:
+                        tagged = int(match[2])
+                    elif match:
+                        other_channel = True
+                    elif f"TOF{ch_name[-1]}: FAIL" in line:
+                        tagged = 0xFFFF
+                    elif re.search(r"TOF[1-4]: FAIL", line):
+                        other_channel = True
+                self._parser.text_lines.clear()
+                if ch_name != "tof1":
+                    if tagged is not None:
+                        value = tagged
+                        result = "sensor_fail" if tagged == 0xFFFF else "label"
+                        if distances and distances != {tagged}:
+                            value, result = 0xFFFF, "conflicting_distance"
+                        break
+                    if 0xFFFF in distances:
+                        value, result = 0xFFFF, "binary_invalid"
+                        break
+                if ack and tagged is not None and tagged in distances:
+                    value = tagged
+                    result = "sensor_fail" if tagged == 0xFFFF else "matched"
+                    break
+            else:
+                if ch_name != "tof1" and distances:
+                    if ack and not other_channel and len(distances) == 1:
+                        value, result = next(iter(distances)), "binary_ack"
+                    else:
+                        value, result = 0xFFFF, "uncorrelated_frame"
+                elif other_channel:
+                    result = "wrong_channel"
+                elif distances or tagged is not None:
+                    result = "unmatched_reply"
+                elif self._parser.crc_errors > crc0 or self._parser.framing_errors > framing0:
+                    result = "frame_error"
+                else:
+                    result = "timeout"
+            return value
+        finally:
+            self._tof_rx = None
+            if self.tof_log is not None:
+                self.tof_log.write(json.dumps({
+                    "start_mono_s": started, "channel": ch_name,
+                    "elapsed_ms": round((time.monotonic() - started) * 1000, 3),
+                    "timeout_s": timeout_s, "tx_hex": encode_frame(bytes([cmd])).hex(),
+                    "rx_hex": raw.hex(), "frames_hex": frames_hex, "ack": ack,
+                    "tagged_mm": tagged, "other_channel": other_channel,
+                    "crc_errors": self._parser.crc_errors - crc0,
+                    "framing_errors": self._parser.framing_errors - framing0,
+                    "result": result, "value_mm": value,
+                }) + "\n")
+
 
 
 def _compute_fwd_counts(pos1: int, pos1_0: int, pos2: int, pos2_0: int) -> tuple[int, int, float]:
@@ -980,7 +1046,7 @@ class VerticalTrialRunner:
         tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S,
         safe_stop_align_x: bool = True,
         max_lanes: int | None = None,
-        side_tof_guard: bool = True,
+        side_tof_guard: bool = False,
         vision_lane_mode: str = "assist",
         vision_ref_csv: Path | str | None = DEFAULT_VISION_REF_CSV,
         vision_max_trim_deg: float = 2.5,
@@ -1052,6 +1118,8 @@ class VerticalTrialRunner:
         self._safe_stop_align_start_s: float | None = None
         self._hard_stop_requested = False
         self._safe_stop_info: dict[str, Any] | None = None
+        self._tof_counts: dict[str, int] = {}
+        self._tof_since: dict[str, float] = {}
 
     def _record_dock_vision_fault(self, code: str) -> None:
         self._dock_stats["vision_fault_count"] = self._dock_stats.get("vision_fault_count", 0) + 1
@@ -1088,12 +1156,13 @@ class VerticalTrialRunner:
         drv1 = drvs["DRV1(M1_right)"]
         drv2 = drvs["DRV2(M2_left)"]
 
-        tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in ("tof2", "tof3", "tof4")}
+        downward = ("tof2", "tof3", "tof4") if self.side_tof_guard else ("tof4",)
+        tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in downward}
         tof_reinitialized = False
-        if any(val is None or val == 0xFFFF for val in tofs.values()) and hasattr(self.ctrl, "enable_tofs"):
-            self.ctrl.enable_tofs(mode=0)
+        if any(val is None or not 0 < val < 0xFFFF for val in tofs.values()) and hasattr(self.ctrl, "enable_tofs"):
+            self.ctrl.enable_tofs(mode=0, channels=(*downward, "tof1"))
             self._sleep(0.3)
-            tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in ("tof2", "tof3", "tof4")}
+            tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in downward}
             tof_reinitialized = True
         return {
             "imu": {
@@ -1305,12 +1374,23 @@ class VerticalTrialRunner:
     def run(self, *, record_video: bool = False) -> dict[str, Any]:
         """Execute pre-flight and the configured vertical route with continuous logging."""
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+        self.out_dir.mkdir(parents=True, exist_ok=True)
+        path = self.out_dir / f"tof_{run_id}.jsonl"
+        with path.open("w", encoding="utf-8", buffering=1) as log:
+            self.ctrl.tof_log = log
+            try:
+                return self._run(run_id, record_video)
+            finally:
+                self.ctrl.tof_log = None
+
+    def _run(self, run_id: str, record_video: bool) -> dict[str, Any]:
         self._abort_reason = None
         self._in_safe_stop_align = False
         self._safe_stop_align_start_s = None
         self._hard_stop_requested = False
         self._safe_stop_info = None
-        self.out_dir.mkdir(parents=True, exist_ok=True)
+        self._tof_counts.clear()
+        self._tof_since.clear()
         jsonl_path = self.out_dir / f"vertical_{run_id}.jsonl"
         csv_path = self.out_dir / f"vertical_{run_id}_legs.csv"
         summary_path = self.out_dir / f"vertical_{run_id}_summary.json"
@@ -1460,10 +1540,8 @@ class VerticalTrialRunner:
                         initial_stop = "DOCK_INVALID_HEADING"
                     if source is None:
                         self._record_dock_vision_fault("DOCK_CAMERA_REQUIRED")
-                if guided and not initial_stop and any(
-                    not valid_rear_range(mm) or mm > self.tof_edge_mm for mm in pre["tof_mm"].values()
-                ):
-                    initial_stop = "DOCK_DEPARTURE_DOWNWARD_TOF"
+                if not initial_stop:
+                    initial_stop = tof_edge_triggered(pre["tof_mm"], min(2000, self.tof_edge_mm), {}, 1)
                 if initial_stop:
                     overall_status, abort_reason = "ABORTED", initial_stop
                 else:
@@ -1544,6 +1622,7 @@ class VerticalTrialRunner:
 
         summary = {
             "run_id": run_id,
+            "start_mono_s": run_t0,
             "status": overall_status,
             "abort_reason": abort_reason,
             "params": {
@@ -1565,6 +1644,7 @@ class VerticalTrialRunner:
                 "turn_uphill_bias": self.turn_uphill_bias,
                 "reverse_arc_turn": self.reverse_arc_turn,
                 "tof_edge_mm": self.tof_edge_mm,
+                "side_tof_guard": self.side_tof_guard,
                 "tof_edge_hold_s": self.tof_edge_hold_s,
                 "safe_stop_align_x": self.safe_stop_align_x,
                 "max_lanes": self.max_lanes,
@@ -1584,6 +1664,7 @@ class VerticalTrialRunner:
             "legs": leg_rows,
             "files": {
                 "jsonl": str(jsonl_path),
+                "tof_jsonl": str(self.out_dir / f"tof_{run_id}.jsonl"),
                 "legs_csv": str(csv_path),
                 "summary_json": str(summary_path),
             },
@@ -1606,8 +1687,6 @@ class VerticalTrialRunner:
         snap0 = self.imu.snapshot()
         yaw_start = snap0.yaw_deg
         tof_hist: dict[str, list[int]] = {"tof2": [], "tof3": [], "tof4": []}
-        consec: dict[str, int] = {}
-        edge_since: dict[str, float] = {}
         active_tof: tuple[str, ...] = ("tof4",) if not self.side_tof_guard else ("tof2", "tof3", "tof4")
         # Keep 180-deg turns from chattering across +-180 boundary.
         locked_180_sign: float | None = None
@@ -1633,6 +1712,7 @@ class VerticalTrialRunner:
 
         status = "OK"
         reason: str | None = None
+        fault_sample = None
         cycle = 0
         min_effective_slow = max(MIN_DRIVE_CODE, self.turn_code - 1)
         arc_inner = MIN_DRIVE_CODE
@@ -1717,21 +1797,26 @@ class VerticalTrialRunner:
                 tof_sample["tof4"] = self.ctrl.query_tof("tof4")
 
             for ch, val in tof_sample.items():
-                if val is not None and val != 0xFFFF:
+                if val is not None and 0 < val < 0xFFFF:
                     tof_hist[ch].append(val)
 
             edge = tof_edge_triggered(
                 tof_sample,
                 self.tof_edge_mm,
-                consec,
+                self._tof_counts,
                 2,
                 active_tof,
-                first_trigger_s=edge_since,
+                first_trigger_s=self._tof_since,
                 now_s=self._clock(),
                 hold_s=self.tof_edge_hold_s,
             )
             if edge:
                 status, reason = "ABORTED", edge
+                fault_sample = {
+                    "t_s": round(self._clock() - run_t0, 3), "leg_idx": idx, "action": leg.action,
+                    "yaw_deg": round(snap.yaw_deg, 2), "target_yaw_deg": target_yaw_imu,
+                    "tof_mm": tof_sample, "abort_reason": edge,
+                }
                 break
 
             sample_doc: dict[str, Any] = {
@@ -1782,6 +1867,8 @@ class VerticalTrialRunner:
             self._sleep(0.05)
 
         self.ctrl.send_stop(disable=False)
+        if fault_sample is not None:
+            jf.write(json.dumps(fault_sample) + "\n")
         self._sleep(self._settle_s)
         snap_end = self.imu.snapshot()
         tilt_deg = math.degrees(
@@ -1905,10 +1992,9 @@ class VerticalTrialRunner:
         required_consec = 3
 
         tof_hist: dict[str, list[int]] = {"tof2": [], "tof3": [], "tof4": []}
-        consec: dict[str, int] = {}
-        edge_since: dict[str, float] = {}
         status = "OK"
         reason: str | None = None
+        fault_sample = None
         cycle = 0
         stop_cmd_avg = 0.0
         timeout_s = max(65.0, dist_m * 80.0 + 25.0)
@@ -2103,8 +2189,7 @@ class VerticalTrialRunner:
 
             tof_sample: dict[str, int | None] = {}
             if leg.reverse:
-                distance = self.ctrl.query_tof("tof4")
-                tof_sample["tof4"] = distance if distance is not None else 0xFFFF
+                tof_sample["tof4"] = self.ctrl.query_tof("tof4")
             elif leg.action == "downhill":
                 tof_sample["tof4"] = self.ctrl.query_tof("tof4")
                 if self.side_tof_guard and cycle % 4 == 3:
@@ -2120,20 +2205,25 @@ class VerticalTrialRunner:
                 tof_sample["tof4"] = self.ctrl.query_tof("tof4")
 
             for ch, val in tof_sample.items():
-                if val is not None and val != 0xFFFF:
+                if val is not None and 0 < val < 0xFFFF:
                     tof_hist[ch].append(val)
             edge = tof_edge_triggered(
                 tof_sample,
                 self.tof_edge_mm,
-                consec,
+                self._tof_counts,
                 required_consec,
                 active_tof,
-                first_trigger_s=edge_since,
+                first_trigger_s=self._tof_since,
                 now_s=self._clock(),
                 hold_s=self.tof_edge_hold_s,
             )
             if edge:
                 status, reason = "ABORTED", edge
+                fault_sample = {
+                    "t_s": round(self._clock() - run_t0, 3), "leg_idx": idx, "action": leg.action,
+                    "yaw_deg": round(snap.yaw_deg, 2), "target_yaw_deg": target_yaw_imu,
+                    "tof_mm": tof_sample, "abort_reason": edge,
+                }
                 break
 
             if returning or remaining <= near_counts or use_x_diff:
@@ -2219,6 +2309,8 @@ class VerticalTrialRunner:
             _, _, stop_cmd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
 
         self.ctrl.send_stop(disable=returning)
+        if fault_sample is not None:
+            jf.write(json.dumps(fault_sample) + "\n")
         self._sleep(self._settle_s)
         d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
         d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
@@ -2447,7 +2539,7 @@ class MockAiCr02Controller:
     def enable_tofs(
         self,
         mode: int = 0,
-        channels: Sequence[str] = ("tof2", "tof3", "tof4", "tof1"),
+        channels: Sequence[str] = ACTIVE_TOFS,
     ) -> None:
         self.enable_tof_calls.append((mode, tuple(channels)))
 
@@ -2527,7 +2619,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tof-edge-hold-s", type=float, default=DEFAULT_TOF_EDGE_HOLD_S)
     parser.add_argument("--no-safe-stop-align-x", action="store_true")
     parser.add_argument("--max-lanes", type=int, default=None)
-    parser.add_argument("--no-side-tof-guard", action="store_true")
+    parser.add_argument("--no-side-tof-guard", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--vision-lane-mode", choices=("off", "shadow", "assist"), default="assist")
     parser.add_argument("--vision-ref-csv", default=str(DEFAULT_VISION_REF_CSV))
     parser.add_argument("--vision-max-trim-deg", type=float, default=2.5)
@@ -2596,7 +2688,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             tof_edge_hold_s=args.tof_edge_hold_s,
             safe_stop_align_x=not args.no_safe_stop_align_x,
             max_lanes=args.max_lanes,
-            side_tof_guard=not args.no_side_tof_guard,
+            side_tof_guard=False,
             vision_lane_mode=args.vision_lane_mode,
             vision_ref_csv=args.vision_ref_csv,
             vision_max_trim_deg=args.vision_max_trim_deg,

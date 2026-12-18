@@ -50,7 +50,6 @@ _PROXY_GET_PREFIXES = (
     "/api/v1/firmware/version",
     "/api/v1/camera/",
     "/api/v1/vision/",
-    "/api/v1/lidar-c1/",
     "/api/v1/multisensor/maps",
     "/api/v1/logs",
 )
@@ -292,6 +291,7 @@ def _systemd_run_launcher(
         str(plan.exit_dock_uphill_bonus),
         "--x-uphill-yaw-bias-deg",
         str(plan.x_uphill_yaw_bias_deg),
+        "--no-side-tof-guard",
         "--tof-edge-mm",
         str(plan.tof_edge_mm),
         "--tof-edge-hold-s",
@@ -453,40 +453,25 @@ class SerialTofKeeper:
             try:
                 ctrl = AiCr02Controller(port=self.serial_port, baud=self.baud, lock_path=None)
                 if force_enable:
-                    ctrl.enable_tofs(mode=self.tof_mode)
-                    self._stop.wait(0.25)
-                    with self._state_lock:
-                        self._enabled_count += 1
-                raw = {
-                    ch: ctrl.query_tof(ch, timeout_s=self.tof_query_timeout_s)
-                    for ch in ("tof2", "tof3", "tof4")
-                }
-                if not force_enable and any(val is None or val == 0xFFFF for val in raw.values()):
-                    ctrl.enable_tofs(mode=self.tof_mode)
-                    self._stop.wait(0.25)
-                    with self._state_lock:
-                        self._enabled_count += 1
-                    raw = {
-                        ch: ctrl.query_tof(ch, timeout_s=self.tof_query_timeout_s)
-                        for ch in ("tof2", "tof3", "tof4")
-                    }
-                now = self._clock()
+                    replies = ctrl.stop_side_tofs()
+                    print(f"ToF side stop ACK: {replies}", flush=True)
+                for attempt in range(2):
+                    if force_enable or attempt:
+                        ctrl.enable_tofs(mode=self.tof_mode)
+                        self._stop.wait(0.25)
+                        with self._state_lock:
+                            self._enabled_count += 1
+                    front = ctrl.query_tof("tof4", timeout_s=self.tof_query_timeout_s)
+                    all_ok = isinstance(front, int) and 0 < front < 0xFFFF
+                    if all_ok or force_enable:
+                        break
                 with self._state_lock:
-                    for name, key in (("tof2", "2"), ("tof3", "3"), ("tof4", "4")):
-                        val = raw.get(name)
-                        if isinstance(val, int) and val != 0xFFFF:
-                            self._distances[key] = val
-                            self._updated_at[key] = now
-                        else:
-                            self._distances[key] = None
+                    self._distances["4"] = front if all_ok else None
+                    self._updated_at["4"] = self._clock()
                 rear = ctrl.query_tof("tof1", timeout_s=0.4)
                 with self._state_lock:
                     self._distances["1"] = rear if valid_rear_range(rear) else None
                     self._updated_at["1"] = self._clock()
-                all_ok = all(
-                    isinstance(raw.get(ch), int) and raw[ch] != 0xFFFF
-                    for ch in ("tof2", "tof3", "tof4")
-                )
             except Exception:
                 all_ok = False
             finally:
@@ -1003,13 +988,12 @@ class VerticalApiController:
                 else:
                     x_m, y_m = round(px, 4), round(py, 4)
 
-            for s in reversed(samples[-16:]):
-                tmm = s.get("tof_mm")
-                if isinstance(tmm, dict):
-                    for name, key in (("tof2", "2"), ("tof3", "3"), ("tof4", "4")):
-                        if tof[key] is None and isinstance(tmm.get(name), int) and tmm[name] != 0xFFFF:
-                            tof[key] = tmm[name]
-                if all(v is not None for v in tof.values()):
+            for sample in reversed(samples[-16:]):
+                tmm = sample.get("tof_mm")
+                if isinstance(tmm, dict) and "tof4" in tmm:
+                    front = tmm["tof4"]
+                    if isinstance(front, int) and 0 < front < 0xFFFF:
+                        tof["4"] = front
                     break
 
         trace_points: list[dict[str, Any]] = []
@@ -1152,7 +1136,12 @@ class VerticalApiController:
             rear_age = ages.get("1")
             rear = tof.get("1")
             rear_valid = valid_rear_range(rear) and rear_age is not None and 0 <= rear_age <= 5
-            front_edge = "EDGE" if snap["error"] and "TOF_EDGE" in str(snap["error"]) else "OK"
+            error = str(snap["error"] or "")
+            front_edge = "OK" if tof.get("4") is not None else "UNKNOWN"
+            if error.startswith("TOF_EDGE:TOF4"):
+                front_edge = "EDGE"
+            elif error.startswith(("TOF_INVALID:TOF4", "TOF_TIMEOUT:TOF4", "DOCK_DEPARTURE_DOWNWARD_TOF")):
+                front_edge = "INVALID"
 
             coverage_plan_doc: dict[str, Any] = {}
             vertical_cfg: dict[str, Any] = {}
@@ -1227,8 +1216,8 @@ class VerticalApiController:
                     "encoder_reasons": [],
                 },
                 "tof": {
-                    "distances_mm": {k: tof.get(k) for k in "234"},
-                    "channel_ages_sec": {k: ages.get(k) for k in "234"},
+                    "distances_mm": {"2": None, "3": None, "4": tof.get("4")},
+                    "channel_ages_sec": {"2": None, "3": None, "4": ages.get("4")},
                 },
                 "rear_tof": {
                     "range_mm": rear if rear_valid else None,
@@ -1237,7 +1226,7 @@ class VerticalApiController:
                     "clearance_m": None,
                 },
                 "fusion": {
-                    "states": {"left": "OK", "right": "OK", "front": front_edge, "rear": "OK"},
+                    "states": {"left": "DISABLED", "right": "DISABLED", "front": front_edge, "rear": "OK"},
                 },
                 "vertical_config": vertical_cfg,
                 "square_job": {
@@ -1459,6 +1448,9 @@ def make_handler(
                 jpeg = controller.camera_frame(Path(path).stem)
                 self._send_bytes(200 if jpeg else 204, "image/jpeg", jpeg or b"")
                 return
+            if path == "/api/v1/lidar-c1" or path.startswith("/api/v1/lidar-c1/"):
+                self._send_json(200, {"ok": True, "enabled": False, "state": "DISABLED", "points": []})
+                return
             for prefix in _PROXY_GET_PREFIXES:
                 if path == prefix.rstrip("/") or path.startswith(prefix):
                     code, ctype, data = _forward_get(upstream_url, self.path)
@@ -1489,7 +1481,7 @@ def make_handler(
                     200,
                     {
                         "ok": True,
-                        "state": "NO_LOCAL_RETURNS",
+                        "state": "DISABLED",
                         "fresh": False,
                         "frame_id": "c1_base",
                         "points": [],

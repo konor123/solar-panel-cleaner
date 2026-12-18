@@ -288,7 +288,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             "raw_trim_deg": 0.58,
             "age_ms": 18.0,
         }
-        assert live_st["tof"]["distances_mm"] == {"2": 80, "3": 120, "4": 95}
+        assert live_st["tof"]["distances_mm"] == {"2": None, "3": None, "4": 95}
 
         code, ls = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/live-state")
         assert code == 200
@@ -297,7 +297,10 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         code, ls_after = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/live-state?after=1")
         assert code == 200 and ls_after["points"] == []
         code, scan = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/local-scan")
-        assert code == 200 and scan["state"] == "NO_LOCAL_RETURNS"
+        assert code == 200 and scan["state"] == "DISABLED"
+        code, lidar = _http_json(port, "GET", "/api/v1/lidar-c1/status")
+        assert code == 200 and lidar["enabled"] is False
+        assert live_st["fusion"]["states"]["left"] == live_st["fusion"]["states"]["right"] == "DISABLED"
 
         # 7. Return endpoint includes return_requested=True and stops cleanly
         code, ret = _http_json(port, "POST", "/api/v1/multisensor/area-coverage-v63r2/return", {})
@@ -401,8 +404,8 @@ def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
         code, st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/status")
         assert code == 200
         assert st["rear_tof"] == {"range_mm": 113, "valid": True, "age_sec": 0.4, "clearance_m": None}
-        assert st["tof"]["distances_mm"] == {"2": 72, "3": 126, "4": 85}
-        assert st["tof"]["channel_ages_sec"] == {"2": 0.4, "3": 0.4, "4": 0.4}
+        assert st["tof"]["distances_mm"] == {"2": None, "3": None, "4": 85}
+        assert st["tof"]["channel_ages_sec"] == {"2": None, "3": None, "4": 0.4}
 
         # 2. coverage-start pauses keeper BEFORE launching job
         code, pl = _http_json(port, "POST", "/api/v1/multisensor/area-coverage-v63r2/coverage-plan", {"length_m": 2.0, "width_m": 3.0})
@@ -427,7 +430,7 @@ def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
         assert code == 200
         assert aborted_st["square_job"]["state"] == "STOPPED_FAULT"
         assert keeper.paused is False
-        assert aborted_st["tof"]["distances_mm"] == {"2": 72, "3": 126, "4": 85}
+        assert aborted_st["tof"]["distances_mm"] == {"2": None, "3": None, "4": 85}
 
         code, rst = _http_json(port, "POST", "/api/v1/safety/reset", {})
         assert code == 200 and rst["ok"] is True

@@ -152,8 +152,11 @@ function render(){
  txt('build',d.patch||'버전 미확인');txt('clock',live.online?new Date(now).toLocaleTimeString('ko-KR'):'—')
  $('ranges').replaceChildren()
  ;['전방','좌측','우측','후방'].forEach((label,j)=>{
-  const i=[2,0,1,3][j],edge=d.edges?.[['left','right','front','rear'][i]]==='EDGE'
-  const box=add($('ranges'),edge?'edge':'',label+' · TOF'+[4,2,3,1][j]);add(box,'',d.sensors?.[i]??'—','b');if(edge)add(box,'','경계 감지','span')
+  const i=[2,0,1,3][j],state=d.edges?.[['left','right','front','rear'][i]]
+  const fault=state==='EDGE'||state==='INVALID'
+  const box=add($('ranges'),fault?'edge':'',label+' · TOF'+[4,2,3,1][j])
+  add(box,'',state==='DISABLED'?'꺼짐':state==='INVALID'?'—':d.sensors?.[i]??'—','b')
+  if(fault)add(box,'',state==='EDGE'?'경계 감지':'측정 실패','span')
  })
  buttons()
 }
