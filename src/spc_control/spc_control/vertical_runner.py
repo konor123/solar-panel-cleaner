@@ -70,8 +70,8 @@ try:
         CMD_M2_DIR,
         CMD_M2_EN,
         CMD_MOTORS_STOP,
-        CMD_ROLLER_START,
-        CMD_ROLLER_STOP,
+        CMD_ROLLER_LEVEL,
+        CMD_ROLLER_POWER,
         CMD_TOF1_MODE,
         CMD_TOF1_QUERY,
         CMD_TOF1_START,
@@ -100,8 +100,8 @@ except ImportError:  # pragma: no cover - flat bundle fallback
         CMD_M2_DIR,
         CMD_M2_EN,
         CMD_MOTORS_STOP,
-        CMD_ROLLER_START,
-        CMD_ROLLER_STOP,
+        CMD_ROLLER_LEVEL,
+        CMD_ROLLER_POWER,
         CMD_TOF1_MODE,
         CMD_TOF1_QUERY,
         CMD_TOF1_START,
@@ -121,6 +121,8 @@ except ImportError:  # pragma: no cover - flat bundle fallback
 
 CMD_M2_SPD = 0x54
 MIN_DRIVE_CODE = 13
+CLEANING_ROLLER_LEVEL = 10
+_ROLLER_OFF = (bytes([CMD_ROLLER_LEVEL, 0]), bytes([CMD_ROLLER_POWER, 0]))
 _FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
     (OSError, termios.error) if termios is not None else (OSError,)
 )
@@ -714,11 +716,8 @@ class AiCr02Controller:
             raise
         self._ser.reset_input_buffer()
         self._parser = AiCr02StreamParser(capture_text=True)
-        self._last_m1_dir: int | None = None
-        self._last_m1_spd: int | None = None
-        self._last_m2_dir: int | None = None
-        self._last_m2_spd: int | None = None
-        self._tracks_refresh_count = 0
+        self._roller_stop_pending = False
+        self._reset_tracks()
 
     def close(self) -> None:
         """Close serial port and release advisory bus lock."""
@@ -790,31 +789,63 @@ class AiCr02Controller:
         self._drain_into_parser(0.25)
         self._parser.text_lines.clear()
 
-    def prepare_drive(self) -> None:
-        """Ensure roller brush is stopped and brake is released."""
-        self._send(bytes([CMD_ROLLER_STOP, 0x00]))
-        self._send(bytes([CMD_ROLLER_START, 0x00]))
-        self._send(bytes([CMD_BRAKE_RELEASE]))
+    def _reset_tracks(self) -> None:
         self._last_m1_dir = None
         self._last_m1_spd = None
         self._last_m2_dir = None
         self._last_m2_spd = None
         self._tracks_refresh_count = 0
 
+    def prepare_drive(self) -> None:
+        """Keep the roller off until a forward cleaning pass starts."""
+        self._reset_tracks()
+        for payload in _ROLLER_OFF:
+            self._send(payload)
+        self._send(bytes([CMD_BRAKE_RELEASE]))
+
+    def start_roller(self) -> None:
+        """Require the MCU to acknowledge the cleaning level before continuing."""
+        if self._last_m1_dir != 1 or self._last_m2_dir != 1:
+            raise RuntimeError("roller requires forward tracks")
+        self.drain(0.0)
+        self._roller_stop_pending = True
+        self._send(bytes([CMD_ROLLER_POWER, 1]))
+        self._send(bytes([CMD_ROLLER_LEVEL, CLEANING_ROLLER_LEVEL]))
+        self._require_roller_reply(CMD_ROLLER_LEVEL, rf"PPM:\s*{CLEANING_ROLLER_LEVEL}(?!\d)")
+
+    def _require_roller_reply(self, opcode: int, pattern: str) -> None:
+        deadline = time.monotonic() + 0.10
+        value_seen = False
+        while time.monotonic() < deadline:
+            self._drain_into_parser(0.005)
+            for line in self._parser.text_lines:
+                if re.search(pattern, line):
+                    value_seen = True
+                if value_seen and f"cmd=0x{opcode:02x}" in line.lower():
+                    self._parser.text_lines.clear()
+                    return
+            self._parser.text_lines.clear()
+        raise RuntimeError(f"ROLLER_NOT_ACKNOWLEDGED:0x{opcode:02x}")
+
     def send_stop(self, disable: bool = False) -> None:
-        """Stop drive motors immediately; optionally disable outputs, engage brake, and stop roller."""
-        self._send(bytes([CMD_MOTORS_STOP]), pace_s=0.018)
+        """Stop tracks and roller on every leg, including intermediate stops."""
+        self._reset_tracks()
+        frames = [bytes([CMD_MOTORS_STOP]), *_ROLLER_OFF]
         if disable:
-            self._send(bytes([CMD_M1_EN, 0x00]))
-            self._send(bytes([CMD_M2_EN, 0x00]))
-            self._send(bytes([CMD_ROLLER_STOP, 0x00]))
-            self._send(bytes([CMD_ROLLER_START, 0x00]))
-            self._send(bytes([CMD_BRAKE_ENGAGE]))
-        self._last_m1_dir = None
-        self._last_m1_spd = None
-        self._last_m2_dir = None
-        self._last_m2_spd = None
-        self._tracks_refresh_count = 0
+            frames.extend((bytes([CMD_M1_EN, 0]), bytes([CMD_M2_EN, 0]), bytes([CMD_BRAKE_ENGAGE])))
+        # A failed write must not suppress the remaining power-off or brake commands.
+        first_error = None
+        for payload in frames:
+            try:
+                self._send(payload)
+            except Exception as exc:
+                if first_error is None:
+                    first_error = exc
+        if first_error is not None:
+            raise first_error
+        if self._roller_stop_pending:
+            self._require_roller_reply(CMD_ROLLER_POWER, r"BDC Enable:\s*0\b")
+            self._roller_stop_pending = False
 
     def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
         """Send changed (and periodic refresh) direction/speed commands and refresh both enables."""
@@ -1206,6 +1237,7 @@ class VerticalTrialRunner:
                             "acc": [round(v, 3) for v in snap.acc_mps2],
                             "acc_mono_s": snap.acc_mono_s,
                             "cmd": [m1_dir, m1_code, m2_dir, m2_code],
+                            "roller_level_cmd": 0,
                             "tof_mm": {},
                         }
                     )
@@ -1489,6 +1521,10 @@ class VerticalTrialRunner:
                             flush=True,
                         )
             finally:
+                try:
+                    self.ctrl.send_stop(disable=True)
+                except Exception as exc:  # pragma: no cover - hardware emergency fallback
+                    print(f"WARN send_stop(disable=True) failed: {exc}", flush=True)
                 if live_feed is not None:
                     self._vision_stats["feed"] = live_feed.stats()
                     live_feed.close()
@@ -1496,10 +1532,6 @@ class VerticalTrialRunner:
                     self._vision_stats["mount_angle_deg"] = dict(vision_ctrl.mount_angle_deg)
                 self._active_vision_ctrl = None
                 self._active_vision_source = None
-                try:
-                    self.ctrl.send_stop(disable=True)
-                except Exception as exc:  # pragma: no cover - hardware emergency fallback
-                    print(f"WARN send_stop(disable=True) failed: {exc}", flush=True)
                 if threading.current_thread() is threading.main_thread():
                     signal.signal(signal.SIGINT, old_int)
                     signal.signal(signal.SIGTERM, old_term)
@@ -1705,6 +1737,7 @@ class VerticalTrialRunner:
                 "acc": [round(v, 3) for v in snap.acc_mps2],
                 "acc_mono_s": snap.acc_mono_s,
                 "cmd": [m1_dir, m1_code, m2_dir, m2_code],
+                "roller_level_cmd": 0,
                 "tof_mm": tof_sample,
             }
             if is_reverse_arc:
@@ -1846,6 +1879,7 @@ class VerticalTrialRunner:
             self.downhill_scale,
             self.horizontal_scale,
         )
+        cleaning = leg.action in ("uphill", "downhill") and not leg.reverse
         sign_dir = -1 if leg.reverse else 1
         signed_target = sign_dir * target_counts
         m_dir = 0 if leg.reverse else 1
@@ -1893,7 +1927,12 @@ class VerticalTrialRunner:
         saw_clear = False
         if returning:
             self._dock_stats["extra_reverse_m"] = self.dock_exit_m
-        while True:
+        if cleaning:
+            for motor, driver in (("m1", drv1_0), ("m2", drv2_0)):
+                if driver.fault != 0:
+                    status, reason = "ABORTED", f"DRIVER_FAULT:{motor}={driver.fault}"
+                    break
+        while status == "OK":
             stop_reason = self._check_stop()
             if stop_reason:
                 status, reason = "ABORTED", stop_reason
@@ -2027,6 +2066,16 @@ class VerticalTrialRunner:
                     dock.reset_tracking()
                     continue
             self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            if cleaning and cycle == 0:
+                stop_reason = self._check_stop()
+                if stop_reason:
+                    status, reason = "ABORTED", stop_reason
+                    break
+                self.ctrl.start_roller()
+                stop_reason = self._check_stop()
+                if stop_reason:
+                    status, reason = "ABORTED", stop_reason
+                    break
 
             tof_sample: dict[str, int | None] = {}
             if leg.reverse:
@@ -2106,6 +2155,7 @@ class VerticalTrialRunner:
                 "acc": [round(v, 3) for v in snap.acc_mps2],
                 "acc_mono_s": snap.acc_mono_s,
                 "cmd": [m_dir, m1_code, m_dir, m2_code],
+                "roller_level_cmd": CLEANING_ROLLER_LEVEL if cleaning else 0,
                 "pos": [pos1, pos2],
                 "drv": {
                     "m1": [last_drv1.voltage_v, last_drv1.current_ma, last_drv1.speed_erpm, last_drv1.fault],
@@ -2351,6 +2401,7 @@ class MockAiCr02Controller:
         self.m2_dir = 1
         self.m2_code = 0
         self.enabled = False
+        self.roller_level = 0
         self.stopped_cleanly = False
         self.tof_values = {"tof1": 600, "tof2": 80, "tof3": 120, "tof4": 98}
         self.enable_tof_calls: list[tuple[int, tuple[str, ...]]] = []
@@ -2370,8 +2421,15 @@ class MockAiCr02Controller:
 
     def prepare_drive(self) -> None:
         self.enabled = False
+        self.roller_level = 0
+
+    def start_roller(self) -> None:
+        if not self.enabled or self.m1_dir != 1 or self.m2_dir != 1 or min(self.m1_code, self.m2_code) <= 0:
+            raise RuntimeError("roller requires forward tracks")
+        self.roller_level = CLEANING_ROLLER_LEVEL
 
     def send_stop(self, disable: bool = False) -> None:
+        self.roller_level = 0
         self.m1_code = 0
         self.m2_code = 0
         if disable:

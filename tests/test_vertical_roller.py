@@ -1,0 +1,167 @@
+import json
+from types import SimpleNamespace
+
+import pytest
+
+from spc_control import vertical_runner as vr
+
+
+class RollerSerial:
+    def __init__(self):
+        self.writes = []
+        self.rx = bytearray()
+        self.reply = b"PPM: 10\xb5\xb5 (CCR=16)\r\nRX flag, len=2, cmd=0x65\r\n"
+        self.off_reply = b"BDC Enable: 0\r\nRX flag, len=2, cmd=0x64\r\n"
+        self.fail_payload = None
+
+    def write(self, frame):
+        self.writes.append(frame)
+        payload = frame[3:-3]
+        if payload == self.fail_payload:
+            raise OSError("write failed")
+        if payload == b"\x65\x0a":
+            self.rx.extend(self.reply)
+        elif payload == b"\x64\x00":
+            self.rx.extend(self.off_reply)
+        return len(frame)
+
+    def reset_input_buffer(self):
+        self.rx.clear()
+
+    @property
+    def in_waiting(self):
+        return len(self.rx)
+
+    def read(self, n):
+        chunk = bytes(self.rx[:n])
+        del self.rx[:n]
+        return chunk
+
+    def flush(self):
+        pass
+
+
+@pytest.fixture
+def serial_controller(monkeypatch):
+    wire = RollerSerial()
+    monkeypatch.setattr(vr, "serial", SimpleNamespace(Serial=lambda *a, **kw: wire))
+    monkeypatch.setattr(vr.time, "sleep", lambda dt: None)
+    ctrl = vr.AiCr02Controller(lock_path=None)
+    ctrl.prepare_drive()
+    return ctrl, wire
+
+
+def test_roller_frames_and_intermediate_stop(serial_controller):
+    ctrl, wire = serial_controller
+    off = [bytes.fromhex(s) for s in ("a5 5a 02 65 00 fb 50 3c", "a5 5a 02 64 00 fa c0 3c")]
+    assert wire.writes[:2] == off
+    for dirs in (None, (0, 0), (0, 1), (1, 0)):
+        if dirs:
+            ctrl.set_tracks(dirs[0], 13, dirs[1], 13)
+        with pytest.raises(RuntimeError, match="forward"):
+            ctrl.start_roller()
+    ctrl.set_tracks(1, 13, 1, 14)
+    ctrl.start_roller()
+    assert wire.writes[-2:] == [
+        bytes.fromhex("a5 5a 02 64 01 3b 00 3c"),
+        bytes.fromhex("a5 5a 02 65 0a 7b 57 3c"),
+    ]
+    ctrl.send_stop()
+    assert wire.writes[-3:] == [bytes.fromhex("a5 5a 01 61 c1 c8 3c"), *off]
+    with pytest.raises(RuntimeError, match="forward"):
+        ctrl.start_roller()
+
+
+@pytest.mark.parametrize("reply", [b"", b"PPM: 11\ncmd=0x65\n", b"PPM: 10\ncmd=0x64\n"])
+def test_roller_rejects_missing_wrong_or_stale_reply(serial_controller, reply):
+    ctrl, wire = serial_controller
+    ctrl.set_tracks(1, 13, 1, 13)
+    wire.rx.extend(wire.reply)
+    wire.reply = reply
+    with pytest.raises(RuntimeError, match="ROLLER_NOT_ACKNOWLEDGED:0x65"):
+        ctrl.start_roller()
+    wire.off_reply = b""
+    with pytest.raises(RuntimeError, match="ROLLER_NOT_ACKNOWLEDGED:0x64"):
+        ctrl.send_stop()
+
+
+def test_failed_level_write_does_not_skip_power_cut_or_brake(serial_controller):
+    ctrl, wire = serial_controller
+    wire.fail_payload = b"\x65\x00"
+    with pytest.raises(OSError, match="write failed"):
+        ctrl.send_stop(disable=True)
+    assert [f[3:-3].hex() for f in wire.writes[-6:]] == ["61", "6500", "6400", "5200", "5500", "ff"]
+
+
+def make_runner(tmp_path, controller):
+    now = [0.0]
+
+    def tick(dt=.05):
+        now[0] += dt
+        return now[0]
+
+    return vr.VerticalTrialRunner(
+        controller, controller.imu, out_dir=tmp_path, stop_file=tmp_path / "stop",
+        clock_fn=tick, sleep_fn=tick, settle_s=.05,
+    )
+
+
+def test_roller_starts_once_per_forward_cleaning_lane(tmp_path):
+    class Trace(vr.MockAiCr02Controller):
+        starts = 0
+
+        def start_roller(self):
+            assert self.roller_level == 0
+            super().start_roller()
+            self.starts += 1
+
+        def send_stop(self, disable=False):
+            levels.append(self.roller_level)
+            super().send_stop(disable)
+            assert self.roller_level == 0
+
+    levels = []
+    ctrl = Trace(vr.MockImuReader())
+    summary = make_runner(tmp_path, ctrl).run()
+    assert summary["status"] == "COMPLETED"
+    assert ctrl.starts == 6
+    assert levels == [10 if leg["action"] in ("uphill", "downhill") else 0 for leg in summary["legs"]] + [0]
+    with open(summary["files"]["jsonl"], encoding="utf-8") as f:
+        for sample in map(json.loads, f):
+            assert sample["roller_level_cmd"] == (10 if sample["action"] in ("uphill", "downhill") else 0)
+
+
+@pytest.mark.parametrize("failure", ["stop", "exception", "edge"])
+def test_cleaning_interruption_stops_roller_before_any_other_motion(tmp_path, failure):
+    class Interrupted(vr.MockAiCr02Controller):
+        started = False
+
+        def start_roller(self):
+            super().start_roller()
+            self.started = True
+            if failure == "exception":
+                raise RuntimeError("lost reply")
+            if failure == "stop":
+                (tmp_path / "stop").touch()
+            if failure == "edge":
+                self.tof_values["tof4"] = 500
+
+        def send_stop(self, disable=False):
+            if self.roller_level:
+                assert self.roller_level == 10
+                stopped.append(True)
+            super().send_stop(disable)
+
+    stopped = []
+    ctrl = Interrupted(vr.MockImuReader(), counts_per_step=50_000)
+    runner = make_runner(tmp_path, ctrl)
+    runner._build_route = lambda: [vr.Leg("uphill", 0., 2., 180)]
+    if failure == "exception":
+        with pytest.raises(RuntimeError, match="lost reply"):
+            runner.run()
+    else:
+        result = runner.run()
+        assert result["status"] == "ABORTED"
+        assert result["abort_reason"].startswith("TOF_EDGE" if failure == "edge" else "STOP_FILE")
+    assert ctrl.started and stopped == [True]
+    assert ctrl.roller_level == 0 and ctrl.stopped_cleanly
