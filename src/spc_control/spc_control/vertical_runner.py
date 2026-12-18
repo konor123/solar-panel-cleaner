@@ -19,6 +19,11 @@ from pathlib import Path
 from typing import Any, Callable, Sequence
 
 try:
+    import fcntl  # type: ignore
+except ImportError:  # pragma: no cover - optional on non-POSIX hosts
+    fcntl = None  # type: ignore
+
+try:
     import serial  # type: ignore
 except ImportError:  # pragma: no cover - optional on non-hardware hosts
     serial = None  # type: ignore
@@ -46,9 +51,17 @@ try:
         CMD_MOTORS_STOP,
         CMD_ROLLER_START,
         CMD_ROLLER_STOP,
+        CMD_TOF1_MODE,
+        CMD_TOF1_START,
+        CMD_TOF2_MODE,
         CMD_TOF2_QUERY,
+        CMD_TOF2_START,
+        CMD_TOF3_MODE,
         CMD_TOF3_QUERY,
+        CMD_TOF3_START,
+        CMD_TOF4_MODE,
         CMD_TOF4_QUERY,
+        CMD_TOF4_START,
         AiCr02StreamParser,
         decode_tof_distance_mm,
         encode_frame,
@@ -67,9 +80,17 @@ except ImportError:  # pragma: no cover - flat bundle fallback
         CMD_MOTORS_STOP,
         CMD_ROLLER_START,
         CMD_ROLLER_STOP,
+        CMD_TOF1_MODE,
+        CMD_TOF1_START,
+        CMD_TOF2_MODE,
         CMD_TOF2_QUERY,
+        CMD_TOF2_START,
+        CMD_TOF3_MODE,
         CMD_TOF3_QUERY,
+        CMD_TOF3_START,
+        CMD_TOF4_MODE,
         CMD_TOF4_QUERY,
+        CMD_TOF4_START,
         AiCr02StreamParser,
         decode_tof_distance_mm,
         encode_frame,
@@ -77,6 +98,7 @@ except ImportError:  # pragma: no cover - flat bundle fallback
 
 CMD_M2_SPD = 0x54
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
+DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
 
 _RE_POS = re.compile(r"Pos=(-?\d+)")
@@ -90,6 +112,12 @@ _TOF_CMDS = {
     "tof2": CMD_TOF2_QUERY,
     "tof3": CMD_TOF3_QUERY,
     "tof4": CMD_TOF4_QUERY,
+}
+_TOF_ENABLE_CMDS = {
+    "tof2": (CMD_TOF2_MODE, CMD_TOF2_START),
+    "tof3": (CMD_TOF3_MODE, CMD_TOF3_START),
+    "tof4": (CMD_TOF4_MODE, CMD_TOF4_START),
+    "tof1": (CMD_TOF1_MODE, CMD_TOF1_START),
 }
 
 
@@ -511,10 +539,42 @@ class Imu760Reader:
 class AiCr02Controller:
     """Direct /dev/ttyS5 serial controller using AI_CR02_v1.0 binary framing."""
 
-    def __init__(self, port: str = "/dev/ttyS5", baud: int = 115200) -> None:
+    def __init__(
+        self,
+        port: str = "/dev/ttyS5",
+        baud: int = 115200,
+        *,
+        lock_path: Path | None = DEFAULT_SERIAL_LOCK_PATH,
+        lock_timeout_s: float = 3.0,
+    ) -> None:
         if serial is None:
             raise RuntimeError("pyserial is required for hardware AI-CR02")
-        self._ser = serial.Serial(port, baud, timeout=0.04)
+        self._lock_fd: int | None = None
+        if lock_path is not None and fcntl is not None:
+            lock_path.parent.mkdir(parents=True, exist_ok=True)
+            fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+            deadline = time.monotonic() + max(0.0, lock_timeout_s)
+            while True:
+                try:
+                    fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                    break
+                except BlockingIOError:
+                    if time.monotonic() >= deadline:
+                        os.close(fd)
+                        raise RuntimeError(f"timed out waiting for serial lock {lock_path}")
+                    time.sleep(0.05)
+            self._lock_fd = fd
+        try:
+            self._ser = serial.Serial(port, baud, timeout=0.04)
+        except Exception:
+            if self._lock_fd is not None and fcntl is not None:
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+                os.close(self._lock_fd)
+                self._lock_fd = None
+            raise
         self._ser.reset_input_buffer()
         self._parser = AiCr02StreamParser(capture_text=True)
         self._last_m1_dir: int | None = None
@@ -523,13 +583,24 @@ class AiCr02Controller:
         self._last_m2_spd: int | None = None
 
     def close(self) -> None:
-        """Close serial port."""
+        """Close serial port and release advisory bus lock."""
         if self._ser is not None:
             try:
                 self._ser.close()
             except Exception:
                 pass
             self._ser = None
+        if self._lock_fd is not None:
+            if fcntl is not None:
+                try:
+                    fcntl.flock(self._lock_fd, fcntl.LOCK_UN)
+                except OSError:
+                    pass
+            try:
+                os.close(self._lock_fd)
+            except OSError:
+                pass
+            self._lock_fd = None
 
     def _send(self, payload: bytes, pace_s: float = 0.018) -> None:
         self._ser.write(encode_frame(payload))
@@ -548,6 +619,22 @@ class AiCr02Controller:
             if time.monotonic() >= deadline:
                 break
         return frames
+
+    def enable_tofs(
+        self,
+        mode: int = 0,
+        channels: Sequence[str] = ("tof2", "tof3", "tof4", "tof1"),
+    ) -> None:
+        """Configure ToF mode and start continuous ranging without stopping sensors."""
+        for ch in channels:
+            pair = _TOF_ENABLE_CMDS.get(ch)
+            if pair is None:
+                raise ValueError(f"unknown ToF channel: {ch}")
+            mode_cmd, start_cmd = pair
+            self._send(bytes([mode_cmd, mode & 0xFF]), pace_s=0.05)
+            self._send(bytes([start_cmd]), pace_s=0.05)
+        self._drain_into_parser(0.25)
+        self._parser.text_lines.clear()
 
     def prepare_drive(self) -> None:
         """Ensure roller brush is stopped and brake is released."""
@@ -745,6 +832,12 @@ class VerticalTrialRunner:
                 raise RuntimeError(f"{name} low voltage: V={drv.voltage_v}V")
 
         tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in ("tof2", "tof3", "tof4")}
+        tof_reinitialized = False
+        if any(val is None or val == 0xFFFF for val in tofs.values()) and hasattr(self.ctrl, "enable_tofs"):
+            self.ctrl.enable_tofs(mode=0)
+            self._sleep(0.3)
+            tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in ("tof2", "tof3", "tof4")}
+            tof_reinitialized = True
         return {
             "imu": {
                 "samples_0p6s": imu_n,
@@ -756,6 +849,7 @@ class VerticalTrialRunner:
             "drv1": asdict(drv1),
             "drv2": asdict(drv2),
             "tof_mm": tofs,
+            "tof_reinitialized": tof_reinitialized,
         }
 
     def _build_route(self) -> list[Leg]:
@@ -1451,9 +1545,17 @@ class MockAiCr02Controller:
         self.enabled = False
         self.stopped_cleanly = False
         self.tof_values = {"tof2": 80, "tof3": 120, "tof4": 98}
+        self.enable_tof_calls: list[tuple[int, tuple[str, ...]]] = []
 
     def close(self) -> None:
         return
+
+    def enable_tofs(
+        self,
+        mode: int = 0,
+        channels: Sequence[str] = ("tof2", "tof3", "tof4", "tof1"),
+    ) -> None:
+        self.enable_tof_calls.append((mode, tuple(channels)))
 
     def prepare_drive(self) -> None:
         self.enabled = False

@@ -3,7 +3,7 @@ import http.client
 import json
 import threading
 import time
-from http.server import BaseHTTPRequestHandler, HTTPServer
+from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
@@ -232,6 +232,109 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
 
         code, rst = _http_json(port, "POST", "/api/v1/safety/reset", {})
         assert code == 200 and rst["ok"] is True
+    finally:
+        api.shutdown()
+        api.server_close()
+        upstream.shutdown()
+        upstream.server_close()
+
+
+def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
+    events: list[str] = []
+    running = {"flag": False}
+
+    class FakeTofKeeper:
+        def __init__(self) -> None:
+            self.paused = False
+
+        def pause_and_wait(self, timeout_s: float = 3.0) -> None:
+            self.paused = True
+            events.append("pause")
+
+        def resume(self) -> None:
+            self.paused = False
+            events.append("resume")
+
+        def snapshot(self):
+            return {"2": 72, "3": 126, "4": 85}, {"2": 0.4, "3": 0.4, "4": 0.4}
+
+    class UpstreamHandler(BaseHTTPRequestHandler):
+        def log_message(self, *_args: Any) -> None:
+            return
+
+        def do_GET(self) -> None:
+            data = b'{"ok":true}'
+            self.send_response(200)
+            self.send_header("Content-Type", "application/json")
+            self.send_header("Content-Length", str(len(data)))
+            self.end_headers()
+            self.wfile.write(data)
+
+    upstream = ThreadingHTTPServer(("127.0.0.1", 0), UpstreamHandler)
+    up_port = upstream.server_address[1]
+    threading.Thread(target=upstream.serve_forever, daemon=True).start()
+
+    keeper = FakeTofKeeper()
+    job_runs: dict[str, Path] = {}
+
+    def launcher(job_id: str, plan, run_dir: Path, log_path: Path) -> None:
+        events.append("launch")
+        running["flag"] = True
+        job_runs["dir"] = run_dir
+        (run_dir / "vertical_20261218T000000Z.jsonl").write_text(
+            json.dumps({"leg_idx": 0, "yaw_deg": 0.0, "target_yaw_deg": 0.0, "fwd_counts": [0, 0, 0], "target_counts": 4500000, "tof_mm": {"tof4": 99}}) + "\n",
+            encoding="utf-8",
+        )
+
+    controller = VerticalApiController(
+        board_id="aio3576q-test",
+        runs_dir=tmp_path / "runs",
+        stop_file=tmp_path / "stop_flag",
+        launcher=launcher,
+        is_unit_active=lambda: running["flag"],
+        stopper=lambda: running.__setitem__("flag", False),
+        tof_keeper=keeper,
+    )
+    api = ThreadingHTTPServer(("127.0.0.1", 0), make_handler(controller, f"http://127.0.0.1:{up_port}"))
+    port = api.server_address[1]
+    threading.Thread(target=api.serve_forever, daemon=True).start()
+
+    try:
+        # 1. Idle status exposes live always-on ToF values & ages
+        code, st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/status")
+        assert code == 200
+        assert st["tof"]["distances_mm"] == {"2": 72, "3": 126, "4": 85}
+        assert st["tof"]["channel_ages_sec"] == {"2": 0.4, "3": 0.4, "4": 0.4}
+
+        # 2. coverage-start pauses keeper BEFORE launching job
+        code, pl = _http_json(port, "POST", "/api/v1/multisensor/area-coverage-v63r2/coverage-plan", {"length_m": 2.0, "width_m": 3.0})
+        assert code == 200
+        code, st_res = _http_json(
+            port,
+            "POST",
+            "/api/v1/multisensor/area-coverage-v63r2/coverage-start",
+            {"plan_id": pl["plan"]["plan_id"], "request_id": "11111111222222223333333344444444"},
+        )
+        assert code == 200
+        assert events[-2:] == ["pause", "launch"]
+        assert keeper.paused is True
+
+        # 3. While job aborts with summary JSON, idle status resumes keeper & reset clears STOPPED_FAULT
+        running["flag"] = False
+        (job_runs["dir"] / "vertical_20261218T000000Z_summary.json").write_text(
+            json.dumps({"status": "ABORTED", "abort_reason": "NO_ENCODER_MOTION:m1=0,m2=0"}),
+            encoding="utf-8",
+        )
+        code, aborted_st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/status")
+        assert code == 200
+        assert aborted_st["square_job"]["state"] == "STOPPED_FAULT"
+        assert keeper.paused is False
+        assert aborted_st["tof"]["distances_mm"] == {"2": 72, "3": 126, "4": 85}
+
+        code, rst = _http_json(port, "POST", "/api/v1/safety/reset", {})
+        assert code == 200 and rst["ok"] is True
+        code, cleared = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/status")
+        assert code == 200 and cleared["square_job"]["state"] == "STOPPED"
     finally:
         api.shutdown()
         api.server_close()

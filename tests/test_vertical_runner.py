@@ -337,3 +337,44 @@ def test_turn_stall_recovery_and_downhill_final_step(tmp_path):
     assert any(c[1] == 12 for c in turn_cmds)
     assert any(c[1] == 13 for c in turn_cmds)
     assert any(c[1] == 12 and c[3] == 12 for c in downhill_cmds)
+
+
+def test_preflight_reinitializes_tofs_only_when_unavailable(tmp_path):
+    imu = MockImuReader()
+    ctrl_ok = MockAiCr02Controller(imu)
+    t = [0.0]
+    runner_ok = VerticalTrialRunner(
+        ctrl_ok,
+        imu,
+        out_dir=tmp_path,
+        sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+        clock_fn=lambda: (t.__setitem__(0, t[0] + 0.05) or t[0]),
+        settle_s=0.01,
+    )
+    pre_ok = runner_ok.preflight()
+    assert pre_ok["tof_reinitialized"] is False
+    assert ctrl_ok.enable_tof_calls == []
+    assert pre_ok["tof_mm"] == {"tof2": 80, "tof3": 120, "tof4": 98}
+
+    class RecoveringTofController(MockAiCr02Controller):
+        def __init__(self, imu_ref):
+            super().__init__(imu_ref)
+            self.tof_values = {"tof2": 65535, "tof3": 65535, "tof4": 65535}
+
+        def enable_tofs(self, mode=0, channels=("tof2", "tof3", "tof4", "tof1")):
+            super().enable_tofs(mode=mode, channels=channels)
+            self.tof_values = {"tof2": 72, "tof3": 126, "tof4": 85}
+
+    ctrl_rec = RecoveringTofController(imu)
+    runner_rec = VerticalTrialRunner(
+        ctrl_rec,
+        imu,
+        out_dir=tmp_path,
+        sleep_fn=lambda dt: t.__setitem__(0, t[0] + dt),
+        clock_fn=lambda: (t.__setitem__(0, t[0] + 0.05) or t[0]),
+        settle_s=0.01,
+    )
+    pre_rec = runner_rec.preflight()
+    assert pre_rec["tof_reinitialized"] is True
+    assert ctrl_rec.enable_tof_calls == [(0, ("tof2", "tof3", "tof4", "tof1"))]
+    assert pre_rec["tof_mm"] == {"tof2": 72, "tof3": 126, "tof4": 85}

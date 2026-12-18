@@ -25,6 +25,7 @@ OBSERVED_FRAMES = [
     ("A5 5A 02 51 0E 6C 54 3C", bytes.fromhex("51 0E")),
     ("A5 5A 02 53 01 2D 30 3C", bytes.fromhex("53 01")),
     ("A5 5A 02 65 00 FB 50 3C", bytes.fromhex("65 00")),
+    ("A5 5A 02 20 00 C9 C0 3C", bytes.fromhex("20 00")),
 ]
 
 

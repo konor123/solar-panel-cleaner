@@ -8,6 +8,7 @@ import hashlib
 import http.client
 import json
 import math
+import os
 import subprocess
 import sys
 import threading
@@ -20,11 +21,17 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any, Callable, Sequence
 
+try:
+    import fcntl  # type: ignore
+except ImportError:  # pragma: no cover - optional on non-POSIX hosts
+    fcntl = None  # type: ignore
+
 _HERE = Path(__file__).resolve()
 if str(_HERE.parent.parent) not in sys.path:
     sys.path.insert(0, str(_HERE.parent.parent))
 
 from spc_control.vertical_route import Leg, compute_even_lane_count, vertical_route
+from spc_control.vertical_runner import AiCr02Controller, DEFAULT_SERIAL_LOCK_PATH
 
 DEFAULT_RUNNER_PATH = Path("/userdata/solar_panel_cleaner_ws/trial_routes/vertical_runner.py")
 DEFAULT_RUNS_DIR = Path("/userdata/solar_panel_cleaner_ws/trial_routes/runs")
@@ -260,6 +267,150 @@ def _systemd_unit_stopper(unit_name: str) -> None:
     subprocess.run(["systemctl", "stop", f"{unit_name}.service"], check=False)
 
 
+class SerialTofKeeper:
+    """Keep AI-CR02 ToF sensors powered/ranging and sample them while idle."""
+
+    def __init__(
+        self,
+        serial_port: str = "/dev/ttyS5",
+        baud: int = 115200,
+        poll_interval_s: float = 2.0,
+        tof_mode: int = 0,
+        lock_path: Path | None = DEFAULT_SERIAL_LOCK_PATH,
+        clock: Callable[[], float] | None = None,
+    ) -> None:
+        self.serial_port = serial_port
+        self.baud = baud
+        self.poll_interval_s = max(0.5, float(poll_interval_s))
+        self.tof_mode = int(tof_mode)
+        self.lock_path = lock_path
+        self._clock = clock or time.monotonic
+        self._distances: dict[str, int | None] = {"2": None, "3": None, "4": None}
+        self._updated_at: dict[str, float | None] = {"2": None, "3": None, "4": None}
+        self._enabled_count = 0
+        self._paused = False
+        self._state_lock = threading.Lock()
+        self._io_lock = threading.Lock()
+        self._stop = threading.Event()
+        self._thread: threading.Thread | None = None
+
+    def start(self) -> None:
+        """Start the background ToF keep-alive thread."""
+        if self._thread is not None and self._thread.is_alive():
+            return
+        self._stop.clear()
+        self._thread = threading.Thread(target=self._run, name="spc-tof-keeper", daemon=True)
+        self._thread.start()
+
+    def stop(self) -> None:
+        """Stop the background ToF keep-alive thread cleanly."""
+        self._stop.set()
+        if self._thread is not None and self._thread.is_alive():
+            self._thread.join(timeout=3.0)
+
+    def pause_and_wait(self, timeout_s: float = 3.0) -> None:
+        """Pause background ToF polling and wait until /dev/ttyS5 is released."""
+        with self._state_lock:
+            self._paused = True
+        acquired = self._io_lock.acquire(timeout=max(0.0, timeout_s))
+        if acquired:
+            self._io_lock.release()
+
+    def resume(self) -> None:
+        """Allow background ToF polling to resume while idle."""
+        with self._state_lock:
+            self._paused = False
+
+    def snapshot(self) -> tuple[dict[str, int | None], dict[str, float | None]]:
+        """Return latest idle ToF distances (mm) and channel ages (seconds)."""
+        now = self._clock()
+        with self._state_lock:
+            distances = dict(self._distances)
+            ages = {
+                key: (
+                    round(max(0.0, now - ts), 2)
+                    if (distances[key] is not None and ts is not None)
+                    else None
+                )
+                for key, ts in self._updated_at.items()
+            }
+        return distances, ages
+
+    def _acquire_flock(self, wait_s: float) -> tuple[bool, int | None]:
+        if fcntl is None or self.lock_path is None:
+            return True, None
+        self.lock_path.parent.mkdir(parents=True, exist_ok=True)
+        fd = os.open(str(self.lock_path), os.O_CREAT | os.O_RDWR, 0o666)
+        deadline = time.monotonic() + max(0.0, wait_s)
+        while True:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
+                return True, fd
+            except BlockingIOError:
+                if time.monotonic() >= deadline or self._stop.is_set():
+                    os.close(fd)
+                    return False, None
+                self._stop.wait(0.05)
+
+    @staticmethod
+    def _release_flock(fd: int | None) -> None:
+        if fd is None:
+            return
+        if fcntl is not None:
+            try:
+                fcntl.flock(fd, fcntl.LOCK_UN)
+            except OSError:
+                pass
+        try:
+            os.close(fd)
+        except OSError:
+            pass
+
+    def _probe_once(self, *, force_enable: bool) -> None:
+        with self._io_lock:
+            with self._state_lock:
+                if self._paused or self._stop.is_set():
+                    return
+            acquired, lock_fd = self._acquire_flock(2.0 if force_enable else 0.0)
+            if not acquired:
+                return
+            ctrl: AiCr02Controller | None = None
+            try:
+                ctrl = AiCr02Controller(port=self.serial_port, baud=self.baud, lock_path=None)
+                if force_enable:
+                    ctrl.enable_tofs(mode=self.tof_mode)
+                    self._stop.wait(0.25)
+                    with self._state_lock:
+                        self._enabled_count += 1
+                raw = {ch: ctrl.query_tof(ch, timeout_s=0.4) for ch in ("tof2", "tof3", "tof4")}
+                if not force_enable and any(val is None or val == 0xFFFF for val in raw.values()):
+                    ctrl.enable_tofs(mode=self.tof_mode)
+                    self._stop.wait(0.25)
+                    with self._state_lock:
+                        self._enabled_count += 1
+                    raw = {ch: ctrl.query_tof(ch, timeout_s=0.4) for ch in ("tof2", "tof3", "tof4")}
+                now = self._clock()
+                with self._state_lock:
+                    for name, key in (("tof2", "2"), ("tof3", "3"), ("tof4", "4")):
+                        val = raw.get(name)
+                        if isinstance(val, int) and val != 0xFFFF:
+                            self._distances[key] = val
+                            self._updated_at[key] = now
+                        else:
+                            self._distances[key] = None
+            except Exception:
+                pass
+            finally:
+                if ctrl is not None:
+                    ctrl.close()
+                self._release_flock(lock_fd)
+
+    def _run(self) -> None:
+        self._probe_once(force_enable=True)
+        while not self._stop.wait(self.poll_interval_s):
+            self._probe_once(force_enable=False)
+
+
 class VerticalApiController:
     """Thread-safe coordinator bridging HTTP endpoints with vertical_runner."""
 
@@ -276,6 +427,7 @@ class VerticalApiController:
         is_unit_active: Callable[[], bool] | None = None,
         stopper: Callable[[], None] | None = None,
         clock: Callable[[], float] | None = None,
+        tof_keeper: Any | None = None,
     ) -> None:
         self.board_id = resolve_board_id(board_id)
         self.runner_path = runner_path
@@ -284,6 +436,7 @@ class VerticalApiController:
         self.unit_name = unit_name
         self.defaults = defaults or VerticalDefaults()
         self._clock = clock or time.monotonic
+        self._tof_keeper = tof_keeper
         self._lock = threading.RLock()
         self._plans: dict[str, StoredPlan] = {}
         self._receipts: dict[str, str] = {}
@@ -451,9 +604,13 @@ class VerticalApiController:
             if self.stop_file.exists():
                 self.stop_file.unlink()
 
+            if self._tof_keeper is not None:
+                self._tof_keeper.pause_and_wait(timeout_s=3.0)
             try:
                 self._launcher(job_id, plan, run_dir, log_path)
             except Exception as exc:
+                if self._tof_keeper is not None:
+                    self._tof_keeper.resume()
                 return 500, {"ok": False, "start_rejected": True, "error": f"LAUNCH_FAILED:{exc}"}
 
             self._receipts[request_id] = job_id
@@ -519,7 +676,7 @@ class VerticalApiController:
             self._estop_latched = False
             if self.stop_file.exists():
                 self.stop_file.unlink()
-            if self._current_job is not None and self._current_job.finished_state == "STOPPED_FAULT":
+            if self._current_job is not None and not self._is_active_locked():
                 self._current_job.finished_state = "STOPPED"
                 self._current_job.finished_error = None
         return 200, {"ok": True, "reset": True}
@@ -554,6 +711,11 @@ class VerticalApiController:
         d = self.defaults
         job = self._current_job
         if job is None:
+            tof: dict[str, int | None] = {"2": None, "3": None, "4": None}
+            tof_ages: dict[str, float | None] = {"2": None, "3": None, "4": None}
+            if self._tof_keeper is not None:
+                self._tof_keeper.resume()
+                tof, tof_ages = self._tof_keeper.snapshot()
             return {
                 "active": False,
                 "state": "STOPPED_FAULT" if self._estop_latched else "IDLE",
@@ -569,7 +731,8 @@ class VerticalApiController:
                 "returning": False,
                 "return_stage": None,
                 "pos": {"x_m": 0.0, "y_m": 0.0, "yaw_deg": 180.0, "leg_idx": None, "leg_count": None},
-                "tof": {"2": None, "3": None, "4": None},
+                "tof": tof,
+                "tof_ages": tof_ages,
                 "outcome": None,
                 "coverage_status": None,
                 "points": [],
@@ -740,6 +903,12 @@ class VerticalApiController:
                 job.finished_state = state
                 job.finished_error = error
 
+        if not active and self._tof_keeper is not None:
+            self._tof_keeper.resume()
+            tof, tof_ages = self._tof_keeper.snapshot()
+        else:
+            tof_ages = {k: (0.2 if tof[k] is not None else None) for k in ("2", "3", "4")}
+
         return {
             "active": active,
             "state": state,
@@ -762,6 +931,7 @@ class VerticalApiController:
                 "leg_count": len(plan.route),
             },
             "tof": tof,
+            "tof_ages": tof_ages,
             "outcome": outcome,
             "coverage_status": coverage_status,
             "points": trace_points,
@@ -774,7 +944,7 @@ class VerticalApiController:
             snap = self._inspect_job_locked()
             plan = snap["plan"]
             tof = snap["tof"]
-            ages = {k: (0.2 if tof[k] is not None else None) for k in ("2", "3", "4")}
+            ages = snap.get("tof_ages") or {k: (0.2 if tof[k] is not None else None) for k in ("2", "3", "4")}
             front_edge = "EDGE" if snap["error"] and "TOF_EDGE" in str(snap["error"]) else "OK"
 
             coverage_plan_doc: dict[str, Any] = {}
@@ -1152,17 +1322,30 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--runs-dir", type=Path, default=DEFAULT_RUNS_DIR)
     parser.add_argument("--stop-file", type=Path, default=DEFAULT_STOP_FILE)
     parser.add_argument("--unit-name", default=DEFAULT_UNIT_NAME)
+    parser.add_argument("--serial-port", default="/dev/ttyS5")
+    parser.add_argument("--tof-poll-sec", type=float, default=2.0)
+    parser.add_argument("--tof-mode", type=int, default=0)
+    parser.add_argument("--no-tof-keeper", action="store_true")
     return parser
 
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    tof_keeper: SerialTofKeeper | None = None
+    if not args.no_tof_keeper:
+        tof_keeper = SerialTofKeeper(
+            serial_port=args.serial_port,
+            poll_interval_s=args.tof_poll_sec,
+            tof_mode=args.tof_mode,
+        )
+        tof_keeper.start()
     controller = VerticalApiController(
         board_id=args.board_id,
         runner_path=args.runner_path,
         runs_dir=args.runs_dir,
         stop_file=args.stop_file,
         unit_name=args.unit_name,
+        tof_keeper=tof_keeper,
     )
     server = ThreadingHTTPServer((args.host, args.port), make_handler(controller, args.upstream))
     print(
@@ -1174,6 +1357,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     except KeyboardInterrupt:
         pass
     finally:
+        if tof_keeper is not None:
+            tof_keeper.stop()
         server.server_close()
     return 0
 
