@@ -14,6 +14,7 @@ import struct
 import sys
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import asdict, dataclass
 from datetime import datetime, timezone
 from pathlib import Path
@@ -41,6 +42,7 @@ for _candidate in (_HERE.parent.parent, _HERE.parents[2] / "spc_hw_bridge" if le
         if _cand_str not in sys.path:
             sys.path.insert(0, _cand_str)
 
+from spc_control.run_video import RunVideo
 from spc_control.vertical_route import Leg, vertical_route
 
 try:
@@ -979,7 +981,7 @@ class VerticalTrialRunner:
             return f"IMU_TIMEOUT:{snap.age_s:.2f}s"
         return None
 
-    def run(self) -> dict[str, Any]:
+    def run(self, *, record_video: bool = False) -> dict[str, Any]:
         """Execute pre-flight and the configured vertical route with continuous logging."""
         run_id = datetime.now(timezone.utc).strftime("%Y%m%dT%H%M%SZ")
         self.out_dir.mkdir(parents=True, exist_ok=True)
@@ -1006,10 +1008,12 @@ class VerticalTrialRunner:
         reverse_arc_dx_m = 0.0
         prev_xy = (0.0, 0.0)
         run_t0 = self._clock()
+        video = RunVideo(self.out_dir, run_id, time.time()) if record_video else None
 
         with (
             open(jsonl_path, "w", encoding="utf-8", buffering=1) as jf,
             open(csv_path, "w", encoding="utf-8", newline="") as cf,
+            video if video is not None else nullcontext(),
         ):
             fieldnames = [
                 "leg_idx",
@@ -1043,8 +1047,12 @@ class VerticalTrialRunner:
             cf.flush()
 
             try:
-                self.ctrl.prepare_drive()
-                for idx, leg in enumerate(route):
+                initial_stop = self._check_stop()
+                if initial_stop:
+                    overall_status, abort_reason = "ABORTED", initial_stop
+                else:
+                    self.ctrl.prepare_drive()
+                for idx, leg in enumerate(route if not initial_stop else ()):
                     target_yaw_imu = wrap_deg(leg.yaw_deg - 180.0)
                     if leg.turn_deg != 0:
                         row, status, reason, arc_dx_m = self._execute_turn_leg(
@@ -1118,6 +1126,8 @@ class VerticalTrialRunner:
                 "summary_json": str(summary_path),
             },
         }
+        if video is not None:
+            summary["cameras"] = video.results
         summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return summary
 
@@ -1912,7 +1922,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             info = runner.preflight()
             print(json.dumps(info, indent=2), flush=True)
             return 0
-        summary = runner.run()
+        summary = runner.run(record_video=not args.dry_run)
         print(
             f"SUMMARY status={summary['status']} reason={summary['abort_reason']} "
             f"legs={summary['legs_completed']}/{summary['legs_total']} "

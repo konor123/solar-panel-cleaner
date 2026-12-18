@@ -764,3 +764,31 @@ def test_x_1p2_pct_default_and_exit_dock_bonus_preserved(tmp_path):
     assert all(0.94 <= sr <= 1.02 for sr in shift_ratios)
     assert 0.97 <= rev_ratio <= 1.01
     assert exit_ratio < min(shift_ratios) - 0.015
+
+
+def test_stop_during_camera_start_finalizes_recording_before_summary(tmp_path, monkeypatch):
+    imu = MockImuReader()
+    ctrl = MockAiCr02Controller(imu)
+    stop_file = tmp_path / "stop"
+
+    class Camera:
+        def __init__(self, directory, run_id, epoch):
+            assert directory == tmp_path
+            self.results = {}
+
+        def __enter__(self):
+            stop_file.touch()
+            return self
+
+        def __exit__(self, *_):
+            assert ctrl.stopped_cleanly
+            self.results["rear"] = {"status": "partial"}
+
+    monkeypatch.setattr("spc_control.vertical_runner.RunVideo", Camera)
+    monkeypatch.setattr(ctrl, "prepare_drive", lambda: pytest.fail("armed after stop"))
+    runner = VerticalTrialRunner(ctrl, imu, out_dir=tmp_path, stop_file=stop_file)
+    summary = runner.run(record_video=True)
+
+    assert summary["abort_reason"] == "STOP_FILE_TRIGGERED"
+    with open(summary["files"]["summary_json"]) as stream:
+        assert json.load(stream)["cameras"]["rear"]["status"] == "partial"
