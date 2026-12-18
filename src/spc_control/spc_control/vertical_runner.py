@@ -2438,7 +2438,7 @@ class VerticalTrialRunner:
                 self._dock_stats["final_view"] = asdict(final)
         if returning and self._dock_stats.get("required") and status == "OK":
             heading = self.imu.snapshot().yaw_deg
-            if not math.isfinite(heading) or abs(wrap_deg(heading - self._dock_stats["docked_yaw_deg"])) > 2.:
+            if not math.isfinite(heading) or abs(wrap_deg(heading - self._dock_stats["docked_yaw_deg"])) > 1.:
                 status, reason = "ABORTED", "DOCK_FINAL_HEADING"
             elif "final_view" in self._dock_stats:
                 self._dock_stats["visual_pose_verified"] = True
