@@ -7,7 +7,15 @@ from http.server import BaseHTTPRequestHandler, HTTPServer, ThreadingHTTPServer
 from pathlib import Path
 from typing import Any
 
-from spc_control.vertical_api import _sample_attitude, SerialTofKeeper, VerticalApiController, build_plan_segments, make_handler
+from spc_control.vertical_api import (
+    StoredPlan,
+    _sample_attitude,
+    _systemd_run_launcher,
+    SerialTofKeeper,
+    VerticalApiController,
+    build_plan_segments,
+    make_handler,
+)
 from spc_control.vertical_route import vertical_route
 
 
@@ -68,6 +76,17 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
                     "fwd_counts": [9_000_000, 9_000_000, 9_000_000.0],
                     "target_counts": 18_000_000,
                     "tof_mm": {"tof2": 80, "tof3": 120, "tof4": 95},
+                    "vis": {
+                        "cam": "front",
+                        "valid": True,
+                        "seam": False,
+                        "reason": None,
+                        "off_mm": 12.4,
+                        "ang_deg": -0.6,
+                        "trim_deg": 0.42,
+                        "raw_trim_deg": 0.58,
+                        "age_ms": 18.0,
+                    },
                 }
             )
             + "\n",
@@ -148,6 +167,9 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
             assert st["vertical_config"]["turn_uphill_bias"] is True
             assert st["vertical_config"]["reverse_arc_turn"] is True
+            assert st["vertical_config"]["vision_lane_mode"] == "assist"
+            assert st["vertical_config"]["vision_max_trim_deg"] == 2.5
+            assert st["vertical_config"]["vision_seam_cooldown_s"] == 1.5
             assert st["square_job"]["active"] is False
             assert st["square_job"]["state"] == "IDLE"
 
@@ -176,15 +198,23 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert vp["slow_code"] == 13
         assert vp["downhill_code"] == 13
         assert vp["turn_code"] == 13
+        assert vp["vision_lane_mode"] == "assist"
+        assert vp["vision_max_trim_deg"] == 2.5
+        assert vp["vision_seam_cooldown_s"] == 1.5
         assert plan["segments"][-1]["kind"] == "reverse_to_dock"
 
-        # 4b. Reject speed codes below MIN_DRIVE_CODE=13
-        for field in ("cruise_code", "slow_code", "downhill_code", "turn_code"):
+        # 4b. Reject speed codes below MIN_DRIVE_CODE=13 and invalid vision parameters
+        for bad_payload in (
+            *({f: 12} for f in ("cruise_code", "slow_code", "downhill_code", "turn_code")),
+            {"vision_lane_mode": "invalid_mode"},
+            {"vision_max_trim_deg": 6.0},
+            {"vision_seam_cooldown_s": -0.5},
+        ):
             bad_code, bad_res = _http_json(
                 port,
                 "POST",
                 "/api/v1/multisensor/area-coverage-v63r2/coverage-plan",
-                {"length_m": 2.0, "width_m": 3.0, field: 12},
+                {"length_m": 2.0, "width_m": 3.0, **bad_payload},
             )
             assert bad_code == 400 and bad_res["ok"] is False
 
@@ -227,12 +257,26 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
         assert live_st["vertical_config"]["turn_uphill_bias"] is True
         assert live_st["vertical_config"]["reverse_arc_turn"] is True
+        assert live_st["vertical_config"]["vision_lane_mode"] == "assist"
+        assert live_st["vertical_config"]["vision_max_trim_deg"] == 2.5
+        assert live_st["vertical_config"]["vision_seam_cooldown_s"] == 1.5
         assert live_st["square_job"]["active"] is True
         assert live_st["square_job"]["state"] == "RUNNING"
         prog = live_st["square_job"]["progress"]
         assert prog["kind"] == "uphill"
         assert prog["vertical_pos"]["x_m"] == -0.5
         assert prog["vertical_pos"]["y_m"] == 1.0
+        assert prog["vision"] == {
+            "cam": "front",
+            "valid": True,
+            "seam": False,
+            "reason": None,
+            "off_mm": 12.4,
+            "ang_deg": -0.6,
+            "trim_deg": 0.42,
+            "raw_trim_deg": 0.58,
+            "age_ms": 18.0,
+        }
         assert live_st["tof"]["distances_mm"] == {"2": 80, "3": 120, "4": 95}
 
         code, ls = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/live-state")
@@ -467,3 +511,70 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path):
         api.server_close()
         upstream.shutdown()
         upstream.server_close()
+
+
+def test_systemd_run_launcher_forwards_vision_flags(monkeypatch, tmp_path: Path):
+    import subprocess
+
+    calls: list[list[str]] = []
+
+    class _Res:
+        def __init__(self, rc: int = 0) -> None:
+            self.returncode = rc
+
+    def fake_run(cmd: list[str], **_kwargs: Any) -> _Res:
+        calls.append(list(cmd))
+        return _Res(rc=1 if "is-active" in cmd else 0)
+
+    monkeypatch.setattr(subprocess, "run", fake_run)
+    plan = StoredPlan(
+        plan_id="p" * 64,
+        length_m=2.0,
+        width_m=3.0,
+        dock_exit_m=0.5,
+        brush_width_m=0.5,
+        rows=6,
+        lane_spacing_m=0.48,
+        uphill_scale=0.9,
+        downhill_scale=0.4,
+        horizontal_scale=1.0,
+        x_uphill_wheel_ratio=0.988,
+        exit_dock_uphill_bonus=0.05,
+        x_uphill_yaw_bias_deg=0.0,
+        turn_uphill_bias=True,
+        reverse_arc_turn=True,
+        cruise_code=14,
+        slow_code=13,
+        downhill_code=13,
+        turn_code=13,
+        counts_per_meter=9_000_000.0,
+        tof_edge_mm=175,
+        vision_lane_mode="shadow",
+        vision_ref_csv="/tmp/ref.csv",
+        vision_max_trim_deg=1.8,
+        vision_seam_cooldown_s=2.0,
+        route=[],
+        segments=[],
+        created_at=1.0,
+    )
+    _systemd_run_launcher(
+        "job-1",
+        plan,
+        tmp_path / "run",
+        tmp_path / "run.log",
+        tmp_path / "vertical_runner.py",
+        "spc-vertical-job",
+    )
+    systemd_cmd = next(c for c in calls if c and c[0] == "systemd-run")
+    assert "--vision-lane-mode" in systemd_cmd
+    idx_mode = systemd_cmd.index("--vision-lane-mode")
+    assert systemd_cmd[idx_mode : idx_mode + 8] == [
+        "--vision-lane-mode",
+        "shadow",
+        "--vision-ref-csv",
+        "/tmp/ref.csv",
+        "--vision-max-trim-deg",
+        "1.8",
+        "--vision-seam-cooldown-s",
+        "2.0",
+    ]

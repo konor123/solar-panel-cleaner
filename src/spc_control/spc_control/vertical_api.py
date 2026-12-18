@@ -139,6 +139,10 @@ class VerticalDefaults:
     downhill_code: int = 13
     turn_code: int = 13
     tof_edge_mm: int = 175
+    vision_lane_mode: str = "assist"
+    vision_ref_csv: str = "/userdata/solar_panel_cleaner_ws/trial_routes/vision_ref/grid-points.csv"
+    vision_max_trim_deg: float = 2.5
+    vision_seam_cooldown_s: float = 1.5
 
 
 @dataclass
@@ -164,6 +168,10 @@ class StoredPlan:
     downhill_code: int
     turn_code: int
     tof_edge_mm: int
+    vision_lane_mode: str
+    vision_ref_csv: str
+    vision_max_trim_deg: float
+    vision_seam_cooldown_s: float
     route: list[Leg]
     segments: list[dict[str, Any]]
     created_at: float
@@ -276,6 +284,14 @@ def _systemd_run_launcher(
         str(plan.x_uphill_yaw_bias_deg),
         "--tof-edge-mm",
         str(plan.tof_edge_mm),
+        "--vision-lane-mode",
+        plan.vision_lane_mode,
+        "--vision-ref-csv",
+        plan.vision_ref_csv,
+        "--vision-max-trim-deg",
+        str(plan.vision_max_trim_deg),
+        "--vision-seam-cooldown-s",
+        str(plan.vision_seam_cooldown_s),
         "--out-dir",
         str(run_dir),
     ]
@@ -546,6 +562,19 @@ class VerticalApiController:
         downhill_code = _finite_int(body.get("downhill_code", d.downhill_code), "downhill_code", 13, 16)
         turn_code = _finite_int(body.get("turn_code", d.turn_code), "turn_code", 13, 16)
         tof_edge_mm = _finite_int(body.get("tof_edge_mm", d.tof_edge_mm), "tof_edge_mm", 80, 600)
+        vision_lane_mode = body.get("vision_lane_mode", d.vision_lane_mode)
+        if not isinstance(vision_lane_mode, str) or vision_lane_mode not in ("off", "shadow", "assist"):
+            raise ValueError("vision_lane_mode must be off, shadow, or assist")
+        vision_ref_csv = body.get("vision_ref_csv", d.vision_ref_csv)
+        if not isinstance(vision_ref_csv, str) or not vision_ref_csv.strip():
+            raise ValueError("vision_ref_csv must be a non-empty string")
+        vision_ref_csv = vision_ref_csv.strip()
+        vision_max_trim_deg = _finite_float(
+            body.get("vision_max_trim_deg", d.vision_max_trim_deg), "vision_max_trim_deg", 0.0, 5.0
+        )
+        vision_seam_cooldown_s = _finite_float(
+            body.get("vision_seam_cooldown_s", d.vision_seam_cooldown_s), "vision_seam_cooldown_s", 0.0, 10.0
+        )
 
         route = vertical_route(
             dock_exit_m=dock_exit_m,
@@ -578,6 +607,10 @@ class VerticalApiController:
                 "downhill_code": downhill_code,
                 "turn_code": turn_code,
                 "tof_edge_mm": tof_edge_mm,
+                "vision_lane_mode": vision_lane_mode,
+                "vision_ref_csv": vision_ref_csv,
+                "vision_max_trim_deg": vision_max_trim_deg,
+                "vision_seam_cooldown_s": vision_seam_cooldown_s,
             },
             sort_keys=True,
         )
@@ -604,6 +637,10 @@ class VerticalApiController:
             downhill_code=downhill_code,
             turn_code=turn_code,
             tof_edge_mm=tof_edge_mm,
+            vision_lane_mode=vision_lane_mode,
+            vision_ref_csv=vision_ref_csv,
+            vision_max_trim_deg=vision_max_trim_deg,
+            vision_seam_cooldown_s=vision_seam_cooldown_s,
             route=route,
             segments=segments,
             created_at=self._clock(),
@@ -642,6 +679,9 @@ class VerticalApiController:
                     "downhill_code": downhill_code,
                     "turn_code": turn_code,
                     "tof_edge_mm": tof_edge_mm,
+                    "vision_lane_mode": vision_lane_mode,
+                    "vision_max_trim_deg": vision_max_trim_deg,
+                    "vision_seam_cooldown_s": vision_seam_cooldown_s,
                 },
                 "segments": segments,
             },
@@ -871,10 +911,13 @@ class VerticalApiController:
         return_stage: str | None = None
         x_m, y_m, yaw_deg = 0.0, 0.0, 180.0
         leg_idx: int | None = None
+        last_vis: dict[str, Any] | None = None
         tof: dict[str, int | None] = {"2": None, "3": None, "4": None}
 
         if samples:
             last = samples[-1]
+            if isinstance(last.get("vis"), dict):
+                last_vis = last["vis"]
             leg_idx = int(last.get("leg_idx", 0))
             if 0 <= leg_idx < len(plan.route):
                 leg = plan.route[leg_idx]
@@ -1022,6 +1065,7 @@ class VerticalApiController:
             "points": trace_points,
             "session_id": job.request_id,
             "lane_spacing_m": plan.lane_spacing_m,
+            "vision": last_vis,
         }
 
     def coverage_status(self) -> dict[str, Any]:
@@ -1058,6 +1102,9 @@ class VerticalApiController:
                     "downhill_code": plan.downhill_code,
                     "turn_code": plan.turn_code,
                     "tof_edge_mm": plan.tof_edge_mm,
+                    "vision_lane_mode": plan.vision_lane_mode,
+                    "vision_max_trim_deg": plan.vision_max_trim_deg,
+                    "vision_seam_cooldown_s": plan.vision_seam_cooldown_s,
                 }
             else:
                 d = self.defaults
@@ -1076,6 +1123,9 @@ class VerticalApiController:
                     "downhill_code": d.downhill_code,
                     "turn_code": d.turn_code,
                     "tof_edge_mm": d.tof_edge_mm,
+                    "vision_lane_mode": d.vision_lane_mode,
+                    "vision_max_trim_deg": d.vision_max_trim_deg,
+                    "vision_seam_cooldown_s": d.vision_seam_cooldown_s,
                 }
 
             return {
@@ -1126,6 +1176,7 @@ class VerticalApiController:
                         "return_stage": snap["return_stage"],
                         "lane_length_m": plan.length_m if plan else None,
                         "vertical_pos": snap["pos"],
+                        "vision": snap.get("vision"),
                     },
                     "result": {
                         "completed_scan_rows": snap["completed_rows"],

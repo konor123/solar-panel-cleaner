@@ -44,6 +44,14 @@ for _candidate in (_HERE.parent.parent, _HERE.parents[2] / "spc_hw_bridge" if le
 
 from spc_control.run_video import RunVideo
 from spc_control.vertical_route import Leg, vertical_route
+from spc_control.vision_lane import (
+    LiveVisionFeed,
+    VisionControlDecision,
+    VisionLaneController,
+    run_stationary_vision_check,
+)
+
+DEFAULT_VISION_REF_CSV = Path("/userdata/solar_panel_cleaner_ws/trial_routes/vision_ref/grid-points.csv")
 
 try:
     from spc_hw_bridge.ai_cr02 import (
@@ -862,6 +870,11 @@ class VerticalTrialRunner:
         tof_edge_mm: int = 175,
         max_lanes: int | None = None,
         side_tof_guard: bool = True,
+        vision_lane_mode: str = "assist",
+        vision_ref_csv: Path | str | None = DEFAULT_VISION_REF_CSV,
+        vision_max_trim_deg: float = 2.5,
+        vision_seam_cooldown_s: float = 1.5,
+        vision_source: Any | None = None,
         out_dir: Path | str = "/userdata/solar_panel_cleaner_ws/trial_routes/runs",
         stop_file: Path = STOP_FILE_PATH,
         sleep_fn: Callable[[float], None] = time.sleep,
@@ -874,6 +887,12 @@ class VerticalTrialRunner:
             raise ValueError(f"exit_dock_uphill_bonus must be in [0.0, 0.30], got {exit_dock_uphill_bonus}")
         if not math.isfinite(x_uphill_yaw_bias_deg) or abs(x_uphill_yaw_bias_deg) > 5.0:
             raise ValueError(f"x_uphill_yaw_bias_deg must be in [-5.0, 5.0], got {x_uphill_yaw_bias_deg}")
+        if vision_lane_mode not in ("off", "shadow", "assist"):
+            raise ValueError(f"vision_lane_mode must be off/shadow/assist, got {vision_lane_mode!r}")
+        if not math.isfinite(vision_max_trim_deg) or not (0.0 <= vision_max_trim_deg <= 5.0):
+            raise ValueError(f"vision_max_trim_deg must be in [0.0, 5.0], got {vision_max_trim_deg}")
+        if not math.isfinite(vision_seam_cooldown_s) or not (0.0 <= vision_seam_cooldown_s <= 10.0):
+            raise ValueError(f"vision_seam_cooldown_s must be in [0.0, 10.0], got {vision_seam_cooldown_s}")
         self.ctrl = controller
         self.imu = imu
         self.dock_exit_m = dock_exit_m
@@ -896,6 +915,14 @@ class VerticalTrialRunner:
         self.tof_edge_mm = tof_edge_mm
         self.max_lanes = max_lanes
         self.side_tof_guard = side_tof_guard
+        self.vision_lane_mode = vision_lane_mode
+        self.vision_ref_csv = Path(vision_ref_csv) if vision_ref_csv is not None else None
+        self.vision_max_trim_deg = float(vision_max_trim_deg)
+        self.vision_seam_cooldown_s = float(vision_seam_cooldown_s)
+        self.vision_source = vision_source
+        self._active_vision_ctrl: VisionLaneController | None = None
+        self._active_vision_source: Any | None = None
+        self._vision_stats: dict[str, Any] = {}
         self.out_dir = Path(out_dir)
         self.stop_file = Path(stop_file)
         self._sleep = sleep_fn
@@ -1008,7 +1035,39 @@ class VerticalTrialRunner:
         reverse_arc_dx_m = 0.0
         prev_xy = (0.0, 0.0)
         run_t0 = self._clock()
-        video = RunVideo(self.out_dir, run_id, time.time()) if record_video else None
+        vision_ctrl: VisionLaneController | None = None
+        if self.vision_lane_mode != "off":
+            vision_ctrl = VisionLaneController(
+                mode=self.vision_lane_mode,
+                max_trim_deg=self.vision_max_trim_deg,
+                seam_cooldown_s=self.vision_seam_cooldown_s,
+            )
+        live_feed: LiveVisionFeed | None = None
+        if (
+            self.vision_source is None
+            and vision_ctrl is not None
+            and record_video
+            and self.vision_ref_csv is not None
+            and self.vision_ref_csv.is_file()
+        ):
+            try:
+                live_feed = LiveVisionFeed(self.vision_ref_csv)
+            except Exception as exc:
+                print(f"WARN vision feed disabled: {exc}", flush=True)
+                live_feed = None
+        active_vision_source = self.vision_source if self.vision_source is not None else live_feed
+        self._vision_stats = {
+            "mode": self.vision_lane_mode,
+            "enabled": vision_ctrl is not None and active_vision_source is not None,
+            "samples": 0,
+            "valid_obs": 0,
+            "seam_holds": 0,
+            "active_trims": 0,
+            "max_abs_trim_deg": 0.0,
+            "mount_angle_deg": {},
+        }
+        video_kwargs = {"frame_callback": live_feed.on_jpeg} if live_feed is not None else {}
+        video = RunVideo(self.out_dir, run_id, time.time(), **video_kwargs) if record_video else None
 
         with (
             open(jsonl_path, "w", encoding="utf-8", buffering=1) as jf,
@@ -1047,6 +1106,19 @@ class VerticalTrialRunner:
             cf.flush()
 
             try:
+                if vision_ctrl is not None and active_vision_source is not None:
+                    if live_feed is not None:
+                        warmup_deadline = time.monotonic() + 0.4
+                        while time.monotonic() < warmup_deadline:
+                            if self._check_stop():
+                                break
+                            obs0 = live_feed.latest_observations()
+                            if any(o is not None for o in obs0.values()):
+                                break
+                            time.sleep(0.03)
+                    vision_ctrl.calibrate_mount_angles(active_vision_source.latest_observations())
+                self._active_vision_ctrl = vision_ctrl
+                self._active_vision_source = active_vision_source
                 initial_stop = self._check_stop()
                 if initial_stop:
                     overall_status, abort_reason = "ABORTED", initial_stop
@@ -1082,6 +1154,13 @@ class VerticalTrialRunner:
                         abort_reason = reason or status
                         break
             finally:
+                if live_feed is not None:
+                    self._vision_stats["feed"] = live_feed.stats()
+                    live_feed.close()
+                if vision_ctrl is not None:
+                    self._vision_stats["mount_angle_deg"] = dict(vision_ctrl.mount_angle_deg)
+                self._active_vision_ctrl = None
+                self._active_vision_source = None
                 try:
                     self.ctrl.send_stop(disable=True)
                 except Exception as exc:  # pragma: no cover - hardware emergency fallback
@@ -1114,7 +1193,11 @@ class VerticalTrialRunner:
                 "reverse_arc_turn": self.reverse_arc_turn,
                 "tof_edge_mm": self.tof_edge_mm,
                 "max_lanes": self.max_lanes,
+                "vision_lane_mode": self.vision_lane_mode,
+                "vision_max_trim_deg": self.vision_max_trim_deg,
+                "vision_seam_cooldown_s": self.vision_seam_cooldown_s,
             },
+            "vision_stats": dict(self._vision_stats),
             "reverse_arc_dx_m": round(reverse_arc_dx_m, 4),
             "preflight": pre,
             "legs_completed": sum(1 for r in leg_rows if r["status"] == "OK"),
@@ -1456,6 +1539,9 @@ class VerticalTrialRunner:
                 effective_target_yaw = wrap_deg(target_yaw_imu - self.x_uphill_yaw_bias_deg)
             else:
                 effective_target_yaw = wrap_deg(target_yaw_imu + self.x_uphill_yaw_bias_deg)
+        base_effective_target_yaw = effective_target_yaw
+        if self._active_vision_ctrl is not None:
+            self._active_vision_ctrl.reset_leg(leg.action, reverse=leg.reverse)
 
         while True:
             stop_reason = self._check_stop()
@@ -1495,6 +1581,36 @@ class VerticalTrialRunner:
                     self.slow_code if (short_leg or remaining <= slow_counts) else self.cruise_code
                 )
             snap = self.imu.snapshot()
+            vis_dec: VisionControlDecision | None = None
+            obs_map: dict[str, Any] = {}
+            if self._active_vision_ctrl is not None and self._active_vision_source is not None:
+                obs_map = self._active_vision_source.latest_observations()
+                remaining_m = max(0.0, float(remaining) / self.counts_per_meter)
+                vis_dec = self._active_vision_ctrl.update(
+                    obs_map,
+                    leg_action=leg.action,
+                    reverse=leg.reverse,
+                    remaining_m=remaining_m,
+                    dock_exit_m=self.dock_exit_m,
+                    yaw_deg=snap.yaw_deg,
+                    target_yaw_deg=base_effective_target_yaw,
+                    now_s=now,
+                )
+                self._vision_stats["samples"] += 1
+                if vis_dec.valid:
+                    self._vision_stats["valid_obs"] += 1
+                if vis_dec.seam_hold:
+                    self._vision_stats["seam_holds"] += 1
+                if vis_dec.active:
+                    self._vision_stats["active_trims"] += 1
+                    abs_trim = round(abs(vis_dec.trim_deg), 3)
+                    if abs_trim > self._vision_stats["max_abs_trim_deg"]:
+                        self._vision_stats["max_abs_trim_deg"] = abs_trim
+            effective_target_yaw = (
+                wrap_deg(base_effective_target_yaw + vis_dec.trim_deg)
+                if vis_dec is not None
+                else base_effective_target_yaw
+            )
             if use_x_diff and uphill_motor is not None:
                 up_c = fwd_m1 if uphill_motor == "m1" else fwd_m2
                 dn_c = fwd_m2 if uphill_motor == "m1" else fwd_m1
@@ -1513,7 +1629,7 @@ class VerticalTrialRunner:
                     uphill_tilt_cap_deg=x_uphill_cap,
                 )
             else:
-                deadband = 0.8 if uphill_motor is not None else 1.5
+                deadband = 0.8 if (uphill_motor is not None or (vis_dec is not None and vis_dec.active)) else 1.5
                 yaw_err = wrap_deg(effective_target_yaw - snap.yaw_deg)
                 m1_code, m2_code = compute_straight_codes(
                     yaw_err, base_code, reverse=leg.reverse, deadband_deg=deadband
@@ -1580,29 +1696,38 @@ class VerticalTrialRunner:
                     break
 
             fwd_m1, fwd_m2, fwd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
-            jf.write(
-                json.dumps(
-                    {
-                        "t_s": round(self._clock() - run_t0, 3),
-                        "leg_idx": idx,
-                        "action": leg.action,
-                        "yaw_deg": round(snap.yaw_deg, 2),
-                        "target_yaw_deg": round(target_yaw_imu, 2),
-                        "acc": [round(v, 3) for v in snap.acc_mps2],
-                        "acc_mono_s": snap.acc_mono_s,
-                        "cmd": [m_dir, m1_code, m_dir, m2_code],
-                        "pos": [pos1, pos2],
-                        "drv": {
-                            "m1": [last_drv1.voltage_v, last_drv1.current_ma, last_drv1.speed_erpm, last_drv1.fault],
-                            "m2": [last_drv2.voltage_v, last_drv2.current_ma, last_drv2.speed_erpm, last_drv2.fault],
-                        },
-                        "fwd_counts": [fwd_m1, fwd_m2, round(fwd_avg, 1)],
-                        "target_counts": signed_target,
-                        "tof_mm": tof_sample,
-                    }
-                )
-                + "\n"
-            )
+            sample_doc: dict[str, Any] = {
+                "t_s": round(self._clock() - run_t0, 3),
+                "leg_idx": idx,
+                "action": leg.action,
+                "yaw_deg": round(snap.yaw_deg, 2),
+                "target_yaw_deg": round(target_yaw_imu, 2),
+                "acc": [round(v, 3) for v in snap.acc_mps2],
+                "acc_mono_s": snap.acc_mono_s,
+                "cmd": [m_dir, m1_code, m_dir, m2_code],
+                "pos": [pos1, pos2],
+                "drv": {
+                    "m1": [last_drv1.voltage_v, last_drv1.current_ma, last_drv1.speed_erpm, last_drv1.fault],
+                    "m2": [last_drv2.voltage_v, last_drv2.current_ma, last_drv2.speed_erpm, last_drv2.fault],
+                },
+                "fwd_counts": [fwd_m1, fwd_m2, round(fwd_avg, 1)],
+                "target_counts": signed_target,
+                "tof_mm": tof_sample,
+            }
+            if vis_dec is not None:
+                vis_obs = obs_map.get(vis_dec.camera) if vis_dec.camera else None
+                sample_doc["vis"] = {
+                    "cam": vis_dec.camera,
+                    "valid": vis_dec.valid,
+                    "seam": vis_dec.seam_hold,
+                    "reason": vis_dec.reason,
+                    "off_mm": round(vis_obs.offset_mm, 2) if (vis_obs and vis_obs.offset_mm is not None) else None,
+                    "ang_deg": round(vis_obs.angle_deg, 2) if (vis_obs and vis_obs.angle_deg is not None) else None,
+                    "trim_deg": vis_dec.trim_deg,
+                    "raw_trim_deg": vis_dec.raw_trim_deg,
+                    "age_ms": vis_dec.age_ms,
+                }
+            jf.write(json.dumps(sample_doc) + "\n")
             cycle += 1
             if sign_dir * fwd_avg >= target_counts:
                 stop_cmd_avg = fwd_avg
@@ -1855,6 +1980,11 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--tof-edge-mm", type=int, default=175)
     parser.add_argument("--max-lanes", type=int, default=None)
     parser.add_argument("--no-side-tof-guard", action="store_true")
+    parser.add_argument("--vision-lane-mode", choices=("off", "shadow", "assist"), default="assist")
+    parser.add_argument("--vision-ref-csv", default=str(DEFAULT_VISION_REF_CSV))
+    parser.add_argument("--vision-max-trim-deg", type=float, default=2.5)
+    parser.add_argument("--vision-seam-cooldown-s", type=float, default=1.5)
+    parser.add_argument("--vision-check", action="store_true", help="Verify live dual-camera vision lane tracking without motor motion and exit")
     parser.add_argument("--serial-port", default="/dev/ttyS5")
     parser.add_argument("--imu-port", default="/dev/imu760")
     parser.add_argument(
@@ -1866,6 +1996,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
 
 def main(argv: Sequence[str] | None = None) -> int:
     args = build_arg_parser().parse_args(argv)
+    if args.vision_check:
+        info = run_stationary_vision_check(args.vision_ref_csv)
+        print(json.dumps(info, indent=2), flush=True)
+        return 0
     if args.dry_run:
         imu: Any = MockImuReader()
         ctrl: Any = MockAiCr02Controller(imu)
@@ -1913,6 +2047,10 @@ def main(argv: Sequence[str] | None = None) -> int:
             tof_edge_mm=args.tof_edge_mm,
             max_lanes=args.max_lanes,
             side_tof_guard=not args.no_side_tof_guard,
+            vision_lane_mode=args.vision_lane_mode,
+            vision_ref_csv=args.vision_ref_csv,
+            vision_max_trim_deg=args.vision_max_trim_deg,
+            vision_seam_cooldown_s=args.vision_seam_cooldown_s,
             out_dir=args.out_dir,
             sleep_fn=sleep_fn,
             clock_fn=clock_fn,
