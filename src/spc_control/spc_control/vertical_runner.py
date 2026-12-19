@@ -142,6 +142,11 @@ DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
 DOCK_TOF_START_M = 1.0
 DOCK_SENSOR_READY_TIMEOUT_S = 3.0
+RETREAT_MAX_M = 0.06
+RETREAT_PULSE_S = 0.12
+RETREAT_REAR_MIN_MM = 250
+RETREAT_MAX_PULSES = 3
+RANGE_SENTINELS = (8190, 8191)
 SAFE_STOP_X_TOL_DEG = 10.0
 SAFE_STOP_X_DONE_DEG = 5.0
 SAFE_STOP_ALIGN_TIMEOUT_S = 22.0
@@ -241,6 +246,19 @@ def compute_straight_codes(
     if need_m1_faster:
         return (clamp_code(base + 1, min_code, max_code), base)
     return (base, clamp_code(base + 1, min_code, max_code))
+
+
+def downhill_balance(
+    codes: tuple[int, int], right: int, left: int, yaw_error: float, counts_per_meter: float,
+) -> tuple[int, int]:
+    """Remove excess drive on the leading wheel unless heading needs a large correction."""
+    lead = right - left
+    tolerance = max(.025 * counts_per_meter, .10 * (right + left) / 2)
+    if min(right, left) <= 0 or abs(lead) <= tolerance or abs(yaw_error) >= 3.:
+        return codes
+    if lead * (codes[0] - codes[1]) > 0:
+        return (min(codes),) * 2
+    return codes
 
 
 def x_leg_uphill_motor(leg: Leg) -> str | None:
@@ -407,6 +425,19 @@ def tof_edge_triggered(
     return None
 
 
+def front_hazard(sample: dict[str, int | None], threshold: int) -> str | None:
+    if "tof4" not in sample:
+        return None
+    mm = sample["tof4"]
+    if mm is None:
+        return "TOF_TIMEOUT:TOF4"
+    if not valid_rear_range(mm):
+        return f"TOF_INVALID:TOF4={mm}"
+    if mm > threshold:
+        return f"TOF_EDGE:TOF4={mm}"
+    return None
+
+
 def should_align_x_on_abort(abort_reason: str | None) -> bool:
     """Return True when pivoting to horizontal X orientation before locking brakes is safe."""
     if not abort_reason:
@@ -414,9 +445,14 @@ def should_align_x_on_abort(abort_reason: str | None) -> bool:
     return not abort_reason.startswith(
         (
             "TOF_TIMEOUT:",
+            "TOF_INVALID:",
+            "TOF_EDGE:TOF4",
+            "RETREAT_",
+            "DOWNHILL_ENCODER",
             "DOWNHILL_TOF_UNVERIFIED",
             "DRIVER_FAULT",
             "IMU_TIMEOUT",
+            "IMU_INVALID",
             "WRONG_TURN_DIRECTION_GRAVITY",
             "NO_ENCODER_MOTION",
             "ENCODER_SIGN_MISMATCH",
@@ -990,7 +1026,7 @@ class AiCr02Controller:
                     if 0xFFFF in distances:
                         value, result = 0xFFFF, "binary_invalid"
                         break
-                if ack and tagged is not None and tagged in distances:
+                if ack and not other_channel and tagged is not None and distances == {tagged}:
                     value = tagged
                     result = "sensor_fail" if tagged == 0xFFFF else "matched"
                     break
@@ -1135,6 +1171,9 @@ class VerticalTrialRunner:
         self._safe_stop_align_start_s: float | None = None
         self._hard_stop_requested = False
         self._safe_stop_info: dict[str, Any] | None = None
+        self._rear_tof_requested = False
+        self._recoveries: list[dict[str, Any]] = []
+        self._shift_coast = 0.
         self._tof_counts: dict[str, int] = {}
         self._tof_since: dict[str, float] = {}
 
@@ -1221,8 +1260,10 @@ class VerticalTrialRunner:
         if self.stop_file.exists():
             return "STOP_FILE_TRIGGERED"
         snap = self.imu.snapshot()
-        if snap.age_s > 0.5:
+        if not math.isfinite(snap.age_s) or snap.age_s > 0.5:
             return f"IMU_TIMEOUT:{snap.age_s:.2f}s"
+        if not math.isfinite(snap.yaw_deg) or not math.isfinite(snap.gyro_z_dps):
+            return "IMU_INVALID:orientation"
         return None
 
     def _check_hard_stop(self) -> str | None:
@@ -1406,6 +1447,8 @@ class VerticalTrialRunner:
         self._safe_stop_align_start_s = None
         self._hard_stop_requested = False
         self._safe_stop_info = None
+        self._recoveries = []
+        self._shift_coast = 0.
         self._tof_counts.clear()
         self._tof_since.clear()
         jsonl_path = self.out_dir / f"vertical_{run_id}.jsonl"
@@ -1684,6 +1727,7 @@ class VerticalTrialRunner:
             "vision_stats": dict(self._vision_stats),
             "dock_return": dict(self._dock_stats),
             "safe_stop_align_x": self._safe_stop_info,
+            "front_recoveries": self._recoveries,
             "reverse_arc_dx_m": 0.0,
             "preflight": pre,
             "legs_completed": sum(
@@ -1702,6 +1746,163 @@ class VerticalTrialRunner:
             summary["cameras"] = video.results
         summary_path.write_text(json.dumps(summary, indent=2), encoding="utf-8")
         return summary
+
+    def _stopped_positions(self) -> tuple[int, int] | None:
+        pair = (self.ctrl.query_driver(CMD_DRIVER_BUS4), self.ctrl.query_driver(CMD_DRIVER_BUS5))
+        if any(not d.ack or d.fault != 0 or d.speed_erpm != 0 or d.pos is None
+               or d.voltage_v is None or d.voltage_v < 18 for d in pair):
+            return None
+        return pair[0].pos, pair[1].pos
+
+    def _front_recovery(
+        self, idx: int, leg: Leg, first_mm: int, run_t0: float, jf: Any,
+    ) -> tuple[tuple[int, int] | None, str | None]:
+        """Hold stationary for confirmation, then retreat in individually guarded pulses."""
+        self.ctrl.send_stop(disable=True)
+        edge = f"TOF_EDGE:TOF4={first_mm}"
+        if any(r["leg_idx"] == idx for r in self._recoveries):
+            return None, "RETREAT_REPEATED_EDGE"
+        event: dict[str, Any] = {
+            "leg_idx": idx, "action": leg.action, "first_mm": first_mm, "pulses": 0,
+            "start_s": round(self._clock() - run_t0, 3), "status": "BLOCKED",
+        }
+        self._recoveries.append(event)
+        start = self._clock()
+        deadline = start + self.tof_edge_hold_s + 10.
+        self._sleep(self._settle_s)
+        origin = self._stopped_positions()
+        if origin is None:
+            return None, "RETREAT_DRIVE_UNVERIFIED"
+        yaw0 = self.imu.snapshot().yaw_deg
+        max_counts = round(RETREAT_MAX_M * self.counts_per_meter)
+
+        def blocked() -> str | None:
+            stop = self._check_stop() or self._check_hard_stop()
+            yaw = self.imu.snapshot().yaw_deg
+            if stop:
+                return "RETREAT_STOP:" + stop
+            if self._clock() >= deadline:
+                return "RETREAT_TIMEOUT"
+            if not math.isfinite(yaw) or not math.isfinite(yaw0) or abs(wrap_deg(yaw - yaw0)) > 5.:
+                return "RETREAT_HEADING"
+            return None
+
+        def surface() -> int | None:
+            if self.side_tof_guard:
+                for channel in ("tof2", "tof3"):
+                    side = self.ctrl.query_tof(channel)
+                    if not valid_rear_range(side) or side > self.tof_edge_mm:
+                        return None
+            return self.ctrl.query_tof("tof4")
+
+        def retreat() -> tuple[tuple[int, int] | None, str | None]:
+            positions = origin
+            prior = (0, 0)
+            high_count = 1
+            high_since = start
+            for _ in range(128):
+                if why := blocked():
+                    return None, why
+                front = surface()
+                if not valid_rear_range(front):
+                    return None, "RETREAT_SURFACE_UNVERIFIED"
+                if front <= self.tof_edge_mm:
+                    self._sleep(.1)
+                    confirm = surface()
+                    if not valid_rear_range(confirm) or confirm > self.tof_edge_mm:
+                        return None, "RETREAT_UNSTABLE_SURFACE"
+                    event["clear_mm"] = [front, confirm]
+                    return positions, None
+                high_count += 1
+                if high_count < 3 or self._clock() - high_since < self.tof_edge_hold_s:
+                    self._sleep(.1)
+                    continue
+                # Do not start a further pulse if the observed mean step would exceed the budget.
+                next_step = max(prior) / max(1, event["pulses"])
+                if event["pulses"] >= RETREAT_MAX_PULSES or max(prior) + next_step > max_counts:
+                    return None, edge
+                if not self._rear_tof_requested:
+                    self._rear_tof_requested = True
+                    if not self.ctrl.enable_tofs(mode=0, channels=("tof1",)):
+                        return None, "RETREAT_REAR_START_FAILED"
+                # ToF1 can require several samples to start ranging.
+                for _ in range(12):
+                    if why := blocked():
+                        return None, why
+                    rear = self.ctrl.query_tof("tof1", timeout_s=.4)
+                    if valid_rear_range(rear):
+                        break
+                    if event["pulses"]:
+                        return None, "RETREAT_REAR_UNVERIFIED"
+                    self._sleep(.1)
+                if not valid_rear_range(rear) or rear <= RETREAT_REAR_MIN_MM:
+                    return None, "RETREAT_REAR_UNVERIFIED"
+                if self._stopped_positions() != positions:
+                    return None, "RETREAT_DRIVE_UNVERIFIED"
+                front = surface()
+                if not valid_rear_range(front):
+                    return None, "RETREAT_SURFACE_UNVERIFIED"
+                if front <= self.tof_edge_mm:
+                    high_count = 0
+                    high_since = self._clock()
+                    continue
+                rear = self.ctrl.query_tof("tof1")
+                if not valid_rear_range(rear) or rear <= RETREAT_REAR_MIN_MM:
+                    return None, "RETREAT_REAR_UNVERIFIED"
+                if why := blocked():
+                    return None, why
+                try:
+                    self.ctrl.prepare_drive()
+                    if why := blocked():
+                        return None, why
+                    self.ctrl.set_tracks(0, MIN_DRIVE_CODE, 0, MIN_DRIVE_CODE)
+                    event["pulses"] += 1
+                    for _ in range(6):
+                        self._sleep(RETREAT_PULSE_S / 6)
+                        if why := blocked():
+                            return None, why
+                finally:
+                    self.ctrl.send_stop(disable=True)
+                self._sleep(self._settle_s)
+                positions = self._stopped_positions()
+                if positions is None:
+                    return None, "RETREAT_DRIVE_UNVERIFIED"
+                moved = (origin[0] - positions[0], positions[1] - origin[1])
+                event["reverse_counts"] = list(moved)
+                jf.write(json.dumps({"t_s": round(self._clock() - run_t0, 3), "leg_idx": idx,
+                                     "action": "front_retreat", "yaw_deg": self.imu.snapshot().yaw_deg,
+                                     "cmd": [0, MIN_DRIVE_CODE, 0, MIN_DRIVE_CODE], "roller_level_cmd": 0,
+                                     "tof_mm": {"tof1": rear, "tof4": front}, "reverse_counts": moved}) + "\n")
+                steps = [a - b for a, b in zip(moved, prior)]
+                if min(steps) <= 0 or max(steps) > 2 * min(steps) or max(moved) > max_counts:
+                    return None, "RETREAT_ENCODER_LIMIT"
+                prior = moved
+            return None, "RETREAT_TIMEOUT"
+
+        try:
+            positions, failure = retreat()
+        finally:
+            if self._rear_tof_requested:
+                self._rear_tof_requested = not self.ctrl.stop_rear_tof()
+        if self._rear_tof_requested:
+            return None, "RETREAT_REAR_STOP_FAILED"
+        if failure:
+            return None, failure
+        if self._stopped_positions() != positions:
+            return None, "RETREAT_DRIVE_UNVERIFIED"
+        front = surface()
+        if not valid_rear_range(front) or front > self.tof_edge_mm:
+            return None, "RETREAT_UNSTABLE_SURFACE"
+        if why := blocked():
+            return None, why
+        self._tof_counts.pop("tof4", None)
+        self._tof_since.pop("tof4", None)
+        self.ctrl.prepare_drive()
+        if why := blocked():
+            self.ctrl.send_stop(disable=True)
+            return None, why
+        event.update(status="RESUMED", end_s=round(self._clock() - run_t0, 3))
+        return positions, None
 
     def _execute_turn_leg(
         self,
@@ -1804,6 +2005,15 @@ class VerticalTrialRunner:
                 now_s=self._clock(),
                 hold_s=self.tof_edge_hold_s,
             )
+            front = front_hazard(tof_sample, self.tof_edge_mm)
+            if (front and front.startswith("TOF_EDGE:")
+                    and not any(self._tof_counts.get(ch) for ch in ("tof2", "tof3"))):
+                positions, front = self._front_recovery(idx, leg, tof_sample["tof4"], run_t0, jf)
+                if positions is not None:
+                    stall_since = None
+                    cycle = 0
+                    continue
+            edge = front or edge
             if edge:
                 status, reason = "ABORTED", edge
                 fault_sample = {
@@ -1825,7 +2035,7 @@ class VerticalTrialRunner:
                 "roller_level_cmd": 0,
                 "tof_mm": tof_sample,
             }
-            if leg.action == "turn_for_reverse":
+            if leg.action == "turn_for_reverse" and not self._check_stop():
                 self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
                 bus = CMD_DRIVER_BUS4 if cycle % 2 == 0 else CMD_DRIVER_BUS5
                 driver = self._query_driver_in_motion(bus)
@@ -1880,24 +2090,48 @@ class VerticalTrialRunner:
         channels = (CMD_DRIVER_BUS4, CMD_DRIVER_BUS5)
         readings = {}
         for channel in (channels if cycle % 2 == 0 else reversed(channels)):
-            if refresh:
+            if refresh and not self._check_stop():
                 self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
             readings[channel] = self._query_driver_in_motion(channel)
         return readings[CMD_DRIVER_BUS4], readings[CMD_DRIVER_BUS5]
 
     def _verify_dock_transition(self) -> tuple[tuple[int, int] | None, str | None]:
         """Keep the tracks stopped while ToF1 initializes on the shared serial link."""
+        result, reason = self._wait_for_dock_sensors()
+        if (reason != "DOCK_REAR_RANGE_UNAVAILABLE" or self._dock_stats.get("tof1_sentinel_streak", 0) < 3
+                or self._dock_stats.get("tof1_restart_attempted")):
+            return result, reason
+        self._dock_stats["tof1_restart_attempted"] = True
+        if stop := self._check_stop():
+            return None, stop
+        if self._stopped_positions() is None:
+            return None, "DOCK_REAR_TRANSITION_UNVERIFIED"
+        if not self.ctrl.stop_rear_tof():
+            return None, "DOCK_REAR_STOP_FAILED"
+        if stop := self._check_stop():
+            return None, stop
+        if not self.ctrl.enable_tofs(mode=0, channels=("tof1",)):
+            return None, "DOCK_REAR_START_FAILED"
+        self._dock_stats["tof1_restarted"] = True
+        return self._wait_for_dock_sensors()
+
+    def _wait_for_dock_sensors(self) -> tuple[tuple[int, int] | None, str | None]:
         deadline = self._clock() + DOCK_SENSOR_READY_TIMEOUT_S
         reason = "DOCK_REAR_TRANSITION_UNVERIFIED"
-        attempts = 0
-        while self._clock() < deadline:
+        streak = 0
+        for _ in range(30):
+            if self._clock() >= deadline:
+                break
             stop = self._check_stop()
             if stop:
                 return None, stop
-            attempts += 1
-            self._dock_stats["tof1_ready_attempts"] = attempts
+            self._dock_stats["tof1_ready_attempts"] = self._dock_stats.get("tof1_ready_attempts", 0) + 1
             rear = self.ctrl.query_tof("tof1", timeout_s=.4)
             self._dock_stats["approach_tof1_mm"] = rear
+            streak = streak + 1 if rear in RANGE_SENTINELS else 0
+            self._dock_stats["tof1_sentinel_streak"] = streak
+            if rear in RANGE_SENTINELS:
+                self._dock_stats["tof1_sentinel_count"] = self._dock_stats.get("tof1_sentinel_count", 0) + 1
             if valid_rear_range(rear) and rear <= DOCK_STOP_MM:
                 return None, "DOCK_REAR_OBSTACLE"
             if not valid_rear_range(rear):
@@ -1959,6 +2193,11 @@ class VerticalTrialRunner:
             self.downhill_scale,
             self.horizontal_scale,
         )
+        x_origin = (0, 0)
+        roller_started = False
+        shift = leg.action == "shift_lane" and not leg.reverse
+        shift_allowance = 0
+        paired_advance = False
         cleaning = leg.action in ("uphill", "downhill") and not leg.reverse
         sign_dir = -1 if leg.reverse else 1
         original_counts = nominal_counts = target_counts
@@ -2090,9 +2329,18 @@ class VerticalTrialRunner:
                         break
                     if rear_mm > DOCK_RANGE_MAX_MM:
                         saw_clear = True
-                elif to_origin <= 0:
-                    status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
-                    break
+                else:
+                    self.ctrl.send_stop()
+                    if to_origin <= 0 or self._dock_stats.get("tof1_reacquire_attempted"):
+                        status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
+                        break
+                    self._dock_stats["tof1_reacquire_attempted"] = True
+                    positions, reason = self._verify_dock_transition()
+                    if positions is None:
+                        status = "ABORTED"
+                        break
+                    pos1, pos2 = positions
+                    continue
             view = None
             frames = None
             if dock is not None and dock_source is not None:
@@ -2158,11 +2406,17 @@ class VerticalTrialRunner:
             if guiding:
                 effective_target_yaw = wrap_deg(dock.yaw_deg + dock_dec.trim_deg)
             yaw_err = wrap_deg(effective_target_yaw - snap.yaw_deg)
-            if guiding and abs(yaw_err) > .35:
+            # Give heading priority over cumulative track ratio on cross-panel moves.
+            if shift:
+                lead = max(-2., min(2., .25 * snap.gyro_z_dps))
+                predicted_error = wrap_deg(yaw_err - lead)
+            if shift and (max(abs(yaw_err), abs(predicted_error)) > 1.5 or remaining <= .08 * self.counts_per_meter):
+                m1_code, m2_code = compute_straight_codes(predicted_error, base_code, deadband_deg=1.)
+            elif guiding and abs(yaw_err) > .35:
                 m1_code, m2_code = compute_straight_codes(yaw_err, base_code, reverse=True, deadband_deg=.35)
             elif use_x_diff and uphill_motor is not None:
-                up_c = fwd_m1 if uphill_motor == "m1" else fwd_m2
-                dn_c = fwd_m2 if uphill_motor == "m1" else fwd_m1
+                right, left = fwd_m1 - x_origin[0], fwd_m2 - x_origin[1]
+                up_c, dn_c = (right, left) if uphill_motor == "m1" else (left, right)
                 x_downhill_tilt = -1.0 if leg.action == "exit_dock" else -2.0
                 x_uphill_cap = 5.0 if leg.action == "exit_dock" else (2.0 if leg.reverse else 3.5)
                 m1_code, m2_code = compute_x_differential_codes(
@@ -2183,20 +2437,24 @@ class VerticalTrialRunner:
                 m1_code, m2_code = compute_straight_codes(
                     yaw_err, base_code, reverse=leg.reverse, deadband_deg=deadband
                 )
-            if returning:
-                stop_reason = self._check_stop()
-                if stop_reason:
-                    status, reason = "ABORTED", stop_reason
-                    break
+            if downhill and paired_advance:
+                m1_code, m2_code = downhill_balance(
+                    (m1_code, m2_code), fwd_m1, fwd_m2, yaw_err, self.counts_per_meter,
+                )
+            stop_reason = self._check_stop()
+            if stop_reason:
+                status, reason = "ABORTED", stop_reason
+                break
             self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
             if returning:
                 self._dock_stats["guided_samples" if guiding else "route_samples"] += 1
-            if cleaning and cycle == 0:
+            if cleaning and not roller_started:
                 stop_reason = self._check_stop()
                 if stop_reason:
                     status, reason = "ABORTED", stop_reason
                     break
                 self.ctrl.start_roller()
+                roller_started = True
                 stop_reason = self._check_stop()
                 if stop_reason:
                     status, reason = "ABORTED", stop_reason
@@ -2207,13 +2465,23 @@ class VerticalTrialRunner:
                 tof_sample["tof4"] = self.ctrl.query_tof("tof4")
             elif leg.action == "downhill":
                 tof_sample["tof4"] = self.ctrl.query_tof("tof4")
-                if self.side_tof_guard and cycle % 4 == 3:
+                if (self.side_tof_guard and cycle % 4 == 3
+                        and not front_hazard(tof_sample, self.tof_edge_mm)):
+                    if stop_reason := self._check_stop():
+                        status, reason = "ABORTED", stop_reason
+                        break
                     self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
                     tof_sample["tof2"] = self.ctrl.query_tof("tof2")
+                    if stop_reason := self._check_stop():
+                        status, reason = "ABORTED", stop_reason
+                        break
                     self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
                     tof_sample["tof3"] = self.ctrl.query_tof("tof3")
             elif cycle % 3 == 2 and self.side_tof_guard and leg.action != "exit_dock":
                 tof_sample["tof2"] = self.ctrl.query_tof("tof2")
+                if stop_reason := self._check_stop():
+                    status, reason = "ABORTED", stop_reason
+                    break
                 self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
                 tof_sample["tof3"] = self.ctrl.query_tof("tof3")
             else:
@@ -2233,6 +2501,22 @@ class VerticalTrialRunner:
                 hold_s=self.tof_edge_hold_s,
             )
             tof_pending = downhill and any(self._tof_counts.get(ch) for ch in active_tof)
+            front = front_hazard(tof_sample, self.tof_edge_mm)
+            if (front and front.startswith("TOF_EDGE:") and not leg.reverse
+                    and target_counts <= nominal_counts
+                    and (leg.action != "exit_dock" or min(fwd_m1, fwd_m2) > RETREAT_MAX_M * self.counts_per_meter)
+                    and not any(self._tof_counts.get(ch) for ch in ("tof2", "tof3"))):
+                positions, front = self._front_recovery(idx, leg, tof_sample["tof4"], run_t0, jf)
+                if positions is not None:
+                    pos1, pos2 = positions
+                    x_origin = (pos1 - pos1_0, pos2_0 - pos2)
+                    roller_started = False
+                    paired_advance = False
+                    travel = None
+                    if self._active_vision_ctrl is not None:
+                        self._active_vision_ctrl.reset_leg(leg.action, reverse=False)
+                    continue
+            edge = front or edge
             if target_counts > nominal_counts and tof_pending:
                 edge = "DOWNHILL_TOF_UNVERIFIED"
             if edge:
@@ -2242,9 +2526,14 @@ class VerticalTrialRunner:
                     "yaw_deg": round(snap.yaw_deg, 2), "target_yaw_deg": target_yaw_imu,
                     "tof_mm": tof_sample, "abort_reason": edge,
                 }
+                if downhill:
+                    fault_sample["downhill_trim_counts"] = target_counts - nominal_counts
                 break
 
-            if returning or remaining <= near_counts or use_x_diff:
+            if stop_reason := self._check_stop():
+                status, reason = "ABORTED", stop_reason
+                break
+            if returning or downhill or shift or remaining <= near_counts or use_x_diff:
                 d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle, refresh=not returning)
                 if returning and any(d.pos is None or d.fault is None for d in (d1, d2)):
                     self._dock_stats["missing_driver_fields"] = [
@@ -2298,15 +2587,33 @@ class VerticalTrialRunner:
                     target_counts = nominal_counts = original_counts - travel.applied_counts
                     self._vision_stats["travel_adjustments_mm"][idx] = round(
                         travel.applied_counts / travel.counts_per_mm, 2)
-            if downhill and remaining <= near_counts:
-                advancing = (
+            if shift:
+                # Target stays in calibrated encoder counts. Predict coast from the
+                # preceding shift and round to the closest available control cycle.
+                step = fwd_avg - (prev_m1 + prev_m2) / 2
+                shift_allowance = 0
+                if (min(fwd_m1 - prev_m1, fwd_m2 - prev_m2) > 0
+                        and all(d.ack and d.fault == 0 for d in (d1, d2))):
+                    shift_allowance = round(min(
+                        self._shift_coast + .5 * step, .05 * self.counts_per_meter, .15 * target_counts,
+                    ))
+            if downhill:
+                paired_advance = (
                     all(d.ack and d.pos is not None and d.fault == 0 for d in (last_drv1, last_drv2))
                     and fwd_m1 > prev_m1 and fwd_m2 > prev_m2
                 )
-                if target_counts > nominal_counts and not advancing:
+                if target_counts > nominal_counts and not paired_advance:
                     status, reason = "ABORTED", "NO_ENCODER_MOTION:downhill_trim"
                     break
-                if target_counts == nominal_counts and fwd_avg >= nominal_counts and advancing and not tof_pending:
+                if fwd_avg >= nominal_counts and (
+                    not paired_advance or min(fwd_m1, fwd_m2) <= 0 or max(fwd_m1, fwd_m2) > 2 * min(fwd_m1, fwd_m2)
+                ):
+                    status, reason = "ABORTED", "DOWNHILL_ENCODER_UNVERIFIED"
+                    fault_sample = {"leg_idx": idx, "action": leg.action, "t_s": round(now - run_t0, 3),
+                                    "abort_reason": reason, "fwd_counts": [fwd_m1, fwd_m2, fwd_avg],
+                                    "downhill_trim_counts": target_counts - nominal_counts}
+                    break
+                if target_counts == nominal_counts and fwd_avg >= nominal_counts and not tof_pending:
                     # Freeze the adjusted target once, even if the tracks diverge further.
                     target_counts += downhill_trim_counts(fwd_m1, fwd_m2, nominal_counts, self.counts_per_meter)
                     if nominal_counts < original_counts:
@@ -2330,6 +2637,8 @@ class VerticalTrialRunner:
                 "target_counts": sign_dir * target_counts,
                 "tof_mm": tof_sample,
             }
+            if shift:
+                sample_doc["shift_stop_allowance_counts"] = shift_allowance
             if travel_sample is not None:
                 sample_doc["vision_travel"] = travel_sample
                 travel_sample["encoder_stamps_s"] = [last_drv1.received_s, last_drv2.received_s]
@@ -2362,7 +2671,7 @@ class VerticalTrialRunner:
                 }
             jf.write(json.dumps(sample_doc) + "\n")
             cycle += 1
-            if sign_dir * fwd_avg >= target_counts:
+            if sign_dir * fwd_avg >= target_counts - shift_allowance:
                 stop_cmd_avg = fwd_avg
                 break
             self._sleep(0.02)
@@ -2395,6 +2704,10 @@ class VerticalTrialRunner:
             pos2 = d2_end.pos
         fwd_m1_end, fwd_m2_end, fwd_avg_end = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
         coast_counts = sign_dir * (fwd_avg_end - stop_cmd_avg)
+        if shift and status == "OK" and all(
+            d.pos is not None and d.ack and d.fault == 0 and d.speed_erpm == 0 for d in (d1_end, d2_end)
+        ):
+            self._shift_coast = max(0., min(coast_counts, .04 * self.counts_per_meter))
 
         if returning and status == "OK" and any(
             drv.speed_erpm != 0 or drv.fault != 0 for drv in (d1_end, d2_end)

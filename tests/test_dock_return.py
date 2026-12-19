@@ -667,3 +667,46 @@ def test_frame_pair_rejects_expired_duplicate_jumping_or_pre_return_samples():
     assert phase(v, replace(v, stamp=1.1), 1.05) == "search"
     bad = DockFrames(1., error="DOCK_VISION_ERROR:InvalidImage")
     assert guide.update_frames(bad, 1.1, .5, .95, float("nan")).fault == "DOCK_INVALID_HEADING"
+
+
+@pytest.mark.parametrize("persistent", [False, True])
+def test_rear_loss_after_handover_stops_before_reacquisition(tmp_path, persistent):
+    class LostRange(ReturnPlant):
+        loss_at = None
+        waiting = False
+        restart = False
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof1" and len(self.commands) >= 4:
+                if self.loss_at is None:
+                    self.loss_at = len(self.commands)
+                    self.waiting = True
+                    return 8190
+                if self.waiting:
+                    assert self.final_stop and len(self.commands) == self.loss_at
+                    if persistent or not self.restart:
+                        return 8190
+                    self.waiting = False
+            return super().query_tof(ch_name, timeout_s)
+
+        def enable_tofs(self, mode, channels):
+            if self.waiting:
+                assert self.final_stop and not self.restart
+                self.restart = True
+            return super().enable_tofs(mode, channels)
+
+    imu = MockImuReader()
+    plant = LostRange(imu, 0., None)
+    runner = VerticalTrialRunner(plant, imu, horizontal_scale=1., dock_source=plant,
+                                 out_dir=tmp_path, stop_file=tmp_path / "stop",
+                                 counts_per_meter=1_000_000, vision_lane_mode="off",
+                                 clock_fn=lambda: plant.time, sleep_fn=plant.sleep)
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    summary = runner.run()
+    assert plant.restart and plant.stopped_cleanly
+    if persistent:
+        assert summary["abort_reason"] == "DOCK_REAR_RANGE_UNAVAILABLE"
+        assert len(plant.commands) == plant.loss_at
+    else:
+        assert summary["dock_return"]["tof1_confirmed"]
+        assert len(plant.commands) > plant.loss_at

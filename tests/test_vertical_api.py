@@ -648,7 +648,8 @@ def test_systemd_run_launcher_forwards_vision_flags(monkeypatch, tmp_path: Path)
     assert calls == [["systemctl", "stop", "--no-block", "spc-vertical-job.service"]]
 
 
-def test_vertical_api_safe_stop_align_x_progress_and_summary(tmp_path: Path):
+@pytest.mark.parametrize("action", ["safe_stop_align_x", "front_retreat"])
+def test_vertical_api_interruption_progress_and_summary(tmp_path: Path, action):
     def launcher(_job_id: str, _plan: Any, run_dir: Path, _log: Path) -> None:
         (run_dir / "vertical_20261218T020000Z.jsonl").write_text(
             "\n".join(
@@ -669,7 +670,7 @@ def test_vertical_api_safe_stop_align_x_progress_and_summary(tmp_path: Path):
                         {
                             "t_s": 55.0,
                             "leg_idx": 11,
-                            "action": "safe_stop_align_x",
+                            "action": action,
                             "yaw_deg": -12.0,
                             "target_yaw_deg": 0.0,
                             "tof_mm": {},
@@ -685,6 +686,7 @@ def test_vertical_api_safe_stop_align_x_progress_and_summary(tmp_path: Path):
                 {
                     "status": "ABORTED",
                     "abort_reason": "TOF_EDGE:TOF4=65535",
+                    "front_recoveries": [{"leg_idx": 10}] if action == "front_retreat" else [],
                     "safe_stop_align_x": {"attempted": True, "performed": True, "status": "OK", "end_yaw_deg": -3.1},
                 }
             ),
@@ -706,6 +708,7 @@ def test_vertical_api_safe_stop_align_x_progress_and_summary(tmp_path: Path):
     assert st["square_job"]["progress"]["kind"] == "STOPPED_FAULT"
     assert st["square_job"]["progress"]["vertical_pos"]["x_m"] == -1.35
     assert st["square_job"]["progress"]["vertical_pos"]["y_m"] == pytest.approx(0.4)
+    assert st["square_job"]["result"]["front_recoveries"] == ([{"leg_idx": 10}] if action == "front_retreat" else [])
     assert st["square_job"]["result"]["safe_stop_align_x"] == {
         "attempted": True,
         "performed": True,

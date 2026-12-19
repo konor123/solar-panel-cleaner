@@ -70,7 +70,8 @@ def test_downhill_freezes_trim_and_logs_actual_stop_target(tmp_path):
 
 @pytest.mark.parametrize("mm,ack", [(176, True), (None, True), (65535, True), (90, False)])
 def test_unverified_feedback_never_extends_nominal_stop(tmp_path, mm, ack):
-    row, _, _, samples = replay(tmp_path, (1000, 600, mm, ack))
+    row, status, _, samples = replay(tmp_path, (1000, 600, mm, ack), (1000, 600, None, True))
+    assert status == "ABORTED"
     assert row["target_counts"] == 800
     assert samples[-1]["downhill_trim_counts"] == 0
 
@@ -83,4 +84,22 @@ def test_trim_aborts_on_first_bad_sample_without_turning(tmp_path, feedback):
     _, status, reason, _ = replay(tmp_path, (1000, 600, 90, True), feedback)
     assert status == "ABORTED"
     assert reason in ("DOWNHILL_TOF_UNVERIFIED", "NO_ENCODER_MOTION:downhill_trim")
+    assert not vr.should_align_x_on_abort(reason)
+
+
+@pytest.mark.parametrize("pair,encoders,expected", [
+    ((14, 13), (1400, 825), (13, 13)),
+    ((13, 14), (825, 1400), (13, 13)),
+    ((14, 13), (825, 1400), (14, 13)),
+    ((14, 13), (1000, 950), (14, 13)),
+])
+def test_downhill_limits_acceleration_of_leading_track(pair, encoders, expected):
+    assert vr.downhill_balance(pair, *encoders, 1.8, 1000) == expected
+    assert vr.downhill_balance(pair, *encoders, -4., 1000) == pair
+
+
+def test_downhill_mean_cannot_hide_excessive_skew(tmp_path):
+    row, status, reason, _ = replay(tmp_path, (1100, 510, 90, True))
+    assert status == "ABORTED" and reason == "DOWNHILL_ENCODER_UNVERIFIED"
+    assert row["target_counts"] == 800
     assert not vr.should_align_x_on_abort(reason)

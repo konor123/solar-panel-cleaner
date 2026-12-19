@@ -951,15 +951,15 @@ class VerticalApiController:
             if isinstance(last.get("vis"), dict):
                 last_vis = last["vis"]
             leg_idx = int(last.get("leg_idx", 0))
-            if last.get("action") == "safe_stop_align_x":
-                cur_kind = "safe_stop_align_x"
+            if last.get("action") in ("safe_stop_align_x", "front_retreat"):
+                cur_kind = last["action"]
                 imu_yaw = float(last.get("yaw_deg", 0.0))
                 target_imu_yaw = float(last.get("target_yaw_deg", 0.0))
                 heading_err = round(math.remainder(target_imu_yaw - imu_yaw, 360.0), 2)
                 yaw_deg = round(math.remainder(imu_yaw + 180.0, 360.0), 2)
                 for prev_s in reversed(samples[:-1]):
                     p_idx = int(prev_s.get("leg_idx", -1))
-                    if prev_s.get("action") != "safe_stop_align_x" and 0 <= p_idx < len(plan.route):
+                    if prev_s.get("action") not in ("safe_stop_align_x", "front_retreat") and 0 <= p_idx < len(plan.route):
                         plg = plan.route[p_idx]
                         psx, psy = starts[p_idx]
                         pfwd = prev_s.get("fwd_counts")
@@ -1006,7 +1006,7 @@ class VerticalApiController:
         for raw_idx in range(0, len(samples), stride):
             s = samples[raw_idx]
             li = int(s.get("leg_idx", 0))
-            if s.get("action") == "safe_stop_align_x" or not (0 <= li < len(plan.route)):
+            if s.get("action") in ("safe_stop_align_x", "front_retreat") or not (0 <= li < len(plan.route)):
                 continue
             lg = plan.route[li]
             sx, sy = starts[li]
@@ -1128,6 +1128,7 @@ class VerticalApiController:
             "lane_spacing_m": plan.lane_spacing_m,
             "vision": last_vis,
             "dock_return": summary_data.get("dock_return") if summary_data else None,
+            "front_recoveries": summary_data.get("front_recoveries", []) if summary_data else [],
             "safe_stop_align_x": summary_data.get("safe_stop_align_x") if summary_data else None,
             "dock_observation": samples[-1].get("dock") if active and samples else None,
         }
@@ -1263,6 +1264,7 @@ class VerticalApiController:
                         "completed_scan_rows": snap["completed_rows"],
                         "scanned_m": snap["scanned_m"],
                         "dock_return": snap.get("dock_return"),
+                        "front_recoveries": snap.get("front_recoveries", []),
                         "safe_stop_align_x": snap.get("safe_stop_align_x"),
                         "coverage_status": snap["coverage_status"],
                         "outcome": snap["outcome"],

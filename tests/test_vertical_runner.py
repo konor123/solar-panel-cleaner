@@ -885,7 +885,7 @@ def test_choose_safe_stop_x_yaw_directions_and_bias():
         (6, "stop_file", "STOP_FILE_TRIGGERED"),
     ],
 )
-def test_emergency_stop_on_slope_aligns_to_x_before_final_stop(tmp_path, target_leg_idx, mode, expected_prefix):
+def test_front_hazard_blocks_pivot_but_operator_stop_still_aligns(tmp_path, target_leg_idx, mode, expected_prefix):
     imu = MockImuReader()
     stop_file = tmp_path / "stop"
     t = [0.0]
@@ -931,6 +931,14 @@ def test_emergency_stop_on_slope_aligns_to_x_before_final_stop(tmp_path, target_
     assert str(summary["abort_reason"]).startswith(expected_prefix)
     assert summary["legs_completed"] == target_leg_idx
     info = summary["safe_stop_align_x"]
+    if mode != "stop_file":
+        assert not info["attempted"] and not info["performed"]
+        assert ctrl.stopped_cleanly and summary["legs"][-1]["leg_idx"] == target_leg_idx
+        if mode == "tof_edge_400":
+            assert summary["front_recoveries"][0]["pulses"] == 3
+        else:
+            assert not summary["front_recoveries"]
+        return
     assert info["attempted"] is True and info["performed"] is True and info["status"] == "OK"
     assert abs(wrap_deg(0.0 - imu.yaw_deg)) <= 5.0
     assert ctrl.stopped_cleanly is True
@@ -942,7 +950,7 @@ def test_emergency_stop_on_slope_aligns_to_x_before_final_stop(tmp_path, target_
 
 
 def test_safe_stop_align_skips_unsafe_faults_and_honors_hard_stop(tmp_path):
-    assert should_align_x_on_abort("TOF_EDGE:TOF4=65535") is True
+    assert not should_align_x_on_abort("TOF_EDGE:TOF4=65535")
     assert should_align_x_on_abort("STOP_FILE_TRIGGERED") is True
     for unsafe in (
         "DRIVER_FAULT:m1=1",
