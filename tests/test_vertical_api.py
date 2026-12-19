@@ -170,7 +170,6 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
             assert st["vertical_config"]["downhill_scale"] == 0.50
             assert st["vertical_config"]["horizontal_scale"] == 0.70
-            assert st["vertical_config"]["turn_uphill_bias"] is True
             assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
             assert st["vertical_config"]["vision_max_trim_deg"] == 2.5
@@ -201,7 +200,6 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
         assert vp["x_uphill_yaw_bias_deg"] == 0.0
-        assert vp["turn_uphill_bias"] is True
         assert vp["reverse_arc_turn"] is False
         assert vp["cruise_code"] == 14
         assert vp["slow_code"] == 13
@@ -285,7 +283,6 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
         assert live_st["vertical_config"]["downhill_scale"] == 0.50
         assert live_st["vertical_config"]["horizontal_scale"] == 0.70
-        assert live_st["vertical_config"]["turn_uphill_bias"] is True
         assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"
         assert live_st["vertical_config"]["vision_max_trim_deg"] == 2.5
@@ -470,8 +467,20 @@ def test_serial_tof_keeper_defaults_cover_mcu_fail_latency():
     assert keeper.poll_interval_s == 2.0
 
 
-@pytest.mark.parametrize("basis,expected_outcome", [("vision", "RETURNED"), ("encoder", "RETURN_UNVERIFIED"), ("tof1", "RETURNED")])
-def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path, basis, expected_outcome):
+@pytest.mark.parametrize(
+    "dock_return,expected_outcome",
+    [
+        ({"completion_basis": "vision", "visual_pose_verified": True}, "RETURNED"),
+        ({"completion_basis": "vision", "visual_pose_verified": True, "tof1_confirmed": False}, "RETURNED"),
+        ({"completion_basis": "vision", "visual_pose_verified": False}, "RETURN_UNVERIFIED"),
+        ({"completion_basis": "encoder"}, "RETURN_UNVERIFIED"),
+        ({"completion_basis": "tof1", "tof1_confirmed": True}, "RETURNED"),
+        ({"completion_basis": "tof1", "tof1_confirmed": False}, "RETURN_UNVERIFIED"),
+        ({}, "RETURN_UNVERIFIED"),
+        (None, "RETURN_UNVERIFIED"),
+    ],
+)
+def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path, dock_return, expected_outcome):
     class UpstreamHandler(BaseHTTPRequestHandler):
         def log_message(self, *_args: Any) -> None:
             return
@@ -547,13 +556,15 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path, 
         log.write_text(json.dumps(row) + "\n")
         assert controller.coverage_status()["fusion"]["states"]["rear"] == "UNKNOWN"
         running["flag"] = False
+        summary_doc: dict[str, Any] = {"status": "COMPLETED", "abort_reason": None}
+        if dock_return is not None:
+            summary_doc["dock_return"] = dock_return
         (job_runs["dir"] / "vertical_20261218T000000Z_summary.json").write_text(
-            json.dumps({"status": "COMPLETED", "abort_reason": None,
-                        "dock_return": {"completion_basis": basis, "visual_pose_verified": basis == "vision",
-                                        **({"tof1_confirmed": True} if basis == "tof1" else {})}}),
+            json.dumps(summary_doc),
             encoding="utf-8",
         )
 
+        expected_visual = bool(dock_return and dock_return.get("visual_pose_verified"))
         for _poll in range(2):
             code, st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r3/status")
             assert code == 200
@@ -561,7 +572,8 @@ def test_vertical_api_preserves_terminal_coverage_status_across_polls(tmp_path, 
             assert st["square_job"]["state"] == "COMPLETED"
             assert st["square_job"]["result"]["coverage_status"] == "COMPLETED"
             assert st["square_job"]["result"]["outcome"] == expected_outcome
-            assert st["square_job"]["result"]["dock_return"]["visual_pose_verified"] == (basis == "vision")
+            if dock_return is not None:
+                assert bool(st["square_job"]["result"]["dock_return"].get("visual_pose_verified")) is expected_visual
     finally:
         api.shutdown()
         api.server_close()
@@ -597,7 +609,6 @@ def test_systemd_run_launcher_forwards_vision_flags(monkeypatch, tmp_path: Path)
         x_uphill_wheel_ratio=0.988,
         exit_dock_uphill_bonus=0.05,
         x_uphill_yaw_bias_deg=0.0,
-        turn_uphill_bias=True,
         reverse_arc_turn=False,
         cruise_code=14,
         slow_code=13,

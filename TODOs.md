@@ -1,27 +1,27 @@
 # Solar Panel Cleaner 작업 목록 (TODOs)
 
-> **현재 안전 상태: P0 미통과 (NO-GO)**
-> P0 안전 게이트를 모두 통과하기 전까지 무가드 실주행·자율 후진·무인 자동충전을 금지한다. 상세 안전 기준과 판정표는 [docs/spec/02-hardware-protocol-and-safety.md](docs/spec/02-hardware-protocol-and-safety.md) 및 [docs/spec/04-field-test-runbook.md](docs/spec/04-field-test-runbook.md)를 따른다.
+> **현재 단계: P1 이중 스케일 비전 슬립 보정 주행**
+> 미검증 상태의 실주행·자율 후진·무인 자동충전은 허용하지 않는다. 상세 안전 기준과 판정표는 [docs/spec/02-hardware-protocol-and-safety.md](docs/spec/02-hardware-protocol-and-safety.md) 및 [docs/spec/04-field-test-runbook.md](docs/spec/04-field-test-runbook.md)를 따른다.
 
 ---
 
 ## 완료된 기준선 (문서 · 명세 · 계약 테스트)
 
 - [x] 실물 하드웨어·ROS 2·센서·테스트베드 감사 및 현장 기준선 문서화 ([docs/HARDWARE_AND_SYSTEM_AUDIT.md](docs/HARDWARE_AND_SYSTEM_AUDIT.md), [docs/FIELD_TEST_BASELINE.md](docs/FIELD_TEST_BASELINE.md), [docs/HARDWARE_SPECS_AND_INTERFACES.md](docs/HARDWARE_SPECS_AND_INTERFACES.md))
-- [x] P0–P3 자율주행 상세 계획 수립 ([docs/PLAN.md](docs/PLAN.md), 수평 `X`축 왕복 우선 및 `Y`축 자동 전환 금지 반영)
+- [x] P1–P3 자율주행 상세 계획 수립 ([docs/PLAN.md](docs/PLAN.md), 수평 `X`축 왕복 우선 및 `Y`축 자동 전환 금지 반영)
 - [x] ROS 2 Humble 인터페이스 스키마(`src/spc_interfaces/`: `.msg` 8종, `.srv` 2종) 및 무출력 안전 기본 파라미터([config/spc_params.yaml](config/spc_params.yaml)) 정의
 - [x] 상세 기술 명세 및 현장 테스트 런북 작성 ([docs/spec/README.md](docs/spec/README.md), `01`–`04`)
-- [x] 순수 Python 핵심 안전·프로토콜·위치추정·제어·도킹·세로 주행 모듈 및 단위·회귀 테스트 스위트 620건 구현·통과 (`pytest -q`)
+- [x] 순수 Python 핵심 안전·프로토콜·위치추정·제어·도킹·세로 주행 모듈 및 빠른 단위·회귀 테스트 구현
 
 ---
 
 ## [비구동 재생 및 기록 검사](docs/OFFLINE_TESTS.md)
 
 - [x] Stage 0 합성 rosbag에서 양안·IMU 토픽, 프레임 ID, 주기와 최대 공백 검증
-- [x] P0 직렬 질의 모의 스케줄링, 30분 가상 부하·지연·재연결 시험과 수동 리셋·구세션 차단 ROS 2 격리 시험
+- [x] 직렬 질의 모의 스케줄링·지연·재연결 시험과 수동 리셋·구세션 차단 ROS 2 격리 시험
 - [x] P1 영상–격자–위치 무결성 ROS 2 격리 재생, 수평 직선 경로와 차선 이동 영역 검사, 계측 코드 쌍 기반 크랩 보정 모의 시험
 - [x] P2 이중 태그 원근 투영과 인계 범위, 비통전 포획 상태 전이 및 실패 후 재시도 차단 모의 시험
-- [x] 정적 TF·승인 영역 입력 검사와 하향 ToF, 무전원 유지, 인코더, 고장 주입, 양안 처리 부하, 비통전 포획 기록 판정 도구 검증
+- [x] 정적 TF·승인 영역 입력 검사와 하향 ToF, 무전원 유지, 인코더, 고장 주입, 양안 처리 부하, 비통전 포획 기록 판정 도구 구현
 
 ## Stage 0: 온보드 빌드 및 비구동 `shadow` 관측
 
@@ -93,5 +93,5 @@
 
 ## P3: 외곽 엣지 인식 및 교집합 매핑 (여유 시 · 1순위 축소 대상)
 
-- [ ] P0–P2 안정화 이후 잔여 일정 확보 시 `spc_mapping` 구현 (`20 mm` 셀 `nav_msgs/OccupancyGrid`, 미관측 `-1`, 내부 이음매·도크 제외, 승인 안전 경계 다각형 교집합 전용)
+- [ ] P1–P2 안정화 이후 잔여 일정 확보 시 `spc_mapping` 구현 (`20 mm` 셀 `nav_msgs/OccupancyGrid`, 미관측 `-1`, 내부 이음매·도크 제외, 승인 안전 경계 다각형 교집합 전용)
 - [ ] 오프라인 재생 대조로 줄자 실측 대비 법선 `p95`·최대 오차, 패널 외부 오분류율, 경계 누락률 평가

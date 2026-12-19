@@ -1,6 +1,6 @@
-# 02. 하드웨어 프로토콜 및 P0 안전 게이트 명세
+# 02. 하드웨어 프로토콜 및 안전 게이트 명세
 
-- **적용 범위**: `/dev/ttyS5` 직렬 프로토콜(`AI_CR02_v1.0`), `IMU760` 프레임 파싱, 독립 브리지 실기 전환 조건, P0 안전 상태 머신, 정지거리·ToF·롤러·후진·전장 차단 계약
+- **적용 범위**: `/dev/ttyS5` 직렬 프로토콜(`AI_CR02_v1.0`), `IMU760` 프레임 파싱, 독립 브리지 실기 전환 조건, 안전 상태 머신, 정지거리·ToF·롤러·후진·전장 차단 계약
 - **근거 표기**: `[관측]`(실기 로그·전신 직접 확인), `[사양]`(데이터시트·회로도), `[설정]`(설정 파일), `[계산]`(이론·기하 산출), `[미확인]`(벤치·현장 계측 대기)
 - **계약 구현체**: [ai_cr02.py](../../src/spc_hw_bridge/spc_hw_bridge/ai_cr02.py), [safety_gate.py](../../src/spc_safety/spc_safety/safety_gate.py), [spc_params.yaml](../../config/spc_params.yaml)
 
@@ -68,7 +68,7 @@
 - 단일 비차단 직렬 스케줄러 우선순위:
   1. **최우선**: 정지 요청은 대기 중인 주행 명령보다 먼저 처리한다. `0x61`(`MOTORS_STOP`)의 실동작과 제동력 인계를 벤치에서 확인한 후 정지 시퀀스에 사용한다. 독립 E-Stop 제동 회로는 직렬 송신·응답을 기다리지 않는다.
   2. **예약 슬롯**: 유효 주행 명령(`0x50`–`0x55`) 갱신.
-  3. **ToF 폴링**: `tof_all_query`가 지원되고 `<= 94 ms`로 전 채널이 갱신되면 `125 ms` 주기 후보를 적용한다. `0x70`/`0x71`/`0x72` 단일 채널 순차 질의만 지원되는 펌웨어에서는 3–4채널 합산 `228–376 ms`가 소요되어 `125 ms`–`250 ms` 마감을 충족하지 못하므로, MCU push 전환·펌웨어 일괄 질의 추가·버스 분리 전에는 저속/정지거리 예산 검증 또는 **NO-GO**로 판정한다.
+  3. **ToF 폴링**: `tof_all_query`가 지원되고 `<= 94 ms`로 전 채널이 갱신되면 `125 ms` 주기 후보를 적용한다. `0x70`/`0x71`/`0x72` 단일 채널 순차 질의만 지원되는 펌웨어에서는 3–4채널 합산 `228–376 ms`가 소요되어 `125 ms`–`250 ms` 마감을 충족하지 못하므로, MCU push 전환·펌웨어 일괄 질의 추가·버스 분리 전에는 저속/정지거리 예산 검증 또는 **운행 불가**로 판정한다.
   4. **최저 순위**: `DRIVER_QUERY`(`0x66`/`0x67`)는 최악 응답시간 + 안전 여유가 다음 ToF 마감 안에 들 때만(미확인 시 **정지 중에만**) 실행한다.
 - **독립 브리지 실기 전환 조건**
   - 기존 어댑터·웹·API와 연결하지 않는다. 제조사 서비스의 자동 시작 차단과 장치 FD 해제를 확인하고, 독립 브리지에서 원시 취득시각·단독 명령권·브레이크 체결 피드백·갱신 주기를 입증한다. Stage 0 센서 수집기는 `/dev/ttyS5`를 열지 않는다. 실제 MCU 질의는 Stage 1의 격리 시험대에서 검증한다.
@@ -76,7 +76,7 @@
 
 ---
 
-## 3. P0 안전 게이트 상태 머신 및 명령 무결성 (`SafetyGate`)
+## 3. 안전 게이트 상태 머신 및 명령 무결성 (`SafetyGate`)
 
 구현체 `src/spc_safety/spc_safety/safety_gate.py`는 다음 계약을 집행한다.
 
@@ -85,9 +85,9 @@
 | 조건 | `SafetyGate` 동작 |
 |---|---|
 | `mode != AUTONOMY` (`vendor` / `shadow`) | `run_self_test`, `arm` 거부. `arbitrate()`는 항상 `motion_allowed=false`, `roller_enable=false`, `left_code=0`, `right_code=0` 반환. |
-| `DISARMED -> SELF_TEST` | `p0_drive_ready()` 통과(4종 P0 검증 플래그 `true`, `derived_tof_deadline_ms > 0`, `flat_ground_test == false`, `ground_beyond_panel_supported == false`) + 하향 3채널 모두 설정된 상태에서 `seq`와 `acq_monotonic_ns`가 단조 증가하는 ToF 세트 수신 시 전이. |
+| `DISARMED -> SELF_TEST` | 기본 주행 사전조건 통과(4종 안전 검증 플래그 `true`, `derived_tof_deadline_ms > 0`, `flat_ground_test == false`, `ground_beyond_panel_supported == false`) + 하향 3채널 모두 설정된 상태에서 `seq`와 `acq_monotonic_ns`가 단조 증가하는 ToF 세트 수신 시 전이. |
 | `SELF_TEST -> ARMED` | `seq`·`acq_monotonic_ns`가 매 단계 갱신된 연속 `required_consecutive_tof_sets == 3` 세트 정상, `is_live_snapshot == true`, `0 <= snapshot_age_ms <= min(250, derived_tof_deadline_ms)`, `operator_confirmed == true` 모두 필요. 동일 표본 재발행은 카운트를 증가시키지 않는다. |
-| `ARMED -> FAULT_LATCHED` | 아래 고장 중 하나라도 발생하거나(`P0_PREREQUISITE_LOST` 포함) 명령 검증 실패 시 즉시 잠금(최초 고장 코드·사유 보존). 자동 복귀 없음. |
+| `ARMED -> FAULT_LATCHED` | 아래 고장 중 하나라도 발생하거나(고장 코드 `103` 포함) 명령 검증 실패 시 즉시 잠금(최초 고장 코드·사유 보존). 자동 복귀 없음. |
 | `FAULT_LATCHED -> DISARMED` | `reset_latch(fault_cleared=True, operator_confirmed=True)`만 허용. `session_id`를 회전(증가)시키고 `last_cmd_seq=0`, `consecutive_tof_sets=0`으로 초기화한 뒤 새 `SELF_TEST`부터 재개한다(직전 ToF 워터마크는 유지해 과거 표본 재사용을 차단). |
 
 ### 3.2 `arbitrate()` 고장 래치 코드 및 롤러·후진 제어
@@ -96,7 +96,7 @@
 |---:|---|---|
 | `101` | `TOF_MISSING_SET` | `ARMED` 상태에서 ToF 세트 누락 |
 | `102` | `TOF_MISSING:*` / `TOF_INVALID:*` / `TOF_STALE:*` / `TOF_STUCK:*` / `TOF_REGRESSION:*` / `TOF_OUT_OF_WINDOW:*` / `TOF_DEADLINE_UNVERIFIED` | `tof2_left`·`tof3_right`·`tof4_front` 중 누락, `status != OK`, `age > min(250 ms, derived_tof_deadline_ms)`, `seq`/시각 역전·고착, 창 이탈(예: `276 mm`) |
-| `103` | `P0_PREREQUISITE_LOST` | 무장 중 P0 필수 조건 또는 `derived_tof_deadline_ms > 0`이 해제됨 |
+| `103` | `사전조건 상실` | 무장 중 필수 안전 조건 또는 `derived_tof_deadline_ms > 0`이 해제됨 |
 | `201` | `CMD_MISSING` | 제어 후보 미수신 |
 | `202` | `EMERGENCY_STOP` | `emergency_stop == true` 또는 `source == "safety_stop"` |
 | `203` | `SESSION_MISMATCH` | `cmd.session_id != current_session_id` (`0` 또는 회전 전 구세션 포함) |
@@ -131,7 +131,7 @@ D = v * T + 0.5 * a * T^2 + (v_peak^2) / (2 * b)
 ```
 
 - 기준 예시(`a = 3.355 m/s²`, `b = 1.0 m/s²`): `v = 0.015 m/s`, `T = 0.050 s`에서 `D = 21.64 mm`, `1.5 * D = 32.46 mm`로 설정상 측방 돌출 `30 mm`를 초과한다.
-- 허용 조건: `b > 0`이고 `L > 1.5 * max(D, disp_meas) + measurement_error + hold_margin`을 만족해야만 운행을 허가한다(`is_stopping_margin_sufficient`). `b <= 0`이면 즉시 NO-GO(`math.inf`)다.
+- 허용 조건: `b > 0`이고 `L > 1.5 * max(D, disp_meas) + measurement_error + hold_margin`을 만족해야만 운행을 허가한다(`is_stopping_margin_sufficient`). `b <= 0`이면 즉시 운행 불가(`math.inf`)다.
 
 ### 4.2 ToF 창, 저상 낙차, 도크 틈 안전 조건
 

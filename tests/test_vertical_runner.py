@@ -27,7 +27,6 @@ from spc_control.vertical_runner import (
     compute_x_differential_codes,
     should_align_x_on_abort,
     tof_edge_triggered,
-    turn_uphill_drive_dir,
     wrap_deg,
     x_leg_uphill_motor,
 )
@@ -223,7 +222,6 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert runner.x_uphill_wheel_ratio == pytest.approx(0.988)
     assert runner.exit_dock_uphill_bonus == pytest.approx(0.05)
     assert runner.x_uphill_yaw_bias_deg == pytest.approx(0.0)
-    assert runner.turn_uphill_bias is True
     assert runner.reverse_arc_turn is False
     assert runner.tof_edge_mm == 175
 
@@ -277,7 +275,10 @@ def test_return_extends_limit_without_delaying_rear_guard(tmp_path):
     assert reverse["cmd_dist_cm"] == 330.0
     assert reverse["target_counts"] == 20_790_000
     assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.55)
-    assert 0.95 <= summary["dock_return"]["tof1_started_at_m"] <= 1.0
+    assert summary["dock_return"]["rear_tof_enabled"] is False
+    assert summary["dock_return"]["tof1_confirmed"] is False
+    assert summary["dock_return"]["completion_basis"] == "encoder"
+    assert not any("tof1" in chs for _mode, chs in ctrl.enable_tof_calls)
 
 
 def test_dry_run_wider_area_scales_to_eight_lanes(tmp_path):
@@ -532,12 +533,12 @@ def test_exit_dock_5pct_uphill_bonus_and_zero_code_12_in_default_dry_run(tmp_pat
     by_idx = {r["leg_idx"]: r for r in summary["legs"]}
     exit_ratio = float(by_idx[0]["x_wheel_ratio"])
     shift_ratios = [float(r["x_wheel_ratio"]) for r in summary["legs"] if r["action"] == "shift_lane"]
-    rev_ratio = float(by_idx[24]["x_wheel_ratio"])
 
-    # Only exit_dock gets the +5% uphill trim (~0.938); shift_lane & reverse_to_dock stay near 0.988.
+    # Only exit_dock gets the +5% uphill trim (~0.938); shift_lane stays near 0.988,
+    # while reverse_to_dock prioritizes damped heading control to finish within +/-1 deg.
     assert 0.88 <= exit_ratio <= 0.96
     assert all(0.94 <= sr <= 1.02 for sr in shift_ratios)
-    assert 0.97 <= rev_ratio <= 1.01
+    assert abs(float(by_idx[24]["yaw_end_deg"])) <= 1.0
     assert exit_ratio < min(shift_ratios) - 0.015
 
     records = [json.loads(line) for line in open(summary["files"]["jsonl"], encoding="utf-8") if line.strip()]
@@ -623,6 +624,21 @@ def test_controller_hard_guard_periodic_resend_eintr_and_watchdog_refresh(tmp_pa
         CMD_M2_EN,
     ]
 
+    # refresh_tracks() sends only enables while active, nothing before set_tracks or after _reset_tracks
+    ser_r = FakeSerial()
+    cr = _make_fake_ctrl(ser_r)
+    cr._send = lambda payload, pace_s=0.018: AiCr02Controller._send(cr, payload, pace_s=0.0)  # type: ignore[method-assign]
+    cr.refresh_tracks()
+    assert ser_r.writes == []
+    cr.set_tracks(0, 13, 0, 13)
+    before_ref = len(ser_r.writes)
+    cr.refresh_tracks()
+    assert [w[3] for w in ser_r.writes[before_ref:]] == [CMD_M1_EN, CMD_M2_EN]
+    cr._reset_tracks()
+    before_rst = len(ser_r.writes)
+    cr.refresh_tracks()
+    assert len(ser_r.writes) == before_rst
+
     # 2. EINTR handling on flush(): retries up to 2 times without duplicating write()
     ser2 = FakeSerial(flush_eintr_failures=2)
     c2 = _make_fake_ctrl(ser2)
@@ -703,32 +719,19 @@ def test_controller_hard_guard_periodic_resend_eintr_and_watchdog_refresh(tmp_pa
             pytest.fail(f"Missing set_tracks immediately before in-motion query_driver at {i}: {evs[i-2:i+2]}")
 
 
-def test_turn_uphill_bias_directions_for_all_four_quadrants():
-    # 1. turn_uphill (0 -> -90): forward moves +Y uphill => dir=1 boosted to 14
-    d1 = turn_uphill_drive_dir(-90.0, -90)
-    assert d1 == 1
-    assert compute_turn_command(-85.0, turn_code=13, slow_turn_code=13, uphill_bias_dir=d1, uphill_boost_code=14) == (0, 13, 1, 14)
-
-    # 2. turn_across after uphill (-90 -> 0): forward moves +Y uphill => dir=1 boosted to 14
-    d2 = turn_uphill_drive_dir(0.0, 90)
-    assert d2 == 1
-    assert compute_turn_command(85.0, turn_code=13, slow_turn_code=13, uphill_bias_dir=d2, uphill_boost_code=14) == (1, 14, 0, 13)
-
-    # 3. turn_into_lane before downhill (0 -> +90): reverse moves +Y uphill => dir=0 boosted to 14
-    d3 = turn_uphill_drive_dir(90.0, 90)
-    assert d3 == 0
-    assert compute_turn_command(85.0, turn_code=13, slow_turn_code=13, uphill_bias_dir=d3, uphill_boost_code=14) == (1, 13, 0, 14)
-
-    # 4. turn_across after downhill (+90 -> 0): reverse moves +Y uphill => dir=0 boosted to 14
-    d4 = turn_uphill_drive_dir(0.0, -90)
-    assert d4 == 0
-    assert compute_turn_command(-85.0, turn_code=13, slow_turn_code=13, uphill_bias_dir=d4, uphill_boost_code=14) == (0, 14, 1, 13)
-
-    # Within final +/-10 deg band, settle symmetrically at (13, 13) to avoid overshoot
-    assert compute_turn_command(-8.0, turn_code=13, slow_turn_code=13, uphill_bias_dir=d1, uphill_boost_code=14) == (0, 13, 1, 13)
-    # 180-deg and 0-deg turns do not receive +Y bias
-    assert turn_uphill_drive_dir(90.0, 180) is None
-    assert turn_uphill_drive_dir(0.0, 0) is None
+def test_in_place_turn_commands_are_symmetric():
+    # Any left/right speed bias translates the body and creates a +Y offset
+    # because the route model treats every non-arc turn as a fixed pivot.
+    for yaw_err in (-179.0, -90.0, -26.0, -25.0, -8.0, 8.0, 25.0, 26.0, 90.0, 179.0):
+        m1_dir, m1_code, m2_dir, m2_code = compute_turn_command(
+            yaw_err, turn_code=14, slow_turn_code=13
+        )
+        assert m1_dir != m2_dir
+        assert m1_code == m2_code
+    assert compute_turn_command(-90.0, turn_code=14, slow_turn_code=13) == (0, 14, 1, 14)
+    assert compute_turn_command(90.0, turn_code=14, slow_turn_code=13) == (1, 14, 0, 14)
+    assert compute_turn_command(-8.0, turn_code=14, slow_turn_code=13) == (0, 13, 1, 13)
+    assert compute_turn_command(8.0, turn_code=14, slow_turn_code=13) == (1, 13, 0, 13)
 
 
 def test_return_pivot_stops_on_driver_fault(tmp_path):
@@ -782,10 +785,9 @@ def test_x_1p2_pct_default_and_exit_dock_bonus_preserved(tmp_path):
     assert summary["params"]["x_uphill_wheel_ratio"] == pytest.approx(0.988)
     exit_ratio = float(summary["legs"][0]["x_wheel_ratio"])
     shift_ratios = [float(r["x_wheel_ratio"]) for r in summary["legs"] if r["action"] == "shift_lane"]
-    rev_ratio = float(summary["legs"][-1]["x_wheel_ratio"])
     assert 0.88 <= exit_ratio <= 0.96
     assert all(0.94 <= sr <= 1.02 for sr in shift_ratios)
-    assert 0.97 <= rev_ratio <= 1.01
+    assert abs(float(summary["legs"][-1]["yaw_end_deg"])) <= 1.0
     assert exit_ratio < min(shift_ratios) - 0.015
 
 
@@ -859,18 +861,16 @@ def test_tof_edge_triggered_sustained_hold_duration():
     assert reason == "TOF_INVALID:TOF4=65535"
 
 
-def test_choose_safe_stop_x_yaw_directions_and_bias():
-    # Downhill (+90 deg): CW to 0 deg uses reverse uphill bias (dir=0)
-    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF4=400") == (0.0, pytest.approx(-90.0), 0)
-    assert choose_safe_stop_x_yaw(90.0, "STOP_FILE_TRIGGERED") == (0.0, pytest.approx(-90.0), 0)
-    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF2=400") == (0.0, pytest.approx(-90.0), 0)
-    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF3=400") == (180.0, pytest.approx(90.0), 0)
+def test_choose_safe_stop_x_yaw_directions():
+    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF4=400") == (0.0, pytest.approx(-90.0))
+    assert choose_safe_stop_x_yaw(90.0, "STOP_FILE_TRIGGERED") == (0.0, pytest.approx(-90.0))
+    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF2=400") == (0.0, pytest.approx(-90.0))
+    assert choose_safe_stop_x_yaw(90.0, "TOF_EDGE:TOF3=400") == (180.0, pytest.approx(90.0))
 
-    # Uphill (-90 deg): STOP_FILE uses forward uphill bias, TOF4 uses symmetric pivot
-    assert choose_safe_stop_x_yaw(-90.0, "STOP_FILE_TRIGGERED") == (0.0, pytest.approx(90.0), 1)
-    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF4=65535") == (0.0, pytest.approx(90.0), None)
-    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF2=65535") == (180.0, pytest.approx(-90.0), 1)
-    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF3=65535") == (0.0, pytest.approx(90.0), 1)
+    assert choose_safe_stop_x_yaw(-90.0, "STOP_FILE_TRIGGERED") == (0.0, pytest.approx(90.0))
+    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF4=65535") == (0.0, pytest.approx(90.0))
+    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF2=65535") == (180.0, pytest.approx(-90.0))
+    assert choose_safe_stop_x_yaw(-90.0, "TOF_EDGE:TOF3=65535") == (0.0, pytest.approx(90.0))
 
     # Already near X axis
     assert choose_safe_stop_x_yaw(5.0, "TOF_EDGE:TOF4=65535")[0] == 0.0

@@ -22,7 +22,7 @@
 |---|---|---|---|
 | `vendor` | 호환용 선택값 | 신규 노드 없이 종료 | 기존 서비스 시작·복원과 자동 복귀를 금지한다. |
 | `shadow` (**기본값**) | 읽기 전용 관측·오프라인 검증 | 독립 수집기 또는 격리 재생기의 센서 토픽 구독, 비전·EKF·제어 후보 계산, 격리 로그·rosbag 기록 | 구동 명령 토픽 발행, 서비스 호출, `/dev/ttyS5` 및 UVC 장치 재개방 금지. 후보는 실시간 제어 토픽이 아닌 격리 기록에만 남긴다. |
-| `autonomy` | 검증된 자율 운용 | 단일 하드웨어 소유권, 실시간 후보 명령, 안전 중재, 수동 `ARM` | 5단계 진입 절차와 P0 게이트를 모두 통과해야 한다. 이상 시 `FAULT_LATCHED`로 잠그고 수동 복구만 허용하며 `vendor`로 자동 복귀하지 않는다. |
+| `autonomy` | 검증된 자율 운용 | 단일 하드웨어 소유권, 실시간 후보 명령, 안전 중재, 수동 `ARM` | 5단계 진입 절차와 안전 사전조건을 모두 통과해야 한다. 이상 시 `FAULT_LATCHED`로 잠그고 수동 복구만 허용하며 `vendor`로 자동 복귀하지 않는다. |
 
 제조사 코어·API·웹·온디맨드 서비스를 실행 의존성에서 제외한다. 원본과 백업은 수동 복구용으로만 보존한다. 기존 명령 경로를 다시 감지하면 신규 장치 소유권 획득을 중단한다.
 
@@ -39,7 +39,7 @@ IMU는 USB 직렬 별칭을 읽기 전용으로 열고 센서 설정 명령을 �
 | 1 | 정지·물리 구속·`DISARMED` 확인 | 차량이 정지하고 물리적으로 구속되어 있으며 `SafetyState.state == STATE_DISARMED`, `motion_allowed == false`이다. |
 | 2 | 기존 소유자 종료 및 재시작 차단 | 비구동 수집기·재생기·기존 제어 서비스와 자식 프로세스가 모두 종료되고 systemd `Restart`를 포함한 자동 재시작 경로가 차단된다. 잔존 프로세스나 열린 장치 FD가 있으면 중단한다. |
 | 3 | 장치 독점 열기 | `spc_hw_bridge`만 `/dev/ttyS5`, `/dev/video49`, `/dev/video47`, `/dev/imu760`을 연다. 다른 프로세스의 동일 장치 FD, 중복 UVC 스트림, 직렬 포트 공유가 없어야 한다. |
-| 4 | 새 세션 `SELF_TEST` | 진입마다 새 `session_id`를 발급한다. `TOF2`–`TOF4`의 실제 취득 시각·채널 `seq`가 유효한 연속 3세트와 P0 검증 플래그를 확인하고, 하드웨어 상태·TF·QoS·명령 무결성 자체 점검을 통과한다. 하나라도 실패하면 `STATE_SELF_TEST`에서 `ARM`으로 진행하지 않는다. |
+| 4 | 새 세션 `SELF_TEST` | 진입마다 새 `session_id`를 발급한다. `TOF2`–`TOF4`의 실제 취득 시각·채널 `seq`가 유효한 연속 3세트와 안전 검증 플래그를 확인하고, 하드웨어 상태·TF·QoS·명령 무결성 자체 점검을 통과한다. 하나라도 실패하면 `STATE_SELF_TEST`에서 `ARM`으로 진행하지 않는다. |
 | 5 | 운용자 수동 `ARM` | 최신 라이브 `SELF_TEST` 상태와 현재 `session_id`로 `/spc/set_arm_state`를 호출한다. 운용자가 `arm=true`, `operator_confirmed=true`를 명시해야 하며, 래치 스냅샷·구세션·통신 복구 직후 상태로는 무장하지 않는다. |
 
 공통 주행 자체 점검은 `real_drop_protection_verified`, `unpowered_hold_verified`, `bms_regen_verified`, `stop_margin_verified`가 모두 `true`여야 통과한다. `flat_ground_test`와 `ground_beyond_panel_supported`는 `false`여야 한다. 자율 후진은 추가로 `rear_drop_protection_verified == true`와 승인된 `reverse_budget_mm > 0`가 필요하고, 도크 틈 진입은 `bridge_and_guides_verified == true`를 요구한다. 기본 파라미터는 이 조건을 모두 충족하지 못하므로 기본 상태에서 `ARM`은 거부된다.
@@ -66,7 +66,7 @@ DISARMED ──자체 점검 시작──▶ SELF_TEST ──운용자 수동 AR
 |---|---|---|---|
 | `spc_interfaces` | 없음 | `SafetyState`, `DriveCommand`, `TofArray`, `GridObservation`, `LocalizationHealth`, `DockingStatus`, `HardwareStatus`, `SetArmState`, `ResetSafetyLatch` | 메시지·서비스 스키마의 유일한 정의처다. 런타임 노드, 하드웨어 권한, 안전 정책을 갖지 않는다. |
 | `spc_hw_bridge` | `/spc/cmd_safe`, 보정·장치 파라미터 | `/camera/cam1/image_raw`, `/camera/sync/cam2/image_raw`, `/imu/data`, `/spc/tof_array`, `/spc/hw_status` | **유일한 하드웨어 기록자이자 센서 소유자**다. 직렬·V4L2·IMU 장치를 독점하고 실제 구동·롤러·브레이크 출력을 수행한다. 다른 패키지의 직접 장치 접근과 `/spc/cmd_candidate` 구독을 금지한다. |
-| `spc_safety` | `/spc/cmd_candidate`, `/spc/tof_array`, `/spc/hw_status`, `/spc/localization_health`, 도킹·모드·물리 안전 입력 | `/spc/cmd_safe`, `/spc/safety_state`, 두 안전 서비스 | **유일한 명령 중재자이자 래치 집행자**다. P0 다중 채널 감시, 소프트 지오펜스, 후보 명령 TTL·세션·속도 검증을 수행한다. 하드웨어 장치를 직접 열지 않고 `spc_hw_bridge`에만 안전 명령을 보낸다. |
+| `spc_safety` | `/spc/cmd_candidate`, `/spc/tof_array`, `/spc/hw_status`, `/spc/localization_health`, 도킹·모드·물리 안전 입력 | `/spc/cmd_safe`, `/spc/safety_state`, 두 안전 서비스 | **유일한 명령 중재자이자 래치 집행자**다. 다중 채널 감시, 소프트 지오펜스, 후보 명령 TTL·세션·속도 검증을 수행한다. 하드웨어 장치를 직접 열지 않고 `spc_hw_bridge`에만 안전 명령을 보낸다. |
 | `spc_vision` | 전·후방 영상, 카메라 보정 파라미터 | `/spc/grid_observation`, 후방 태그·지지면 관측, P3 외곽 관측 | 전방 셀/이음매와 후방 도킹 관측을 독립 생성한다. 위치 추정기나 명령 중재기를 겸하지 않으며 장치 재개방·구동 출력을 금지한다. |
 | `spc_localization` | `/spc/grid_observation`, `/imu/data`, 휠 오도메트리, VO 관측 | `/spc/localization_health`, 패널 평면 pose·twist, localization TF | 5상태 EKF와 `E < 80 mm` 무결성 게이트의 단일 소유자다. VO는 이상 감시에만 사용하고 무결성 게이트를 우회해 융합하지 않는다. |
 | `spc_control` | `/spc/safety_state`, 위치 추정·격자 관측, ToF 여유, 승인 지도 | `source=SOURCE_CONTROL`인 `/spc/cmd_candidate` | 수평 커버리지, `+Y` 차선 이동 가드, 도크 회피, 이산 코드 LUT 후보를 생성한다. `/spc/cmd_safe` 발행, 서비스 호출, 직접 하드웨어 기록을 금지한다. |
@@ -344,34 +344,31 @@ uint8 PHASE_FAULT=6
 
 ### 불변 안전 기본값
 
-```yaml
-system:
-  mode: shadow
-  workspace_root: /userdata/solar_panel_cleaner_ws
-  ros_domain_id: 42
-  rmw_implementation: rmw_fastrtps_cpp
+`config/spc_params.yaml`의 안전 게이트 및 기본 운용값:
 
-p0_gates:
-  real_drop_protection_verified: false
-  unpowered_hold_verified: false
-  bms_regen_verified: false
-  stop_margin_verified: false
-  rear_drop_protection_verified: false
-  bridge_and_guides_verified: false
-  flat_ground_test: false
-  ground_beyond_panel_supported: false
-  reverse_budget_mm: 0.0
-  derived_tof_deadline_ms: 0.0
-  roller_default_enabled: false
-  required_consecutive_valid_tof_sets: 3
-  min_hold_duration_s: 600.0
-  max_hold_creep_mm: 2.0
+| 필드 | 기본값 |
+|---|---|
+| `system.mode` | `shadow` |
+| `system.workspace_root` | `/userdata/solar_panel_cleaner_ws` |
+| `system.ros_domain_id` | `42` |
+| `system.rmw_implementation` | `rmw_fastrtps_cpp` |
+| `real_drop_protection_verified` | `false` |
+| `unpowered_hold_verified` | `false` |
+| `bms_regen_verified` | `false` |
+| `stop_margin_verified` | `false` |
+| `rear_drop_protection_verified` | `false` |
+| `bridge_and_guides_verified` | `false` |
+| `flat_ground_test` | `false` |
+| `ground_beyond_panel_supported` | `false` |
+| `reverse_budget_mm` | `0.0` |
+| `derived_tof_deadline_ms` | `0.0` |
+| `roller_default_enabled` | `false` |
+| `required_consecutive_valid_tof_sets` | `3` |
+| `min_hold_duration_s` | `600.0` |
+| `max_hold_creep_mm` | `2.0` |
+| `control.auto_vertical_fallback_allowed` | `false` |
 
-control:
-  auto_vertical_fallback_allowed: false
-```
-
-- `p0_gates.*_verified`는 전부 `false`가 기본이다. 실측 합격 증거 없이 `true`로 바꾸지 않는다.
+- `*_verified` 안전 검증 플래그는 전부 `false`가 기본이다. 실측 합격 증거 없이 `true`로 바꾸지 않는다.
 - `reverse_budget_mm: 0.0`은 자율 후진 거리·속도 예산이 없음을 뜻한다. 후방 하향 감시와 연속 지지 검증 전에는 증가시키지 않는다.
 - `roller_default_enabled: false`이며 부팅·고장·정지·도킹·통신 상실·재기동 시 롤러는 기본 OFF다.
 - `auto_vertical_fallback_allowed: false`이므로 수평 주행 실패 시 수직 왕복으로 자동 전환하지 않는다.

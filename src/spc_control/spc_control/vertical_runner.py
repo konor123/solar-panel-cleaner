@@ -45,8 +45,8 @@ for _candidate in _source_dirs:
         if _cand_str not in sys.path:
             sys.path.insert(0, _cand_str)
 
-from spc_control.dock_return import (DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_STOP_MM, DockDecision,
-                                     DockReturnGuide, RearDockFeed, stationary_view, valid_rear_range)
+from spc_control.dock_return import (DOCK_PROXIMITY_SPAN, DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_STOP_MM,
+                                     DockDecision, DockReturnGuide, RearDockFeed, stationary_view, valid_rear_range)
 from spc_control.run_video import RecordingPreview, RunVideo
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, vertical_route
 from spc_control.vision_travel import VisionTravel
@@ -142,6 +142,10 @@ DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
 DOCK_TOF_START_M = 1.0
 DOCK_SENSOR_READY_TIMEOUT_S = 3.0
+DOCK_YAW_LEAD_S = 0.25
+DOCK_YAW_LEAD_CAP_DEG = 2.5
+DOCK_GUIDE_DEADBAND_DEG = 0.50
+DOCK_ROUTE_DEADBAND_DEG = 0.50
 RETREAT_MAX_M = 0.06
 RETREAT_PULSE_S = 0.12
 RETREAT_REAR_MIN_MM = 250
@@ -343,48 +347,25 @@ def compute_x_differential_codes(
     return _apply(None)
 
 
-def turn_uphill_drive_dir(target_yaw_imu_deg: float, turn_deg: int) -> int | None:
-    """Return motor drive dir (1=forward, 0=reverse) pushing uphill (+Y) during a 90-deg turn."""
-    if turn_deg == 0 or abs(turn_deg) >= 170:
-        return None
-    mid_yaw_deg = wrap_deg(target_yaw_imu_deg - 0.5 * turn_deg)
-    # In IMU yaw coords: -90 deg faces +Y uphill, +90 deg faces -Y downhill.
-    uphill_proj = -math.sin(math.radians(mid_yaw_deg))
-    if uphill_proj > 0.2:
-        return 1
-    if uphill_proj < -0.2:
-        return 0
-    return None
-
-
 def compute_turn_command(
     yaw_err_deg: float,
     turn_code: int = 13,
     slow_turn_code: int = MIN_DRIVE_CODE,
     slow_band_deg: float = 25.0,
-    *,
-    uphill_bias_dir: int | None = None,
-    uphill_boost_code: int | None = None,
-    bias_min_err_deg: float = 10.0,
 ) -> tuple[int, int, int, int]:
-    """Return (m1_dir, m1_code, m2_dir, m2_code) for in-place yaw correction."""
+    """Return equal-and-opposite track commands for an in-place yaw correction.
+
+    Equal track speeds are required: any left/right speed bias translates the
+    body and produces a +Y offset while the route assumes a fixed pivot.
+    """
     eff_turn = max(MIN_DRIVE_CODE, int(turn_code))
     eff_slow = max(MIN_DRIVE_CODE, int(slow_turn_code))
     code = eff_slow if abs(yaw_err_deg) <= slow_band_deg else eff_turn
-    m1_dir, m2_dir = (0, 1) if yaw_err_deg < 0.0 else (1, 0)
-    m1_code = code
-    m2_code = code
-    if uphill_bias_dir is not None and abs(yaw_err_deg) > bias_min_err_deg:
-        boost = clamp_code(
-            uphill_boost_code if uphill_boost_code is not None else eff_turn + 1,
-            MIN_DRIVE_CODE,
-            16,
-        )
-        if m1_dir == uphill_bias_dir:
-            m1_code = max(m1_code, boost)
-        if m2_dir == uphill_bias_dir:
-            m2_code = max(m2_code, boost)
-    return (m1_dir, m1_code, m2_dir, m2_code)
+    if yaw_err_deg < 0.0:
+        # CW / RIGHT turn (-yaw): LEFT (M2) forward, RIGHT (M1) reverse
+        return (0, code, 1, code)
+    # CCW / LEFT turn (+yaw): RIGHT (M1) forward, LEFT (M2) reverse
+    return (1, code, 0, code)
 
 
 def tof_edge_triggered(
@@ -465,16 +446,16 @@ def should_align_x_on_abort(abort_reason: str | None) -> bool:
 def choose_safe_stop_x_yaw(
     current_yaw_deg: float,
     abort_reason: str | None = None,
-) -> tuple[float, float, int | None]:
-    """Select (target_x_yaw_deg, yaw_err_deg, uphill_bias_dir) to park across the slope."""
+) -> tuple[float, float]:
+    """Select (target_x_yaw_deg, yaw_err_deg) to park across the slope."""
     if abort_reason:
         abort_reason = abort_reason.replace("TOF_INVALID:", "TOF_EDGE:", 1)
     err_0 = wrap_deg(0.0 - current_yaw_deg)
     err_180 = wrap_deg(180.0 - current_yaw_deg)
     if abs(err_0) <= SAFE_STOP_X_TOL_DEG:
-        return 0.0, err_0, None
+        return 0.0, err_0
     if abs(err_180) <= SAFE_STOP_X_TOL_DEG:
-        return 180.0, err_180, None
+        return 180.0, err_180
     if 75.0 <= abs(current_yaw_deg) <= 105.0:
         if abort_reason and abort_reason.startswith("TOF_EDGE:TOF2"):
             target_yaw = 180.0 if current_yaw_deg < 0.0 else 0.0
@@ -484,11 +465,7 @@ def choose_safe_stop_x_yaw(
             target_yaw = 0.0
     else:
         target_yaw = 0.0 if abs(err_0) <= abs(err_180) else 180.0
-    yaw_err = wrap_deg(target_yaw - current_yaw_deg)
-    uphill_dir = turn_uphill_drive_dir(target_yaw, int(round(yaw_err)))
-    if abort_reason and abort_reason.startswith("TOF_EDGE:TOF4") and current_yaw_deg < 0.0 and uphill_dir == 1:
-        uphill_dir = None
-    return target_yaw, yaw_err, uphill_dir
+    return target_yaw, wrap_deg(target_yaw - current_yaw_deg)
 
 
 @dataclass(frozen=True)
@@ -943,6 +920,13 @@ class AiCr02Controller:
         self._send(bytes([CMD_M1_EN, 0x01]))
         self._send(bytes([CMD_M2_EN, 0x01]))
 
+    def refresh_tracks(self) -> None:
+        """Re-assert motor enable keepalive without changing active direction or speed."""
+        if self._last_m1_dir is None or self._last_m2_dir is None:
+            return
+        self._send(bytes([CMD_M1_EN, 0x01]))
+        self._send(bytes([CMD_M2_EN, 0x01]))
+
     def query_driver(self, bus_cmd: int, timeout_s: float = 0.45) -> DriverStatus:
         """Query 0x66 (M1 right) or 0x67 (M2 left) and parse ASCII telemetry."""
         self._drain_into_parser(0.0)
@@ -1091,7 +1075,6 @@ class VerticalTrialRunner:
         x_uphill_wheel_ratio: float = 0.988,
         exit_dock_uphill_bonus: float = 0.05,
         x_uphill_yaw_bias_deg: float = 0.0,
-        turn_uphill_bias: bool = True,
         reverse_arc_turn: bool = False,
         tof_edge_mm: int = 175,
         tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S,
@@ -1141,7 +1124,6 @@ class VerticalTrialRunner:
         self.x_uphill_wheel_ratio = x_uphill_wheel_ratio
         self.exit_dock_uphill_bonus = exit_dock_uphill_bonus
         self.x_uphill_yaw_bias_deg = x_uphill_yaw_bias_deg
-        self.turn_uphill_bias = turn_uphill_bias
         if reverse_arc_turn:
             raise ValueError("reverse_arc_turn is no longer supported")
         self.reverse_arc_turn = False
@@ -1156,6 +1138,7 @@ class VerticalTrialRunner:
         self.vision_seam_cooldown_s = float(vision_seam_cooldown_s)
         self.dock_source = dock_source
         self._dock_guide: DockReturnGuide | None = None
+        self._dock_return_start_s: float | None = None
         self._dock_stats: dict[str, Any] = {}
         self.vision_source = vision_source
         self._active_vision_ctrl: VisionLaneController | None = None
@@ -1304,7 +1287,7 @@ class VerticalTrialRunner:
                 "abort_reason": abort_reason,
             }
         snap0 = self.imu.snapshot()
-        target_yaw, init_err, uphill_dir = choose_safe_stop_x_yaw(snap0.yaw_deg, abort_reason)
+        target_yaw, init_err = choose_safe_stop_x_yaw(snap0.yaw_deg, abort_reason)
         if abs(init_err) <= SAFE_STOP_X_TOL_DEG:
             return None, {
                 "attempted": False,
@@ -1321,7 +1304,6 @@ class VerticalTrialRunner:
         align_status = "OK"
         eff_turn_code = max(MIN_DRIVE_CODE, self.turn_code)
         stall_since: float | None = None
-        uphill_bias = uphill_dir if self.turn_uphill_bias else None
         try:
             self.ctrl.prepare_drive()
             while True:
@@ -1351,13 +1333,10 @@ class VerticalTrialRunner:
                         stall_since = None
                 else:
                     stall_since = None
-                boost_code = clamp_code(eff_turn_code + 1, MIN_DRIVE_CODE, 16)
                 m1_dir, m1_code, m2_dir, m2_code = compute_turn_command(
                     yaw_err,
                     turn_code=eff_turn_code,
                     slow_turn_code=eff_turn_code,
-                    uphill_bias_dir=uphill_bias,
-                    uphill_boost_code=boost_code,
                 )
                 self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
                 jf.write(
@@ -1520,11 +1499,19 @@ class VerticalTrialRunner:
                                  or not isinstance(self.ctrl, MockAiCr02Controller))
         dock_feed = None
         self._dock_guide = None
-        self._dock_stats = {"required": guided, "visual_pose_verified": False,
-                            "guided_samples": 0, "route_samples": 0}
-        self._dock_stats["tof1_confirmed"] = False
-        self._dock_stats["stop_threshold_mm"] = DOCK_STOP_MM
-        self._dock_stats["tof1_start_distance_m"] = DOCK_TOF_START_M
+        self._dock_return_start_s = None
+        self._dock_stats = {
+            "required": guided,
+            "rear_tof_enabled": False,
+            "tof1_confirmed": False,
+            "visual_pose_verified": False,
+            "guided_samples": 0,
+            "route_samples": 0,
+            "vision_fault_count": 0,
+            "vision_faults": [],
+            "stop_threshold_mm": DOCK_STOP_MM,
+            "proximity_span_threshold": DOCK_PROXIMITY_SPAN,
+        }
         if guided and self.dock_source is None and record_video:
             try:
                 dock_feed = RearDockFeed()
@@ -1609,7 +1596,8 @@ class VerticalTrialRunner:
                 else:
                     self.ctrl.prepare_drive()
                 for idx, leg in enumerate(route if not initial_stop else ()):
-                    if guided and leg.action == "reverse_to_dock" and self._dock_guide is None:
+                    if guided and leg.action in ("turn_for_reverse", "reverse_to_dock") and self._dock_guide is None:
+                        self._dock_return_start_s = self._clock()
                         if dock_feed is not None:
                             try:
                                 dock_feed.start()
@@ -1713,7 +1701,6 @@ class VerticalTrialRunner:
                 "x_uphill_wheel_ratio": self.x_uphill_wheel_ratio,
                 "exit_dock_uphill_bonus": self.exit_dock_uphill_bonus,
                 "x_uphill_yaw_bias_deg": self.x_uphill_yaw_bias_deg,
-                "turn_uphill_bias": self.turn_uphill_bias,
                 "reverse_arc_turn": self.reverse_arc_turn,
                 "tof_edge_mm": self.tof_edge_mm,
                 "side_tof_guard": self.side_tof_guard,
@@ -1927,10 +1914,6 @@ class VerticalTrialRunner:
         fault_sample = None
         cycle = 0
         min_effective_slow = max(MIN_DRIVE_CODE, self.turn_code - 1)
-        uphill_dir = None
-        if self.turn_uphill_bias and leg.action != "turn_for_reverse":
-            uphill_dir = turn_uphill_drive_dir(target_yaw_imu, leg.turn_deg)
-        boost_code = clamp_code(self.turn_code + 1, MIN_DRIVE_CODE, 16)
         stall_since: float | None = None
         while True:
             stop_reason = self._check_stop()
@@ -1976,8 +1959,6 @@ class VerticalTrialRunner:
                 yaw_err,
                 turn_code=self.turn_code,
                 slow_turn_code=min_effective_slow,
-                uphill_bias_dir=uphill_dir,
-                uphill_boost_code=boost_code,
             )
             self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
 
@@ -2084,14 +2065,32 @@ class VerticalTrialRunner:
         except TypeError:
             return self.ctrl.query_driver(bus_cmd)
 
+    def _refresh_tracks_if_driving(self, m_dir: int, m1_code: int, m2_code: int) -> None:
+        if self._check_stop():
+            return
+        if hasattr(self.ctrl, "refresh_tracks"):
+            self.ctrl.refresh_tracks()
+        else:
+            self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+
     def _poll_both_drivers(
-        self, m_dir: int, m1_code: int, m2_code: int, cycle: int, *, refresh: bool = True
+        self,
+        m_dir: int,
+        m1_code: int,
+        m2_code: int,
+        cycle: int,
+        *,
+        refresh: bool = True,
+        keepalive_only: bool = False,
     ) -> tuple[DriverStatus, DriverStatus]:
         channels = (CMD_DRIVER_BUS4, CMD_DRIVER_BUS5)
         readings = {}
         for channel in (channels if cycle % 2 == 0 else reversed(channels)):
             if refresh and not self._check_stop():
-                self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+                if keepalive_only:
+                    self._refresh_tracks_if_driving(m_dir, m1_code, m2_code)
+                else:
+                    self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
             readings[channel] = self._query_driver_in_motion(channel)
         return readings[CMD_DRIVER_BUS4], readings[CMD_DRIVER_BUS5]
 
@@ -2132,8 +2131,6 @@ class VerticalTrialRunner:
             self._dock_stats["tof1_sentinel_streak"] = streak
             if rear in RANGE_SENTINELS:
                 self._dock_stats["tof1_sentinel_count"] = self._dock_stats.get("tof1_sentinel_count", 0) + 1
-            if valid_rear_range(rear) and rear <= DOCK_STOP_MM:
-                return None, "DOCK_REAR_OBSTACLE"
             if not valid_rear_range(rear):
                 reason = "DOCK_REAR_RANGE_UNAVAILABLE"
                 self._sleep(.1)
@@ -2247,10 +2244,36 @@ class VerticalTrialRunner:
 
         returning = leg.reverse and leg.action == "reverse_to_dock"
         dock = self._dock_guide if returning else None
+        dock_since = self._dock_return_start_s if self._dock_return_start_s is not None else t0
         rear_active = False
-        saw_clear = False
+        tracks_driving = False
         if returning:
             self._dock_stats["extra_reverse_m"] = leg.x_m
+            if any(d.fault not in (None, 0) for d in (drv1_0, drv2_0)):
+                status, reason = "ABORTED", f"DRIVER_FAULT:m1={drv1_0.fault},m2={drv2_0.fault}"
+            elif any(not d.ack or d.fault is None for d in (drv1_0, drv2_0)):
+                missing = []
+                for motor, d in (("m1", drv1_0), ("m2", drv2_0)):
+                    if d.pos is None:
+                        missing.append(f"{motor}.pos")
+                    if d.fault is None:
+                        missing.append(f"{motor}.fault")
+                    if not d.ack:
+                        missing.append(f"{motor}.ack")
+                self._dock_stats["missing_driver_fields"] = missing
+                status, reason = "ABORTED", "DOCK_ENCODER_UNAVAILABLE"
+            elif stop_reason := self._check_stop():
+                status, reason = "ABORTED", stop_reason
+            else:
+                pre_tof4 = self.ctrl.query_tof("tof4")
+                pre_front = front_hazard({"tof4": pre_tof4}, self.tof_edge_mm)
+                if pre_front:
+                    status, reason = "ABORTED", pre_front
+                    fault_sample = {
+                        "t_s": round(self._clock() - run_t0, 3), "leg_idx": idx, "action": leg.action,
+                        "yaw_deg": round(snap0.yaw_deg, 2), "target_yaw_deg": target_yaw_imu,
+                        "tof_mm": {"tof4": pre_tof4}, "abort_reason": pre_front,
+                    }
         if cleaning:
             for motor, driver in (("m1", drv1_0), ("m2", drv2_0)):
                 if driver.fault != 0:
@@ -2284,25 +2307,37 @@ class VerticalTrialRunner:
                 stop_cmd_avg = fwd_avg
                 break
 
+            to_origin = 0.0
+            remaining_m = max(0.0, remaining / (self.counts_per_meter * scale))
+            rear_mm = None
+            rear_stamp = None
             if returning:
-                # The extra reverse allowance is beyond the dock, outside the approach distance.
                 to_origin = -prev_xy[0] - progress / (self.counts_per_meter * scale)
-                if not rear_active and to_origin <= DOCK_TOF_START_M:
-                    if cycle:
+                if rear_active:
+                    if tracks_driving:
+                        self._refresh_tracks_if_driving(m_dir, m1_code, m2_code)
+                    rear_mm = self.ctrl.query_tof("tof1")
+                    rear_stamp = self._clock()
+                    self._dock_stats["approach_tof1_mm"] = rear_mm
+                    if valid_rear_range(rear_mm):
+                        if rear_mm <= DOCK_STOP_MM:
+                            break
+                    else:
                         self.ctrl.send_stop()
-                    self._rear_tof_requested = True
-                    self._dock_stats["tof1_started_at_m"] = round(to_origin, 4)
-                    rear_active = self.ctrl.enable_tofs(mode=0, channels=("tof1",))
-                    self._dock_stats["tof1_start_ack"] = rear_active
-                    if not rear_active:
-                        status, reason = "ABORTED", "DOCK_REAR_START_FAILED"
-                        break
-                    positions, reason = self._verify_dock_transition()
-                    if positions is None:
-                        status = "ABORTED"
-                        break
-                    pos1, pos2 = positions
-                    continue
+                        tracks_driving = False
+                        if self._dock_stats.get("tof1_reacquire_attempted"):
+                            status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
+                            break
+                        self._dock_stats["tof1_reacquire_attempted"] = True
+                        positions, reason = self._verify_dock_transition()
+                        if positions is None:
+                            status = "ABORTED"
+                            break
+                        pos1, pos2 = positions
+                        ready_rear = self._dock_stats.get("approach_tof1_mm")
+                        if valid_rear_range(ready_rear) and ready_rear <= DOCK_STOP_MM:
+                            break
+                        continue
 
             if leg.action == "downhill":
                 if remaining <= downhill_slow_counts:
@@ -2317,30 +2352,6 @@ class VerticalTrialRunner:
             vis_dec: VisionControlDecision | None = None
             obs_map: dict[str, Any] = {}
             dock_dec = None
-            rear_mm = None
-            if rear_active:
-                rear_mm = self.ctrl.query_tof("tof1")
-                rear_stamp = self._clock()
-                self._dock_stats["approach_tof1_mm"] = rear_mm
-                if valid_rear_range(rear_mm):
-                    if rear_mm <= DOCK_STOP_MM:
-                        if rear_mm < DOCK_RANGE_MIN_MM or to_origin > .25 or not saw_clear:
-                            status, reason = "ABORTED", "DOCK_REAR_OBSTACLE"
-                        break
-                    if rear_mm > DOCK_RANGE_MAX_MM:
-                        saw_clear = True
-                else:
-                    self.ctrl.send_stop()
-                    if to_origin <= 0 or self._dock_stats.get("tof1_reacquire_attempted"):
-                        status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
-                        break
-                    self._dock_stats["tof1_reacquire_attempted"] = True
-                    positions, reason = self._verify_dock_transition()
-                    if positions is None:
-                        status = "ABORTED"
-                        break
-                    pos1, pos2 = positions
-                    continue
             view = None
             frames = None
             if dock is not None and dock_source is not None:
@@ -2349,10 +2360,10 @@ class VerticalTrialRunner:
                     if hasattr(dock_source, "snapshot"):
                         frames = dock_source.snapshot()
                         view = frames.current
-                        dock_dec = dock.update_frames(frames, self._clock(), to_origin, t0, snap.yaw_deg, rear_mm)
+                        dock_dec = dock.update_frames(frames, self._clock(), remaining_m, dock_since, snap.yaw_deg, rear_mm)
                     else:
                         view = dock_source.latest()
-                        dock_dec = dock.update(view, self._clock(), to_origin, t0, snap.yaw_deg, rear_mm)
+                        dock_dec = dock.update(view, self._clock(), remaining_m, dock_since, snap.yaw_deg, rear_mm)
                 except Exception as exc:
                     view = frames = None
                     dock.reset_tracking()
@@ -2398,6 +2409,29 @@ class VerticalTrialRunner:
                     self._record_dock_vision_fault(dock_dec.fault)
                 self._dock_stats["last_decision"] = asdict(dock_dec)
             guiding = dock_dec is not None and dock_dec.phase == "guide"
+            if returning and not rear_active and guiding and view is not None and view.span >= DOCK_PROXIMITY_SPAN:
+                if tracks_driving:
+                    self.ctrl.send_stop()
+                    tracks_driving = False
+                self._rear_tof_requested = True
+                self._dock_stats["rear_tof_enabled"] = True
+                self._dock_stats["tof1_trigger"] = "vision_proximity"
+                self._dock_stats["tof1_started_span"] = round(view.span, 4)
+                self._dock_stats["tof1_started_at_m"] = round(to_origin, 4)
+                rear_active = self.ctrl.enable_tofs(mode=0, channels=("tof1",))
+                self._dock_stats["tof1_start_ack"] = rear_active
+                if not rear_active:
+                    status, reason = "ABORTED", "DOCK_REAR_START_FAILED"
+                    break
+                positions, reason = self._verify_dock_transition()
+                if positions is None:
+                    status = "ABORTED"
+                    break
+                pos1, pos2 = positions
+                ready_rear = self._dock_stats.get("approach_tof1_mm")
+                if valid_rear_range(ready_rear) and ready_rear <= DOCK_STOP_MM:
+                    break
+                continue
             effective_target_yaw = (
                 wrap_deg(base_effective_target_yaw + vis_dec.trim_deg)
                 if vis_dec is not None
@@ -2412,8 +2446,13 @@ class VerticalTrialRunner:
                 predicted_error = wrap_deg(yaw_err - lead)
             if shift and (max(abs(yaw_err), abs(predicted_error)) > 1.5 or remaining <= .08 * self.counts_per_meter):
                 m1_code, m2_code = compute_straight_codes(predicted_error, base_code, deadband_deg=1.)
-            elif guiding and abs(yaw_err) > .35:
-                m1_code, m2_code = compute_straight_codes(yaw_err, base_code, reverse=True, deadband_deg=.35)
+            elif returning:
+                lead = max(-DOCK_YAW_LEAD_CAP_DEG, min(DOCK_YAW_LEAD_CAP_DEG, DOCK_YAW_LEAD_S * snap.gyro_z_dps))
+                predicted_error = wrap_deg(yaw_err - lead)
+                deadband = DOCK_GUIDE_DEADBAND_DEG if guiding else DOCK_ROUTE_DEADBAND_DEG
+                m1_code, m2_code = compute_straight_codes(
+                    predicted_error, base_code, reverse=True, deadband_deg=deadband
+                )
             elif use_x_diff and uphill_motor is not None:
                 right, left = fwd_m1 - x_origin[0], fwd_m2 - x_origin[1]
                 up_c, dn_c = (right, left) if uphill_motor == "m1" else (left, right)
@@ -2446,6 +2485,7 @@ class VerticalTrialRunner:
                 status, reason = "ABORTED", stop_reason
                 break
             self.ctrl.set_tracks(m_dir, m1_code, m_dir, m2_code)
+            tracks_driving = True
             if returning:
                 self._dock_stats["guided_samples" if guiding else "route_samples"] += 1
             if cleaning and not roller_started:
@@ -2506,6 +2546,7 @@ class VerticalTrialRunner:
                     and target_counts <= nominal_counts
                     and (leg.action != "exit_dock" or min(fwd_m1, fwd_m2) > RETREAT_MAX_M * self.counts_per_meter)
                     and not any(self._tof_counts.get(ch) for ch in ("tof2", "tof3"))):
+                tracks_driving = False
                 positions, front = self._front_recovery(idx, leg, tof_sample["tof4"], run_t0, jf)
                 if positions is not None:
                     pos1, pos2 = positions
@@ -2534,7 +2575,9 @@ class VerticalTrialRunner:
                 status, reason = "ABORTED", stop_reason
                 break
             if returning or downhill or shift or remaining <= near_counts or use_x_diff:
-                d1, d2 = self._poll_both_drivers(m_dir, m1_code, m2_code, cycle, refresh=not returning)
+                d1, d2 = self._poll_both_drivers(
+                    m_dir, m1_code, m2_code, cycle, refresh=True, keepalive_only=returning
+                )
                 if returning and any(d.pos is None or d.fault is None for d in (d1, d2)):
                     self._dock_stats["missing_driver_fields"] = [
                         f"{motor}.{field}" for motor, d in (("m1", d1), ("m2", d2))
@@ -2687,7 +2730,7 @@ class VerticalTrialRunner:
         d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
         if returning and status == "OK":
             deadline = self._clock() + 2.
-            while any(d.speed_erpm != 0 or d.fault != 0 for d in (d1_end, d2_end)):
+            while any(not d.ack or d.speed_erpm != 0 or d.fault != 0 for d in (d1_end, d2_end)):
                 if any(d.fault not in (0, None) for d in (d1_end, d2_end)) or self._clock() >= deadline:
                     break
                 reason = self._check_stop()
@@ -2709,13 +2752,12 @@ class VerticalTrialRunner:
         ):
             self._shift_coast = max(0., min(coast_counts, .04 * self.counts_per_meter))
 
-        if returning and status == "OK" and any(
-            drv.speed_erpm != 0 or drv.fault != 0 for drv in (d1_end, d2_end)
+        if returning and status == "OK" and not all(
+            drv.ack and drv.speed_erpm == 0 and drv.fault == 0 for drv in (d1_end, d2_end)
         ):
             status, reason = "ABORTED", "DOCK_STOP_UNVERIFIED"
-        if returning and status == "OK" and not rear_active:
-            status, reason = "ABORTED", "DOCK_REAR_RANGE_UNAVAILABLE"
-        if returning and status == "OK":
+        tof1_confirmed = False
+        if returning and status == "OK" and rear_active:
             readings = []
             for _ in range(3):
                 reason = self._check_stop()
@@ -2724,18 +2766,18 @@ class VerticalTrialRunner:
                     break
                 readings.append(self.ctrl.query_tof("tof1", timeout_s=.4))
             self._dock_stats["stopped_tof1_mm"] = readings
-            confirmed = saw_clear and len(readings) == 3 and all(
-                valid_rear_range(mm) and DOCK_RANGE_MIN_MM <= mm <= DOCK_RANGE_MAX_MM for mm in readings)
-            self._dock_stats.update(tof1_confirmed=confirmed, completion_basis="tof1" if confirmed else "encoder")
-            if status == "OK" and any(valid_rear_range(mm) and mm < DOCK_RANGE_MIN_MM for mm in readings):
-                status, reason = "ABORTED", "DOCK_REAR_OBSTACLE"
-            elif not confirmed and status == "OK" and sign_dir * stop_cmd_avg < target_counts:
+            tof1_confirmed = (
+                status == "OK"
+                and len(readings) == 3
+                and all(valid_rear_range(mm) and mm <= DOCK_RANGE_MAX_MM for mm in readings)
+            )
+            if not tof1_confirmed and status == "OK" and sign_dir * stop_cmd_avg < target_counts:
                 status, reason = "ABORTED", "DOCK_REAR_UNCONFIRMED"
         if dock is not None and dock_source is not None and status == "OK":
             try:
                 final, fault = stationary_view(
                     dock_source, self._clock, self._sleep, self._check_stop,
-                    expected=dock.reference, final_check=True,
+                    expected=dock.reference, final_check=True, center_u=dock.center_u,
                 )
             except Exception as exc:
                 final, fault = None, f"DOCK_VISION_ERROR:{type(exc).__name__}"
@@ -2749,12 +2791,25 @@ class VerticalTrialRunner:
                 status, reason = "ABORTED", fault
             elif final is not None:
                 self._dock_stats["final_view"] = asdict(final)
-        if returning and self._dock_stats.get("required") and status == "OK":
-            heading = self.imu.snapshot().yaw_deg
-            if not math.isfinite(heading) or abs(wrap_deg(heading - self._dock_stats["docked_yaw_deg"])) > 1.:
-                status, reason = "ABORTED", "DOCK_FINAL_HEADING"
-            elif "final_view" in self._dock_stats:
-                self._dock_stats["visual_pose_verified"] = True
+        if returning and status == "OK":
+            if self._dock_stats.get("required"):
+                stop_reason = self._check_stop()
+                if stop_reason:
+                    status, reason = "ABORTED", stop_reason
+                else:
+                    heading = self.imu.snapshot().yaw_deg
+                    if not math.isfinite(heading) or abs(wrap_deg(heading - self._dock_stats["docked_yaw_deg"])) > 1.:
+                        status, reason = "ABORTED", "DOCK_FINAL_HEADING"
+            if status == "OK":
+                visual_verified = "final_view" in self._dock_stats
+                self._dock_stats["visual_pose_verified"] = visual_verified
+                self._dock_stats["tof1_confirmed"] = tof1_confirmed
+                if tof1_confirmed:
+                    self._dock_stats["completion_basis"] = "tof1"
+                elif visual_verified:
+                    self._dock_stats["completion_basis"] = "vision"
+                else:
+                    self._dock_stats["completion_basis"] = "encoder"
         snap_end = self.imu.snapshot()
         tilt_deg = math.degrees(
             math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))
@@ -2906,6 +2961,7 @@ class MockAiCr02Controller:
         self.stopped_cleanly = False
         self.tof_values = {"tof1": 600, "tof2": 80, "tof3": 120, "tof4": 98}
         self.enable_tof_calls: list[tuple[int, tuple[str, ...]]] = []
+        self.refresh_count = 0
 
     def close(self) -> None:
         return
@@ -2937,9 +2993,14 @@ class MockAiCr02Controller:
         self.roller_level = 0
         self.m1_code = 0
         self.m2_code = 0
+        self.imu.gyro_z_dps = 0.0
         if disable:
             self.enabled = False
             self.stopped_cleanly = True
+
+    def refresh_tracks(self) -> None:
+        if self.enabled:
+            self.refresh_count += 1
 
     def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
         self.enabled = True
@@ -2958,6 +3019,8 @@ class MockAiCr02Controller:
             self.pos2 -= s2 * step2
             if m1_code != m2_code:
                 self.imu.step_motion(m1_dir, m1_code, m2_dir, m2_code, 0.04)
+            else:
+                self.imu.gyro_z_dps = 0.0
 
     def query_driver(self, bus_cmd: int, timeout_s: float = 0.45) -> DriverStatus:
         pos = self.pos1 if bus_cmd == CMD_DRIVER_BUS4 else self.pos2
@@ -2994,7 +3057,6 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--x-uphill-wheel-ratio", type=float, default=0.988)
     parser.add_argument("--exit-dock-uphill-bonus", type=float, default=0.05)
     parser.add_argument("--x-uphill-yaw-bias-deg", type=float, default=0.0)
-    parser.add_argument("--no-turn-uphill-bias", action="store_true")
     parser.add_argument("--no-reverse-arc-turn", action="store_true", help=argparse.SUPPRESS)
     parser.add_argument("--tof-edge-mm", type=int, default=175)
     parser.add_argument("--tof-edge-hold-s", type=float, default=DEFAULT_TOF_EDGE_HOLD_S)
@@ -3063,7 +3125,6 @@ def main(argv: Sequence[str] | None = None) -> int:
             x_uphill_wheel_ratio=args.x_uphill_wheel_ratio,
             exit_dock_uphill_bonus=args.exit_dock_uphill_bonus,
             x_uphill_yaw_bias_deg=args.x_uphill_yaw_bias_deg,
-            turn_uphill_bias=not args.no_turn_uphill_bias,
             tof_edge_mm=args.tof_edge_mm,
             tof_edge_hold_s=args.tof_edge_hold_s,
             safe_stop_align_x=not args.no_safe_stop_align_x,
