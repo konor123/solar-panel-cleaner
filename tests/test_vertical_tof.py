@@ -482,3 +482,126 @@ def test_cli_no_side_tof_guard_flag():
     off_args = build_arg_parser().parse_args(["--no-side-tof-guard"])
     assert default_args.no_side_tof_guard is False
     assert off_args.no_side_tof_guard is True
+
+
+def test_side_tof_circuit_breaker_backs_off_hung_channel_and_skips_in_turn(tmp_path):
+    imu = MockImuReader()
+    now = [0.0]
+
+    class HungTof2Plant(MockAiCr02Controller):
+        def __init__(self) -> None:
+            super().__init__(imu, counts_per_step=40_000)
+            self.tof2_calls = 0
+            self.tof2_dead = True
+
+        def query_tof(self, ch_name: str, timeout_s: float = 0.22) -> int | None:
+            if ch_name == "tof2":
+                self.tof2_calls += 1
+                return None if self.tof2_dead else 80
+            return super().query_tof(ch_name, timeout_s)
+
+    ctrl = HungTof2Plant()
+    imu.yaw_deg = -90.0
+    runner = VerticalTrialRunner(
+        ctrl, imu, counts_per_meter=1_000_000, out_dir=tmp_path,
+        stop_file=tmp_path / "stop", clock_fn=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
+    )
+    _, st1, _ = runner._execute_straight_leg(
+        2, Leg("uphill", -0.35, 2.5, 90), -90.0, (-0.35, 0.0), 0.0, io.StringIO()
+    )
+    assert st1 == "OK"
+    assert ctrl.tof2_calls == 4
+    assert len(runner._side_tof_faults) == 1
+    assert runner._side_tof_faults[0]["channel"] == "tof2"
+    assert runner._side_tof_faults[0]["backoff_s"] == 15.0
+
+    # Even after backoff expires, a faulted side channel stays skipped during turns.
+    now[0] += 20.0
+    calls_before_turn = ctrl.tof2_calls
+    _, st_turn, _ = runner._execute_turn_leg(
+        3, Leg("turn_across", -0.35, 2.5, 180, turn_deg=90), 0.0, 0.0, io.StringIO()
+    )
+    assert st_turn == "OK"
+    assert ctrl.tof2_calls == calls_before_turn
+
+    # On a later straight leg after backoff expires, recovery resets streak/backoff.
+    ctrl.tof2_dead = False
+    _, st2, _ = runner._execute_straight_leg(
+        4, Leg("shift_lane", -0.80, 2.5, 180), 0.0, (-0.35, 2.5), 0.0, io.StringIO()
+    )
+    assert st2 == "OK"
+    assert ctrl.tof2_calls > calls_before_turn
+    assert runner._side_tof_fail_streak.get("tof2", 0) == 0
+
+
+def test_query_tof_ignores_stale_other_channel_fail_frame():
+    from spc_hw_bridge.ai_cr02 import AiCr02StreamParser, encode_frame
+
+    stale_fail = encode_frame(b"\xFF\xFF") + b"TOF2: FAIL\r\nRX flag, len=1, cmd=0x72\r\n"
+    real_tof4 = encode_frame(b"\x00\x5F") + b"TOF4: 95 mm\r\nRX flag, len=1, cmd=0x72\r\n"
+
+    class ChunkSerial:
+        def __init__(self) -> None:
+            self.chunks = [stale_fail, real_tof4]
+            self.idx = 0
+
+        @property
+        def in_waiting(self) -> int:
+            return len(self.chunks[self.idx]) if self.idx < len(self.chunks) else 0
+
+        def read(self, _n: int = 1) -> bytes:
+            if self.idx >= len(self.chunks):
+                return b""
+            data = self.chunks[self.idx]
+            self.idx += 1
+            return data
+
+        def write(self, data: bytes) -> int:
+            return len(data)
+
+        def flush(self) -> None:
+            return
+
+    ctrl = object.__new__(AiCr02Controller)
+    ctrl._ser = ChunkSerial()
+    ctrl._lock_fd = None
+    ctrl._parser = AiCr02StreamParser(capture_text=True)
+    ctrl._tof_rx = None
+    ctrl.tof_log = None
+    assert ctrl.query_tof("tof4", timeout_s=0.3) == 95
+
+
+def test_serial_tof_keeper_backs_off_persistent_dead_side_tof(monkeypatch):
+    ctrl = object.__new__(AiCr02Controller)
+    ctrl.drain = lambda wait_s=0.05: None
+    ctrl.stop_rear_tof = lambda: True
+    ctrl._send = lambda payload, **kw: None
+    ctrl.close = lambda: None
+    ctrl.enable_tofs = lambda mode=0, channels=(): True
+    queries: list[str] = []
+
+    def query(ch: str, **kw) -> int | None:
+        queries.append(ch)
+        if ch == "tof2":
+            return None
+        return 125 if ch == "tof3" else 92
+
+    ctrl.query_tof = query
+    monkeypatch.setattr("spc_control.vertical_api.AiCr02Controller", lambda **kw: ctrl)
+    now = [100.0]
+    keeper = SerialTofKeeper(lock_path=None, clock=lambda: now[0])
+    monkeypatch.setattr(keeper._stop, "wait", lambda dt: False)
+
+    # First 3 non-forced probes include dead tof2 and report unhealthy.
+    assert keeper._probe_once(force_enable=True) is False  # fail count = 1
+    assert keeper._probe_once(force_enable=False) is False  # fail count = 2
+    assert keeper._probe_once(force_enable=False) is False  # fail count = 3 -> backoff until 130.0
+    queries.clear()
+
+    # Probe during backoff skips tof2 and stays healthy for tof3/tof4.
+    now[0] = 105.0
+    assert keeper._probe_once(force_enable=False) is True
+    assert queries == ["tof3", "tof4"]
+    distances, _ = keeper.snapshot()
+    assert distances == {"1": None, "2": None, "3": 125, "4": 92}

@@ -342,6 +342,9 @@ def _systemd_unit_stopper(unit_name: str) -> None:
 class SerialTofKeeper:
     """Keep downward ToF2, ToF3, and ToF4 ranging while idle (rear ToF1 stopped)."""
 
+    _SIDE_FAIL_THRESHOLD = 3
+    _SIDE_BACKOFF_S = 30.0
+
     def __init__(
         self,
         serial_port: str = "/dev/ttyS5",
@@ -363,6 +366,8 @@ class SerialTofKeeper:
         self._clock = clock or time.monotonic
         self._distances: dict[str, int | None] = dict.fromkeys("1234")
         self._updated_at: dict[str, float | None] = dict.fromkeys("1234")
+        self._side_fail_counts: dict[str, int] = {}
+        self._side_backoff_until: dict[str, float] = {}
         self._enabled_count = 0
         self._rear_stop_pending = True
         self._paused = False
@@ -460,29 +465,48 @@ class SerialTofKeeper:
                 if self._rear_stop_pending:
                     self._rear_stop_pending = not ctrl.stop_rear_tof()
                 readings: dict[str, int | None] = {}
+                probe_start = self._clock()
+                poll_channels = tuple(
+                    ch for ch in ACTIVE_TOFS
+                    if ch == "tof4" or force_enable or probe_start >= self._side_backoff_until.get(ch, 0.0)
+                )
+                failed_channels: tuple[str, ...] = ()
                 for attempt in range(2):
                     if force_enable or attempt:
-                        ctrl.enable_tofs(mode=self.tof_mode, channels=ACTIVE_TOFS)
+                        enable_targets = ACTIVE_TOFS if force_enable else (failed_channels or poll_channels)
+                        ctrl.enable_tofs(mode=self.tof_mode, channels=enable_targets)
                         self._stop.wait(0.25)
                         with self._state_lock:
                             self._enabled_count += 1
                     readings = {
                         ch: ctrl.query_tof(ch, timeout_s=self.tof_query_timeout_s)
-                        for ch in ACTIVE_TOFS
+                        for ch in poll_channels
                     }
-                    all_ok = all(
-                        isinstance(val, int) and 0 < val < 0xFFFF
-                        for val in readings.values()
+                    failed_channels = tuple(
+                        ch for ch in poll_channels
+                        if not (isinstance(readings.get(ch), int) and 0 < readings[ch] < 0xFFFF)
                     )
+                    all_ok = not failed_channels
                     if all_ok or force_enable:
                         break
                 now = self._clock()
                 with self._state_lock:
                     for ch, key in (("tof2", "2"), ("tof3", "3"), ("tof4", "4")):
+                        if ch not in poll_channels:
+                            continue
                         val = readings.get(ch)
                         valid = isinstance(val, int) and 0 < val < 0xFFFF
                         self._distances[key] = val if valid else None
                         self._updated_at[key] = now
+                        if ch != "tof4":
+                            if valid:
+                                self._side_fail_counts[ch] = 0
+                                self._side_backoff_until.pop(ch, None)
+                            else:
+                                count = self._side_fail_counts.get(ch, 0) + 1
+                                self._side_fail_counts[ch] = count
+                                if count >= self._SIDE_FAIL_THRESHOLD:
+                                    self._side_backoff_until[ch] = now + self._SIDE_BACKOFF_S
             except Exception:
                 all_ok = False
             finally:

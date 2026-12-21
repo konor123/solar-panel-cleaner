@@ -169,7 +169,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
             assert st["vertical_config"]["uphill_scale"] == 0.93
-            assert st["vertical_config"]["downhill_scale"] == 0.55
+            assert st["vertical_config"]["downhill_scale"] == 0.52
             assert st["vertical_config"]["horizontal_scale"] == 0.78
             assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
@@ -196,7 +196,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         vp = plan["vertical_params"]
         assert vp["dock_exit_m"] == 0.20
         assert vp["uphill_scale"] == 0.93
-        assert vp["downhill_scale"] == 0.55
+        assert vp["downhill_scale"] == 0.52
         assert vp["horizontal_scale"] == 0.78
         assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
@@ -283,7 +283,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
         assert live_st["vertical_config"]["uphill_scale"] == 0.93
-        assert live_st["vertical_config"]["downhill_scale"] == 0.55
+        assert live_st["vertical_config"]["downhill_scale"] == 0.52
         assert live_st["vertical_config"]["horizontal_scale"] == 0.78
         assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"

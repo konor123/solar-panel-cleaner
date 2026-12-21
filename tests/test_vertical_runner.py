@@ -214,7 +214,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         settle_s=0.05,
     )
     assert runner.uphill_scale == pytest.approx(0.93)
-    assert runner.downhill_scale == pytest.approx(0.55)
+    assert runner.downhill_scale == pytest.approx(0.52)
     assert runner.horizontal_scale == 0.78
     assert runner.cruise_code == 15
     assert runner.slow_code == 14
@@ -243,7 +243,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert float(rows[2]["scale_used"]) == pytest.approx(0.93)
     assert float(rows[2]["acc_x_end"]) > 2.5
     assert rows[6]["action"] == "downhill"
-    assert float(rows[6]["scale_used"]) == pytest.approx(0.55)
+    assert float(rows[6]["scale_used"]) == pytest.approx(0.52)
     assert float(rows[6]["acc_x_end"]) < -2.5
     assert rows[-2]["action"] == "turn_for_reverse"
     rev_row = rows[-1]
@@ -251,7 +251,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert float(rev_row["cmd_dist_cm"]) == 420.0
     assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(1.50)
     assert [int(rows[i]["target_counts"]) for i in (0, 2, 4, 6, 24)] == [
-        1_404_000, 16_740_000, 3_510_000, 9_900_000, 29_484_000,
+        1_404_000, 16_740_000, 3_510_000, 9_360_000, 29_484_000,
     ]
     with open(summary["files"]["jsonl"], encoding="utf-8") as stream:
         turns = [s for s in map(json.loads, stream) if s["action"] == "turn_for_reverse"]
@@ -764,7 +764,7 @@ def test_vertical_cli_defaults_and_no_arc_override():
     args = build_arg_parser().parse_args([])
     assert args.dock_exit_m == 0.20
     assert args.uphill_scale == 0.93
-    assert args.downhill_scale == 0.55
+    assert args.downhill_scale == 0.52
     assert args.horizontal_scale == 0.78
     assert args.cruise_code == 15
     assert args.slow_code == 14
@@ -1288,3 +1288,114 @@ def test_turn_to_straight_transition_holds_watchdog_between_initial_driver_queri
         for i in range(1, len(transition_tx))
     ]
     assert max(gaps) < 0.30
+
+
+def test_set_tracks_reconfirms_dir_after_reversal():
+    class FakeSerial:
+        def __init__(self) -> None:
+            self.writes: list[bytes] = []
+
+        def write(self, data: bytes) -> int:
+            self.writes.append(bytes(data))
+            return len(data)
+
+        def flush(self) -> None:
+            return
+
+    from spc_hw_bridge.ai_cr02 import AiCr02StreamParser
+
+    ser = FakeSerial()
+    ctrl = object.__new__(AiCr02Controller)
+    ctrl._lock_fd = None
+    ctrl._ser = ser
+    ctrl._parser = AiCr02StreamParser(capture_text=True)
+    ctrl._reset_tracks()
+    ctrl._send = lambda payload, pace_s=0.018: AiCr02Controller._send(ctrl, payload, pace_s=0.0)  # type: ignore[method-assign]
+
+    # Initial command: 6 frames (dir/spd/en for both); second steady command: 2 enable frames.
+    ctrl.set_tracks(1, 14, 0, 14)
+    assert len(ser.writes) == 6
+    ser.writes.clear()
+    ctrl.set_tracks(1, 14, 0, 14)
+    assert [w[3] for w in ser.writes] == [CMD_M1_EN, CMD_M2_EN]
+    ser.writes.clear()
+
+    # Direction reversal: send flipped DIR now and reconfirm DIR+SPD on the next 2 calls.
+    ctrl.set_tracks(0, 14, 1, 14)
+    assert [w[3] for w in ser.writes] == [CMD_M1_DIR, CMD_M2_DIR, CMD_M1_EN, CMD_M2_EN]
+    ser.writes.clear()
+    for _ in range(2):
+        ctrl.set_tracks(0, 14, 1, 14)
+        assert [w[3] for w in ser.writes] == [
+            CMD_M1_DIR, CMD_M1_SPD, CMD_M2_DIR, CMD_M2_SPD, CMD_M1_EN, CMD_M2_EN,
+        ]
+        ser.writes.clear()
+    ctrl.set_tracks(0, 14, 1, 14)
+    assert [w[3] for w in ser.writes] == [CMD_M1_EN, CMD_M2_EN]
+
+
+def test_turn_leg_lead_stop_and_wrong_spin_recovery(tmp_path):
+    from io import StringIO
+
+    # (a) Stops early when gyro rate predicts crossing the target within lead time.
+    imu_a = MockImuReader()
+    imu_a.yaw_deg = -86.5
+    imu_a.gyro_z_dps = -38.0
+    ctrl_a = MockAiCr02Controller(imu_a)
+    cmds_a: list[tuple[int, int, int, int]] = []
+    orig_set_a = ctrl_a.set_tracks
+
+    def track_a(d1, c1, d2, c2):
+        cmds_a.append((d1, c1, d2, c2))
+        orig_set_a(d1, c1, d2, c2)
+
+    ctrl_a.set_tracks = track_a  # type: ignore[method-assign]
+    runner_a = VerticalTrialRunner(
+        ctrl_a, imu_a, out_dir=tmp_path / "a", stop_file=tmp_path / "stop_a",
+        sleep_fn=lambda _: None, settle_s=0.01,
+    )
+    _, st_a, rsn_a = runner_a._execute_turn_leg(
+        1, Leg("turn_uphill", -0.2, 0.0, 90, turn_deg=-90), -90.0, 0.0, StringIO(),
+    )
+    assert st_a == "OK" and rsn_a is None
+    assert cmds_a == []
+
+    # (b) Two consecutive opposite-spin cycles issue non-disabling stop to flush cached DIR.
+    imu_b = MockImuReader()
+    imu_b.yaw_deg = 85.0
+    now_b = [0.0]
+
+    class WrongSpinPlant(MockAiCr02Controller):
+        def __init__(self) -> None:
+            super().__init__(imu_b)
+            self.dir_latched_wrong = True
+            self.flush_stops = 0
+
+        def send_stop(self, disable: bool = False, *, stop_roller: bool | None = None) -> None:
+            if not disable and stop_roller is False:
+                self.flush_stops += 1
+                self.dir_latched_wrong = False
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+
+        def set_tracks(self, d1, c1, d2, c2) -> None:
+            if self.dir_latched_wrong:
+                # Simulate dropped DIR leaving prior CCW spin active.
+                self.imu.gyro_z_dps = 25.0
+                self.imu.yaw_deg = min(170.0, self.imu.yaw_deg + 2.5)
+                self.enabled = True
+                return
+            super().set_tracks(d1, c1, d2, c2)
+
+    ctrl_b = WrongSpinPlant()
+    runner_b = VerticalTrialRunner(
+        ctrl_b, imu_b, out_dir=tmp_path / "b", stop_file=tmp_path / "stop_b",
+        clock_fn=lambda: now_b[0],
+        sleep_fn=lambda dt: now_b.__setitem__(0, now_b[0] + dt),
+        settle_s=0.01,
+    )
+    _, st_b, rsn_b = runner_b._execute_turn_leg(
+        7, Leg("turn_across", -0.8, 0.0, 180, turn_deg=-90), 0.0, 0.0, StringIO(),
+    )
+    assert st_b == "OK" and rsn_b is None
+    assert ctrl_b.flush_stops == 1
+    assert abs(imu_b.yaw_deg) <= 4.5

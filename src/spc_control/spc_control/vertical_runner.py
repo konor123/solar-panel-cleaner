@@ -141,7 +141,7 @@ STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
 DEFAULT_UPHILL_SCALE = 0.93
-DEFAULT_DOWNHILL_SCALE = 0.55
+DEFAULT_DOWNHILL_SCALE = 0.52
 DEFAULT_HORIZONTAL_SCALE = 0.78
 DEFAULT_CRUISE_CODE = 15
 DEFAULT_SLOW_CODE = 14
@@ -155,6 +155,13 @@ SIDE_TOF_CLEAR_CONSECUTIVE = 2
 SIDE_TOF_MAX_YAW_OFFSET_DEG = 15.0
 SIDE_TOF_INVALID_RELEASE = 4
 SIDE_TOF_STALE_RELEASE_S = 3.0
+SIDE_TOF_FAIL_CONSECUTIVE = 4
+SIDE_TOF_BACKOFF_BASE_S = 15.0
+SIDE_TOF_BACKOFF_MAX_S = 60.0
+TURN_STOP_LEAD_S = 0.10
+TURN_STOP_LEAD_CAP_DEG = 4.0
+TURN_FINAL_FAST_DEG = 25.0
+TURN_WRONG_SPIN_CONSECUTIVE = 2
 DOCK_TOF_START_M = 1.0
 DOCK_VISION_LOSS_TOF_CYCLES = 2
 DOCK_VISION_LOSS_MIN_SPAN = 0.03
@@ -1133,6 +1140,7 @@ class AiCr02Controller:
         self._last_m2_spd = None
         self._last_m2_en = 0
         self._tracks_refresh_count = 0
+        self._dir_confirm_resends = 0
 
     def prepare_drive(self) -> None:
         """Keep the roller off until a forward cleaning pass starts."""
@@ -1205,18 +1213,31 @@ class AiCr02Controller:
         m2_code = clamp_code(m2_code, MIN_DRIVE_CODE, 20) if m2_en else 0
         self._tracks_refresh_count += 1
         force_resend = self._tracks_refresh_count % 10 == 0
+        dir_flipped = (
+            (m1_en and self._last_m1_dir is not None and m1_dir != self._last_m1_dir)
+            or (m2_en and self._last_m2_dir is not None and m2_dir != self._last_m2_dir)
+        )
+        if dir_flipped:
+            self._dir_confirm_resends = 2
+            confirm_dir = False
+        elif self._dir_confirm_resends > 0:
+            self._dir_confirm_resends -= 1
+            confirm_dir = True
+        else:
+            confirm_dir = False
+        force_dir_spd = force_resend or confirm_dir
         if m1_en:
-            if force_resend or m1_dir != self._last_m1_dir:
+            if force_dir_spd or m1_dir != self._last_m1_dir:
                 self._send(bytes([CMD_M1_DIR, m1_dir]))
                 self._last_m1_dir = m1_dir
-            if force_resend or m1_code != self._last_m1_spd:
+            if force_dir_spd or m1_code != self._last_m1_spd:
                 self._send(bytes([CMD_M1_SPD, m1_code]))
                 self._last_m1_spd = m1_code
         if m2_en:
-            if force_resend or m2_dir != self._last_m2_dir:
+            if force_dir_spd or m2_dir != self._last_m2_dir:
                 self._send(bytes([CMD_M2_DIR, m2_dir]))
                 self._last_m2_dir = m2_dir
-            if force_resend or m2_code != self._last_m2_spd:
+            if force_dir_spd or m2_code != self._last_m2_spd:
                 self._send(bytes([CMD_M2_SPD, m2_code]))
                 self._last_m2_spd = m2_code
         # Make-before-break: assert active enables before clearing any inactive enable.
@@ -1310,6 +1331,7 @@ class AiCr02Controller:
                         tagged = 0xFFFF
                     elif re.search(r"TOF[1-4]: FAIL", line):
                         other_channel = True
+                        distances.discard(0xFFFF)
                 self._parser.text_lines.clear()
                 if ch_name != "tof1":
                     if tagged is not None:
@@ -1318,7 +1340,7 @@ class AiCr02Controller:
                         if distances and distances != {tagged}:
                             value, result = 0xFFFF, "conflicting_distance"
                         break
-                    if 0xFFFF in distances:
+                    if 0xFFFF in distances and not other_channel:
                         value, result = 0xFFFF, "binary_invalid"
                         break
                 if ack and not other_channel and tagged is not None and distances == {tagged}:
@@ -1469,6 +1491,10 @@ class VerticalTrialRunner:
         self._rear_tof_requested = False
         self._recoveries: list[dict[str, Any]] = []
         self._side_recoveries: list[dict[str, Any]] = []
+        self._side_tof_fail_streak: dict[str, int] = {}
+        self._side_tof_backoff_until: dict[str, float] = {}
+        self._side_tof_backoff_s: dict[str, float] = {}
+        self._side_tof_faults: list[dict[str, Any]] = []
         self._roller_active = False
         self._tof_invalid_count = 0
         self._shift_coast = 0.
@@ -1838,6 +1864,10 @@ class VerticalTrialRunner:
             signal.signal(signal.SIGTERM, _sig_handler)
 
         self._rear_tof_requested = False
+        self._side_tof_fail_streak = {}
+        self._side_tof_backoff_until = {}
+        self._side_tof_backoff_s = {}
+        self._side_tof_faults = []
         pre = self.preflight()
         pre["rear_stop_ack"] = self.ctrl.stop_rear_tof() or self.ctrl.stop_rear_tof()
         print(f"PREFLIGHT OK: {json.dumps(pre)}", flush=True)
@@ -2110,6 +2140,7 @@ class VerticalTrialRunner:
             "safe_stop_align_x": self._safe_stop_info,
             "front_recoveries": self._recoveries,
             "side_recoveries": self._side_recoveries,
+            "side_tof_faults": self._side_tof_faults,
             "tof_invalid_count": self._tof_invalid_count,
             "reverse_arc_dx_m": 0.0,
             "preflight": pre,
@@ -2173,6 +2204,46 @@ class VerticalTrialRunner:
         if not valid_rear_range(mm2):
             self._tof_invalid_count += 1
         return mm2, False
+
+    def _side_tof_pollable(self, ch: str, now_s: float, *, in_turn: bool = False) -> bool:
+        if now_s < self._side_tof_backoff_until.get(ch, 0.0):
+            return False
+        if in_turn and self._side_tof_fail_streak.get(ch, 0) >= SIDE_TOF_FAIL_CONSECUTIVE:
+            return False
+        return True
+
+    def _record_side_tof_health(
+        self,
+        ch: str,
+        valid: bool,
+        now_s: float,
+        run_t0: float,
+        side_state: _SideTofSteerState,
+        leg_idx: int,
+        action: str,
+    ) -> None:
+        if valid:
+            self._side_tof_fail_streak[ch] = 0
+            self._side_tof_backoff_s[ch] = 0.0
+            self._side_tof_backoff_until.pop(ch, None)
+            return
+        streak = self._side_tof_fail_streak.get(ch, 0) + 1
+        self._side_tof_fail_streak[ch] = streak
+        if streak >= SIDE_TOF_FAIL_CONSECUTIVE:
+            prev = self._side_tof_backoff_s.get(ch, 0.0)
+            backoff = SIDE_TOF_BACKOFF_BASE_S if prev <= 0.0 else min(SIDE_TOF_BACKOFF_MAX_S, prev * 2.0)
+            self._side_tof_backoff_s[ch] = backoff
+            self._side_tof_backoff_until[ch] = now_s + backoff
+            if side_state.active_channel == ch:
+                side_state.close_if_active(now_s, run_t0, status="INVALID_RELEASED")
+            self._side_tof_faults.append({
+                "t_s": round(now_s - run_t0, 3),
+                "leg_idx": leg_idx,
+                "action": action,
+                "channel": ch,
+                "streak": streak,
+                "backoff_s": backoff,
+            })
 
     def _refresh_turn_tracks(
         self,
@@ -2544,6 +2615,9 @@ class VerticalTrialRunner:
         eff_turn_code = max(MIN_DRIVE_CODE, self.turn_code)
         min_effective_slow = max(MIN_DRIVE_CODE, self.turn_code - 1)
         wrong_turn_count = 0
+        wrong_spin_count = 0
+        wrong_spin_resets = 0
+        wrong_spin_cooldown = 0
         stall_since: float | None = None
         side_state = _SideTofSteerState()
         while True:
@@ -2571,7 +2645,16 @@ class VerticalTrialRunner:
                     status, reason = "ABORTED", f"WRONG_TURN_DIRECTION_GRAVITY:{detail}"
                     break
 
-            if abs(yaw_err) <= 2.5:
+            lead_deg = max(
+                -TURN_STOP_LEAD_CAP_DEG,
+                min(TURN_STOP_LEAD_CAP_DEG, TURN_STOP_LEAD_S * snap.gyro_z_dps),
+            )
+            pred_err = wrap_deg(yaw_err - lead_deg)
+            if abs(yaw_err) <= 2.5 or (
+                abs(yaw_err) <= 4.5
+                and yaw_err * snap.gyro_z_dps > 0.0
+                and yaw_err * pred_err <= 0.0
+            ):
                 break
 
             if abs(snap.gyro_z_dps) >= 1.5:
@@ -2598,11 +2681,26 @@ class VerticalTrialRunner:
                 )
                 if side_state.active_event is not None:
                     side_state.active_event["cycles"] += 1
+            if wrong_spin_cooldown > 0:
+                wrong_spin_cooldown -= 1
+            spinning_wrong = abs(yaw_err) > 5.0 and yaw_err * snap.gyro_z_dps < -15.0
+            wrong_spin_count = wrong_spin_count + 1 if spinning_wrong else 0
+            if (
+                wrong_spin_count >= TURN_WRONG_SPIN_CONSECUTIVE
+                and wrong_spin_cooldown == 0
+                and wrong_spin_resets < 3
+            ):
+                self._send_stop(disable=False, stop_roller=False)
+                wrong_spin_count = 0
+                wrong_spin_resets += 1
+                wrong_spin_cooldown = 4
             self.ctrl.set_tracks(m1_dir, m1_code, m2_dir, m2_code)
 
             tof_sample: dict[str, int | None] = {}
             tof_sample["tof4"], front = self._sample_front()
-            if self.side_tof_guard and not front:
+            if self.side_tof_guard and not front and (
+                abs(yaw_err) > TURN_FINAL_FAST_DEG or side_state.active_channel is not None
+            ):
                 if side_state.active_channel is None:
                     side_channels: tuple[str, ...] = ("tof2",) if cycle % 2 == 0 else ("tof3",)
                 else:
@@ -2613,6 +2711,8 @@ class VerticalTrialRunner:
                         else (side_state.active_channel,)
                     )
                 for side_ch in side_channels:
+                    if not self._side_tof_pollable(side_ch, self._clock(), in_turn=True):
+                        continue
                     if stop_reason := self._check_stop():
                         status, reason = "ABORTED", stop_reason
                         break
@@ -2623,15 +2723,19 @@ class VerticalTrialRunner:
                         refresh_fn=lambda: self._refresh_turn_tracks(m1_dir, m1_code, m2_dir, m2_code),
                     )
                     tof_sample[side_ch] = s_mm
+                    now_side = self._clock()
                     changed, _ = side_state.update(
                         side_ch,
                         s_mm,
                         s_edge,
-                        now_s=self._clock(),
+                        now_s=now_side,
                         leg_idx=idx,
                         action=leg.action,
                         run_t0=run_t0,
                         events_log=self._side_recoveries,
+                    )
+                    self._record_side_tof_health(
+                        side_ch, s_edge is not None, now_side, run_t0, side_state, idx, leg.action
                     )
                     if changed and side_state.active_channel is not None:
                         m1_dir, m1_code, m2_dir, m2_code = apply_turn_side_tof_bias(
@@ -2696,7 +2800,7 @@ class VerticalTrialRunner:
 
             jf.write(json.dumps(sample_doc) + "\n")
             cycle += 1
-            self._sleep(0.05)
+            self._sleep(0.02)
 
         side_state.close_if_active(self._clock(), run_t0, status="LEG_END")
         self._send_stop(disable=status != "OK")
@@ -3540,6 +3644,8 @@ class VerticalTrialRunner:
                         else (side_state.active_channel,)
                     )
                 for side_ch in side_channels:
+                    if not self._side_tof_pollable(side_ch, self._clock(), in_turn=False):
+                        continue
                     if stop_reason := self._check_stop():
                         status, reason = "ABORTED", stop_reason
                         break
@@ -3550,15 +3656,19 @@ class VerticalTrialRunner:
                         refresh_fn=lambda: self._refresh_tracks_if_driving(m_dir, m1_code, m2_code),
                     )
                     tof_sample[side_ch] = s_mm
+                    now_side = self._clock()
                     changed, released = side_state.update(
                         side_ch,
                         s_mm,
                         s_edge,
-                        now_s=self._clock(),
+                        now_s=now_side,
                         leg_idx=idx,
                         action=leg.action,
                         run_t0=run_t0,
                         events_log=self._side_recoveries,
+                    )
+                    self._record_side_tof_health(
+                        side_ch, s_edge is not None, now_side, run_t0, side_state, idx, leg.action
                     )
                     if released:
                         x_origin = (fwd_m1, fwd_m2)
