@@ -1149,7 +1149,7 @@ def test_driver_fault_streak_is_per_motor_and_resets_on_zero(tmp_path):
     assert runner._driver_fault(bad) == "DRIVER_FAULT:m1=5"
 
 
-@pytest.mark.parametrize("mode", ["late", "stationary", "backwards"])
+@pytest.mark.parametrize("mode", ["late", "small_slip", "stationary", "backwards"])
 def test_exit_dock_motion_grace_and_sign_check(tmp_path, mode):
     from io import StringIO
 
@@ -1161,8 +1161,13 @@ def test_exit_dock_motion_grace_and_sign_check(tmp_path, mode):
             commands.append((now[0], c1, c2))
             if mode == "late" and now[0] >= 4.:
                 super().set_tracks(d1, c1, d2, c2)
-            if mode == "backwards":
-                self.pos1, self.pos2 = -11000, 11000
+            elif mode == "small_slip":
+                if now[0] < 7.:
+                    self.pos1, self.pos2 = -11000, 11000
+                else:
+                    super().set_tracks(d1, c1, d2, c2)
+            elif mode == "backwards":
+                self.pos1, self.pos2 = -55000, 55000
 
     ctrl = Probe(MockImuReader(), counts_per_step=20000)
     runner = VerticalTrialRunner(
@@ -1174,11 +1179,13 @@ def test_exit_dock_motion_grace_and_sign_check(tmp_path, mode):
         0, Leg("exit_dock", -.10, 0., 180.), 0., (0., 0.), 0., StringIO(),
     )
     if mode == "backwards":
-        assert now[0] == 6. and reason.startswith("ENCODER_SIGN_MISMATCH")
+        assert now[0] == 8. and reason.startswith("ENCODER_SIGN_MISMATCH")
+    elif mode == "small_slip":
+        assert status == "OK" and reason is None
     else:
         assert all(c1 == c2 == (14 if stamp < 4. else 15) for stamp, c1, c2 in commands)
         if mode == "stationary":
-            assert now[0] == 8. and reason.startswith("NO_ENCODER_MOTION")
+            assert now[0] == 12. and reason.startswith("NO_ENCODER_MOTION")
         else:
             assert status == "OK" and reason is None
 

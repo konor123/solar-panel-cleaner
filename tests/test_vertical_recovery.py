@@ -193,9 +193,12 @@ def test_turn_recovery_warns_and_resumes(tmp_path, failure, warning):
     assert warning in event["warnings"]
 
 
-def test_unresolved_turn_edge_cannot_skip_turn(tmp_path):
-    _, result = run_edge(tmp_path, turn=True, failure="blocked")
-    assert result["status"] == "ABORTED" and result["abort_reason"] == "RETREAT_REAR_OBSTACLE"
+def test_unresolved_turn_edge_warns_and_resumes_past_rear_obstacle(tmp_path):
+    ctrl, result = run_edge(tmp_path, turn=True, failure="blocked")
+    assert result["status"] == "COMPLETED" and ctrl.reversals >= 1
+    event, = result["front_recoveries"]
+    assert event["status"] == "RESUMED"
+    assert "RETREAT_REAR_OBSTACLE" in event["warnings"]
 
 
 @pytest.mark.parametrize("mm", [None, 0, 8190, 8191, 65535])
@@ -496,8 +499,8 @@ def test_downhill_retreat_re_escalates_and_holds_code_14_if_code_13_stalls_after
     assert min(event["reverse_counts"]) >= 200_000
 
 
-@pytest.mark.parametrize("drift_deg,expect_ok", [(9.0, True), (16.0, False)])
-def test_retreat_heading_allows_9deg_slope_wobble_and_aborts_above_15deg(tmp_path, drift_deg, expect_ok):
+@pytest.mark.parametrize("drift_deg,expect_warn", [(9.0, False), (16.0, True)])
+def test_retreat_heading_warns_above_15deg_without_aborting(tmp_path, drift_deg, expect_warn):
     class DriftPlant(EdgePlant):
         def __init__(self, stop):
             super().__init__(stop, action="uphill")
@@ -524,12 +527,13 @@ def test_retreat_heading_allows_9deg_slope_wobble_and_aborts_above_15deg(tmp_pat
         0, vr.Leg("uphill", 0.0, 2.5, 90), -90.0, (0.0, 0.0), 0.0, io.StringIO()
     )
     event, = runner._recoveries
-    if expect_ok:
-        assert status == "OK" and reason is None
-        assert event["status"] == "EARLY_FINISH"
+    assert status == "OK" and reason is None
+    assert event["status"] == "EARLY_FINISH"
+    if expect_warn:
+        assert "RETREAT_HEADING_DRIFT" in event["warnings"]
+        assert event["max_heading_drift_deg"] >= 15.0
     else:
-        assert status == "ABORTED" and reason == "RETREAT_HEADING"
-        assert event["status"] == "BLOCKED"
+        assert "warnings" not in event
 
 
 def test_uphill_turn_recovery_skips_tof1_and_holds_watchdog_and_logs_raw_driver(tmp_path):
@@ -713,6 +717,127 @@ def test_repeated_turn_edge_continues_reversing_up_to_limit(tmp_path):
     assert [e["attempt"] for e in runner._recoveries] == [1, 2, 3]
     assert [e["status"] for e in runner._recoveries] == ["RESUMED", "RESUMED", "RESUMED"]
     assert [e["max_reverse_counts"] for e in runner._recoveries] == [100_000, 200_000, 200_000]
+
+
+def test_retreat_partial_progress_on_timeout_completes_without_abort(tmp_path):
+    class SlowPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, action="uphill")
+            self.imu.yaw_deg = -90.0
+            self.imu.acc_mps2 = (3.35, 0.0, 9.20)
+            self.moved_once = False
+
+        def set_tracks(self, d1, c1, d2, c2):
+            if d1 == d2 == 0:
+                self.reversals += 1
+                if not self.moved_once:
+                    self.moved_once = True
+                    self.pos1 -= 60_000
+                    self.pos2 += 60_000
+                return
+            if self.pos1 >= 500_000:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = SlowPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + (5.0 if dt == 0.08 else dt)),
+    )
+    _, status, reason = runner._execute_straight_leg(
+        0, vr.Leg("uphill", 0.0, 2.5, 90), -90.0, (0.0, 0.0), 0.0, io.StringIO()
+    )
+    event, = runner._recoveries
+    assert status == "OK" and reason is None
+    assert event["status"] == "EARLY_FINISH"
+    assert "RETREAT_PARTIAL_TIMEOUT" in event["warnings"]
+    assert event["reverse_counts"] == [60_000, 60_000]
+
+
+def test_retreat_timed_fallback_when_driver_positions_unavailable(tmp_path):
+    class NoPosTurnPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, turn=True, action="turn_across")
+            self.imu.yaw_deg = -89.0
+            self.imu.acc_mps2 = (3.35, 0.0, 9.20)
+            self.in_recovery = False
+
+        def send_stop(self, disable=False, *, stop_roller=None):
+            if not disable and stop_roller is True:
+                self.in_recovery = True
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+
+        def query_driver(self, bus_cmd, timeout_s=0.45):
+            sample = super().query_driver(bus_cmd, timeout_s)
+            if self.in_recovery:
+                return replace(sample, pos=None)
+            return sample
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                self.edge = False
+                self.reversals += 1
+                return
+            if len(self.motion) == 2:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = NoPosTurnPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + (0.5 if dt == 0.08 else dt)),
+    )
+    leg = vr.Leg("turn_across", -0.35, 2.5, 180, turn_deg=90)
+    _, status, reason = runner._execute_turn_leg(3, leg, 0.0, 0.0, io.StringIO())
+    assert status == "OK" and reason is None
+    event, = runner._recoveries
+    assert event["status"] == "RESUMED"
+    assert "RETREAT_DRIVE_UNVERIFIED_TIMED" in event["warnings"]
+    assert ctrl.reversals >= 1
+
+
+def test_straight_leg_normal_exit_keeps_watchdog_alive_between_driver_queries(tmp_path):
+    events = []
+
+    class ExitWatchdogPlant(vr.MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(vr.MockImuReader(), counts_per_step=100_000)
+            self.exited_loop = False
+
+        def send_stop(self, disable=False, *, stop_roller=None):
+            if not disable and self.pos1 > 0:
+                self.exited_loop = True
+                events.append(("send_stop", disable))
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+
+        def keepalive_stop(self):
+            if self.exited_loop:
+                events.append(("keepalive_stop",))
+            super().keepalive_stop()
+
+        def query_driver(self, bus_cmd, timeout_s=0.45):
+            if self.exited_loop:
+                events.append(("query_driver", bus_cmd, timeout_s))
+            return super().query_driver(bus_cmd, timeout_s)
+
+    ctrl = ExitWatchdogPlant()
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=tmp_path / "stop",
+        vision_lane_mode="off", counts_per_meter=1_000_000, sleep_fn=lambda _: None,
+    )
+    _, status, reason = runner._execute_straight_leg(
+        0, vr.Leg("uphill", 0.0, 0.2, 90), -90.0, (0.0, 0.0), 0.0, io.StringIO()
+    )
+    assert status == "OK" and reason is None
+    assert events == [
+        ("send_stop", False),
+        ("query_driver", vr.CMD_DRIVER_BUS4, 0.18),
+        ("keepalive_stop",),
+        ("query_driver", vr.CMD_DRIVER_BUS5, 0.18),
+    ]
 
 
 def test_shift_lane_edge_reverses_and_immediately_turns_into_vertical_lane(tmp_path):

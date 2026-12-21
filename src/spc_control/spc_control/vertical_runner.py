@@ -178,9 +178,18 @@ RETREAT_MAX_M = 0.20
 RETREAT_NON_CLEANING_MAX_M = 0.04
 RETREAT_DOWNHILL_TURN_MAX_M = 0.10
 RETREAT_UPHILL_TURN_MAX_M = 0.10
-RETREAT_MAX_ATTEMPTS_PER_LEG = 5
-RETREAT_TIMEOUT_S = 20.0
+RETREAT_MAX_ATTEMPTS_PER_LEG = 8
+RETREAT_TIMEOUT_S = 30.0
 RETREAT_HEADING_MAX_DEG = 15.0
+TURN_TIMEOUT_S = 180.0
+LEG_MIN_TIMEOUT_S = 180.0
+EXIT_DOCK_SIGN_MISMATCH_S = 8.0
+EXIT_DOCK_SIGN_MISMATCH_M = 0.05
+EXIT_DOCK_NO_MOTION_S = 12.0
+WRONG_TURN_MIN_ELAPSED_S = 12.0
+WRONG_TURN_YAW_DEG = 35.0
+WRONG_TURN_ACC_X = -2.0
+WRONG_TURN_CONSECUTIVE = 10
 RETREAT_ESCALATE_S = 0.4
 RETREAT_ESCALATE_MAX_S = 1.5
 RETREAT_SLIP_ESCALATE_M = 0.01
@@ -964,6 +973,10 @@ class AiCr02Controller:
             self._check_roller_reply(CMD_ROLLER_POWER, r"BDC Enable:\s*0\b")
             self._roller_stop_pending = False
 
+    def keepalive_stop(self) -> None:
+        """Refresh MCU motor-stop watchdog without altering roller/enable state."""
+        self._send(bytes([CMD_MOTORS_STOP]))
+
     def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
         """Send changed (and periodic refresh) direction/speed commands and refresh both enables."""
         m1_code = clamp_code(m1_code, MIN_DRIVE_CODE, 20)
@@ -1224,9 +1237,16 @@ class VerticalTrialRunner:
         self._tof_invalid_count = 0
         self._shift_coast = 0.
         self._stopped_fault: str | None = None
+        self._last_driver_positions: tuple[int, int] | None = None
         self._fault_counts: dict[int, int] = {}
         self._tof_counts: dict[str, int] = {}
         self._tof_since: dict[str, float] = {}
+
+    def _keepalive_stop(self) -> None:
+        if hasattr(self.ctrl, "keepalive_stop"):
+            self.ctrl.keepalive_stop()
+        else:
+            self._send_stop(disable=False)
 
     def _prepare_drive(self) -> None:
         self._roller_active = False
@@ -1308,6 +1328,8 @@ class VerticalTrialRunner:
             drvs[name] = drv
         drv1 = drvs["DRV1(M1_right)"]
         drv2 = drvs["DRV2(M2_left)"]
+        if drv1.pos is not None and drv2.pos is not None:
+            self._last_driver_positions = (drv1.pos, drv2.pos)
 
         downward = ("tof2", "tof3", "tof4") if self.side_tof_guard else ("tof4",)
         tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in downward}
@@ -1553,6 +1575,7 @@ class VerticalTrialRunner:
         self._roller_active = False
         self._tof_invalid_count = 0
         self._shift_coast = 0.
+        self._last_driver_positions = None
         self._fault_counts.clear()
         self._tof_counts.clear()
         self._tof_since.clear()
@@ -1950,9 +1973,11 @@ class VerticalTrialRunner:
         if prior_attempts >= RETREAT_MAX_ATTEMPTS_PER_LEG:
             return None, "RETREAT_REPEATED_EDGE", False
 
-        origin = self._recovery_positions(fallback=last_positions)
-        if origin is None:
-            return None, self._stopped_fault or "RETREAT_DRIVE_UNVERIFIED", False
+        origin = self._recovery_positions(fallback=last_positions or self._last_driver_positions)
+        if origin is None and self._stopped_fault:
+            return None, self._stopped_fault, False
+        if origin is not None:
+            self._last_driver_positions = origin
 
         snap_rec = self.imu.snapshot()
         yaw0 = snap_rec.yaw_deg
@@ -1978,14 +2003,17 @@ class VerticalTrialRunner:
         else:
             cap_m = RETREAT_NON_CLEANING_MAX_M
         max_counts = round(cap_m * self.counts_per_meter)
-        if start_positions is not None:
+        if start_positions is not None and origin is not None:
             ref = origin
             if last_positions is not None and leg.action == "downhill":
                 last_fwd = min(last_positions[0] - start_positions[0], start_positions[1] - last_positions[1])
                 if last_fwd > 0:
                     ref = last_positions
             forward = min(ref[0] - start_positions[0], start_positions[1] - ref[1])
-            max_counts = min(max_counts, max(0, forward))
+            if early_finish_straight and forward <= 0:
+                max_counts = round(RETREAT_NON_CLEANING_MAX_M * self.counts_per_meter)
+            else:
+                max_counts = min(max_counts, max(0, forward))
         event["max_reverse_counts"] = max_counts
         if max_counts <= 0:
             return None, edge, False
@@ -1995,6 +2023,10 @@ class VerticalTrialRunner:
             if reason not in warnings:
                 warnings.append(reason)
 
+        if origin is None:
+            warn("RETREAT_DRIVE_UNVERIFIED_TIMED")
+        timed_s = max(1.0, min(6.0, cap_m / 0.03))
+
         def blocked() -> str | None:
             stop = self._check_stop() or self._check_hard_stop()
             yaw = self.imu.snapshot().yaw_deg
@@ -2002,11 +2034,14 @@ class VerticalTrialRunner:
                 return "RETREAT_STOP:" + stop
             if self._clock() >= deadline:
                 return "RETREAT_TIMEOUT"
-            if not math.isfinite(yaw) or not math.isfinite(yaw0) or abs(wrap_deg(yaw - yaw0)) > RETREAT_HEADING_MAX_DEG:
-                return "RETREAT_HEADING"
+            if not math.isfinite(yaw) or not math.isfinite(yaw0):
+                return "IMU_INVALID:retreat_yaw"
             return None
 
-        positions = origin
+        positions: tuple[int, int] = origin if origin is not None else (
+            last_positions or self._last_driver_positions or (0, 0)
+        )
+        moved: tuple[int, int] = (0, 0)
         rear: int | None = None
         failure: str | None = "RETREAT_TIMEOUT"
         slip_counts = round(RETREAT_SLIP_ESCALATE_M * self.counts_per_meter)
@@ -2040,24 +2075,31 @@ class VerticalTrialRunner:
                 rear = self.ctrl.query_tof("tof1", timeout_s=0.35)
                 event["rear_mm"] = rear
                 if valid_rear_range(rear) and rear <= RETREAT_REAR_MIN_MM:
-                    return None, "RETREAT_REAR_OBSTACLE", False
-                if not valid_rear_range(rear):
+                    warn("RETREAT_REAR_OBSTACLE")
+                elif not valid_rear_range(rear):
                     warn("RETREAT_REAR_OPEN" if rear in RANGE_SENTINELS else "RETREAT_REAR_UNVERIFIED")
 
             reverse_start_s = self._clock()
             progress_since_s = reverse_start_s
-            for _ in range(256):
+            for _ in range(512):
                 if why := blocked():
                     failure = why
                     break
                 now = self._clock()
                 snap_loop = self.imu.snapshot()
+                if math.isfinite(snap_loop.yaw_deg) and math.isfinite(yaw0):
+                    drift = abs(wrap_deg(snap_loop.yaw_deg - yaw0))
+                    if drift > RETREAT_HEADING_MAX_DEG:
+                        warn("RETREAT_HEADING_DRIFT")
+                        event["max_heading_drift_deg"] = round(
+                            max(event.get("max_heading_drift_deg", 0.0), drift), 2
+                        )
                 downhill_now = facing_downhill or (
                     not leg.reverse
                     and math.isfinite(snap_loop.acc_mps2[0])
                     and snap_loop.acc_mps2[0] <= RETREAT_DOWNHILL_ACC_X_THRESHOLD
                 )
-                moved_now = (origin[0] - positions[0], positions[1] - origin[1])
+                moved_now = (0, 0) if origin is None else (origin[0] - positions[0], positions[1] - origin[1])
                 cur_max = max(moved_now)
                 cur_min = min(moved_now)
                 if cur_max > progress_ref_max:
@@ -2106,11 +2148,19 @@ class VerticalTrialRunner:
                 if any(d.voltage_v is not None and d.voltage_v < 18 for d in (d1, d2)):
                     failure = "RETREAT_LOW_VOLTAGE"
                     break
-                positions = (
-                    d1.pos if d1.pos is not None else positions[0],
-                    d2.pos if d2.pos is not None else positions[1],
-                )
-                moved = (origin[0] - positions[0], positions[1] - origin[1])
+                if origin is None and d1.pos is not None and d2.pos is not None:
+                    origin = (d1.pos, d2.pos)
+                    positions = origin
+                    self._last_driver_positions = origin
+                if origin is not None:
+                    positions = (
+                        d1.pos if d1.pos is not None else positions[0],
+                        d2.pos if d2.pos is not None else positions[1],
+                    )
+                    self._last_driver_positions = positions
+                    moved = (origin[0] - positions[0], positions[1] - origin[1])
+                else:
+                    moved = (0, 0)
                 event["reverse_counts"] = [moved[0], moved[1]]
 
                 tof_doc: dict[str, int | None] = {}
@@ -2122,7 +2172,8 @@ class VerticalTrialRunner:
                     "cmd": [0, reverse_code, 0, reverse_code],
                     "roller_level_cmd": 0,
                     "tof_mm": tof_doc, "tof4_ignored": True,
-                    "origin": list(origin), "pos": list(positions),
+                    "origin": list(origin) if origin is not None else None,
+                    "pos": [d1.pos, d2.pos] if origin is None else list(positions),
                     "drv": {
                         "m1": [d1.ack, d1.pos, d1.speed_erpm, d1.voltage_v],
                         "m2": [d2.ack, d2.pos, d2.speed_erpm, d2.voltage_v],
@@ -2133,12 +2184,17 @@ class VerticalTrialRunner:
                 if hasattr(jf, "flush"):
                     jf.flush()
 
-                avg_moved = 0.5 * (moved[0] + moved[1])
-                if avg_moved >= max_counts and (
-                    min(moved[0], moved[1]) > 0 or max(moved[0], moved[1]) >= 2 * max_counts
-                ):
-                    failure = None
-                    break
+                if origin is None:
+                    if self._clock() - reverse_start_s >= timed_s:
+                        failure = None
+                        break
+                else:
+                    avg_moved = 0.5 * (moved[0] + moved[1])
+                    if avg_moved >= max_counts and (
+                        min(moved[0], moved[1]) > 0 or max(moved[0], moved[1]) >= 2 * max_counts
+                    ):
+                        failure = None
+                        break
                 cycle += 1
         finally:
             try:
@@ -2149,10 +2205,26 @@ class VerticalTrialRunner:
 
         if self._rear_tof_requested:
             warn("RETREAT_REAR_STOP_FAILED")
+        if failure == "RETREAT_TIMEOUT" and origin is not None:
+            moved = (origin[0] - positions[0], positions[1] - origin[1])
+            event["reverse_counts"] = [moved[0], moved[1]]
+            if 0.5 * (moved[0] + moved[1]) > 0 or max(moved[0], moved[1]) > 0:
+                warn("RETREAT_PARTIAL_TIMEOUT")
+                failure = None
         if failure:
             return None, failure, False
         if why := blocked():
-            return None, why, False
+            if why == "RETREAT_TIMEOUT":
+                if origin is None:
+                    warn("RETREAT_PARTIAL_TIMEOUT")
+                else:
+                    moved = (origin[0] - positions[0], positions[1] - origin[1])
+                    if 0.5 * (moved[0] + moved[1]) > 0 or max(moved[0], moved[1]) > 0:
+                        warn("RETREAT_PARTIAL_TIMEOUT")
+                    else:
+                        return None, why, False
+            else:
+                return None, why, False
 
         self._tof_counts.pop("tof4", None)
         self._tof_since.pop("tof4", None)
@@ -2195,7 +2267,7 @@ class VerticalTrialRunner:
                 break
             now = self._clock()
             elapsed = now - t0
-            if elapsed > 90.0:
+            if elapsed > TURN_TIMEOUT_S:
                 status, reason = "ABORTED", f"TURN_TIMEOUT:{leg.action}"
                 break
 
@@ -2205,10 +2277,10 @@ class VerticalTrialRunner:
                 yaw_err = math.copysign(abs(yaw_err), locked_180_sign)
 
             if leg.action == "turn_uphill":
-                wrong_yaw = elapsed > 5.0 and snap.yaw_deg > 10.0
-                wrong_gravity = snap.yaw_deg < -45.0 and snap.acc_mps2[0] < -1.2
+                wrong_yaw = elapsed > WRONG_TURN_MIN_ELAPSED_S and snap.yaw_deg > WRONG_TURN_YAW_DEG
+                wrong_gravity = snap.yaw_deg < -45.0 and snap.acc_mps2[0] < WRONG_TURN_ACC_X
                 wrong_turn_count = wrong_turn_count + 1 if wrong_yaw or wrong_gravity else 0
-                if wrong_turn_count >= 3:
+                if wrong_turn_count >= WRONG_TURN_CONSECUTIVE:
                     detail = f"yaw={snap.yaw_deg:.1f}" if wrong_yaw else f"acc_x={snap.acc_mps2[0]:.2f}"
                     status, reason = "ABORTED", f"WRONG_TURN_DIRECTION_GRAVITY:{detail}"
                     break
@@ -2259,7 +2331,10 @@ class VerticalTrialRunner:
                 status, reason = "ABORTED", stop_reason
                 break
             if front and not any(self._tof_counts.get(ch) for ch in ("tof2", "tof3")):
-                positions, front, _ = self._front_recovery(idx, leg, tof_sample["tof4"], run_t0, jf)
+                positions, front, _ = self._front_recovery(
+                    idx, leg, tof_sample["tof4"], run_t0, jf,
+                    last_positions=self._last_driver_positions,
+                )
                 if positions is not None:
                     stall_since = None
                     cycle = 0
@@ -2439,6 +2514,7 @@ class VerticalTrialRunner:
             stop = self._check_stop()
             if stop:
                 return None, stop
+            self._keepalive_stop()
             self._dock_stats["tof1_ready_attempts"] = self._dock_stats.get("tof1_ready_attempts", 0) + 1
             rear = self.ctrl.query_tof("tof1", timeout_s=.4)
             self._dock_stats["approach_tof1_mm"] = rear
@@ -2536,7 +2612,7 @@ class VerticalTrialRunner:
         cycle = 0
         stop_cmd_avg = 0.0
         early_finished = False
-        timeout_s = max(90.0, dist_m * 100.0 + 35.0)
+        timeout_s = max(LEG_MIN_TIMEOUT_S, dist_m * 150.0 + 60.0)
         exit_boost = False
         checked_first_motion = leg.action != "exit_dock"
         uphill_motor = x_leg_uphill_motor(leg)
@@ -2582,6 +2658,14 @@ class VerticalTrialRunner:
             ]
             if missing:
                 self._dock_stats["missing_driver_fields"] = missing
+        if drv1_0.pos is None and self._last_driver_positions is not None and not returning:
+            drv1_0 = replace(drv1_0, pos=self._last_driver_positions[0])
+            pos1_0 = pos1 = drv1_0.pos
+        if drv2_0.pos is None and self._last_driver_positions is not None and not returning:
+            drv2_0 = replace(drv2_0, pos=self._last_driver_positions[1])
+            pos2_0 = pos2 = drv2_0.pos
+        if drv1_0.pos is not None and drv2_0.pos is not None:
+            self._last_driver_positions = (drv1_0.pos, drv2_0.pos)
         for motor, driver in (("m1", drv1_0), ("m2", drv2_0)):
             if self._fault_counts.get(driver.bus_cmd, 0) >= DRIVER_FAULT_CONSECUTIVE:
                 status, reason = "ABORTED", f"DRIVER_FAULT:{motor}={driver.fault}"
@@ -2606,14 +2690,16 @@ class VerticalTrialRunner:
             remaining = target_counts - progress
 
             if not checked_first_motion and elapsed >= 4.0:
-                stalled = abs(fwd_m1) <= 10_000 or abs(fwd_m2) <= 10_000
-                if elapsed >= 6.0 and min(fwd_m1, fwd_m2) < -10_000:
+                boost_needed = abs(fwd_m1) <= 10_000 or abs(fwd_m2) <= 10_000
+                both_stalled = abs(fwd_m1) <= 10_000 and abs(fwd_m2) <= 10_000
+                sign_limit = round(EXIT_DOCK_SIGN_MISMATCH_M * self.counts_per_meter)
+                if elapsed >= EXIT_DOCK_SIGN_MISMATCH_S and min(fwd_m1, fwd_m2) < -sign_limit:
                     status, reason = "ABORTED", f"ENCODER_SIGN_MISMATCH:m1={fwd_m1},m2={fwd_m2}"
                     break
-                if stalled:
-                    if elapsed >= 8.0:
-                        status, reason = "ABORTED", f"NO_ENCODER_MOTION:m1={fwd_m1},m2={fwd_m2}"
-                        break
+                if both_stalled and elapsed >= EXIT_DOCK_NO_MOTION_S:
+                    status, reason = "ABORTED", f"NO_ENCODER_MOTION:m1={fwd_m1},m2={fwd_m2}"
+                    break
+                if boost_needed:
                     exit_boost = True
                 elif min(fwd_m1, fwd_m2) > 10_000:
                     checked_first_motion = True
@@ -3115,6 +3201,8 @@ class VerticalTrialRunner:
                     pos1 = d1.pos
                 if d2.pos is not None:
                     pos2 = d2.pos
+                if d1.pos is not None and d2.pos is not None:
+                    self._last_driver_positions = (pos1, pos2)
                 if fault := self._driver_fault(d1, d2):
                     status, reason = "ABORTED", fault
                     break
@@ -3124,6 +3212,7 @@ class VerticalTrialRunner:
                 last_drv1 = d1
                 if d1.pos is not None:
                     pos1 = d1.pos
+                    self._last_driver_positions = (pos1, pos2)
                 if fault := self._driver_fault(d1):
                     status, reason = "ABORTED", fault
                     break
@@ -3133,6 +3222,7 @@ class VerticalTrialRunner:
                 last_drv2 = d2
                 if d2.pos is not None:
                     pos2 = d2.pos
+                    self._last_driver_positions = (pos1, pos2)
                 if fault := self._driver_fault(d2):
                     status, reason = "ABORTED", fault
                     break
@@ -3255,8 +3345,13 @@ class VerticalTrialRunner:
                 jf.write(json.dumps(fault_sample) + "\n")
             self._sleep(self._settle_s if (returning or status != "OK") else min(self._settle_s, INTER_LEG_SETTLE_S))
             deadline = self._clock() + 2. if returning else None
-            d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
-            d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+            if status == "OK" and not returning:
+                d1_end = self._query_driver_in_motion(CMD_DRIVER_BUS4)
+                self._keepalive_stop()
+                d2_end = self._query_driver_in_motion(CMD_DRIVER_BUS5)
+            else:
+                d1_end = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+                d2_end = self.ctrl.query_driver(CMD_DRIVER_BUS5)
             if returning and status == "OK":
                 for attempt in range(21):
                     reason = self._check_final_stop() or self._driver_fault(d1_end, d2_end)
@@ -3275,6 +3370,8 @@ class VerticalTrialRunner:
                 pos1 = d1_end.pos
             if d2_end.pos is not None and drv2_0.pos is not None:
                 pos2 = d2_end.pos
+            if d1_end.pos is not None and d2_end.pos is not None:
+                self._last_driver_positions = (d1_end.pos, d2_end.pos)
             fwd_m1_end, fwd_m2_end, fwd_avg_end = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
             coast_counts = sign_dir * (fwd_avg_end - stop_cmd_avg)
             if shift and status == "OK" and all(
@@ -3495,6 +3592,7 @@ class MockAiCr02Controller:
         self.tof_values = {"tof1": 600, "tof2": 80, "tof3": 120, "tof4": 98}
         self.enable_tof_calls: list[tuple[int, tuple[str, ...]]] = []
         self.refresh_count = 0
+        self.keepalive_stop_count = 0
 
     def close(self) -> None:
         return
@@ -3533,6 +3631,9 @@ class MockAiCr02Controller:
         if disable:
             self.enabled = False
             self.stopped_cleanly = True
+
+    def keepalive_stop(self) -> None:
+        self.keepalive_stop_count += 1
 
     def refresh_tracks(self) -> None:
         if self.enabled:
