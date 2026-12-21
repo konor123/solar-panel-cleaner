@@ -214,7 +214,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         settle_s=0.05,
     )
     assert runner.uphill_scale == pytest.approx(0.91)
-    assert runner.downhill_scale == pytest.approx(0.53)
+    assert runner.downhill_scale == pytest.approx(0.58)
     assert runner.horizontal_scale == 0.78
     assert runner.cruise_code == 15
     assert runner.slow_code == 14
@@ -243,7 +243,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert float(rows[2]["scale_used"]) == pytest.approx(0.91)
     assert float(rows[2]["acc_x_end"]) > 2.5
     assert rows[6]["action"] == "downhill"
-    assert float(rows[6]["scale_used"]) == pytest.approx(0.53)
+    assert float(rows[6]["scale_used"]) == pytest.approx(0.58)
     assert float(rows[6]["acc_x_end"]) < -2.5
     assert rows[-2]["action"] == "turn_for_reverse"
     rev_row = rows[-1]
@@ -251,7 +251,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert float(rev_row["cmd_dist_cm"]) == 270.0
     assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.0)
     assert [int(rows[i]["target_counts"]) for i in (0, 2, 4, 6, 24)] == [
-        1_404_000, 16_380_000, 3_510_000, 9_540_000, 18_954_000,
+        1_404_000, 16_380_000, 3_510_000, 10_440_000, 18_954_000,
     ]
     with open(summary["files"]["jsonl"], encoding="utf-8") as stream:
         turns = [s for s in map(json.loads, stream) if s["action"] == "turn_for_reverse"]
@@ -764,7 +764,7 @@ def test_vertical_cli_defaults_and_no_arc_override():
     args = build_arg_parser().parse_args([])
     assert args.dock_exit_m == 0.20
     assert args.uphill_scale == 0.91
-    assert args.downhill_scale == 0.53
+    assert args.downhill_scale == 0.58
     assert args.horizontal_scale == 0.78
     assert args.cruise_code == 15
     assert args.slow_code == 14
