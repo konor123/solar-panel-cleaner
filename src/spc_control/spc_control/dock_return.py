@@ -8,10 +8,8 @@ from statistics import median
 from threading import Condition, Thread
 
 
-# Stop at <= 120 mm after alternating-wheel seating from <= 150 mm; allow 5 mm stopped margin.
+# Stop immediately at <= 120 mm; allow 5 mm stopped margin.
 DOCK_STOP_MM = 120
-DOCK_SEAT_START_MM = 150
-DOCK_SEAT_EXIT_MM = 180
 DOCK_RANGE_MIN_MM = 112 - 5
 DOCK_RANGE_MAX_MM = DOCK_STOP_MM + 5
 DOCK_PROXIMITY_SPAN = 0.075

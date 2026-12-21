@@ -21,9 +21,9 @@ def test_default_route_six_even_lanes_and_direct_reverse_return():
     assert lanes[0].x_m - lanes[-1].x_m + 0.50 == pytest.approx(3.0)
     assert [(p.action, p.x_m, p.y_m, p.yaw_deg, p.turn_deg, p.reverse) for p in route[-2:]] == [
         ("turn_for_reverse", -2.70, 0.0, 180, -90, False),
-        ("reverse_to_dock", pytest.approx(1.50), 0.0, 180, 0, True),
+        ("reverse_to_dock", pytest.approx(0.0), 0.0, 180, 0, True),
     ]
-    assert vertical_route(dock_exit_m=0.20)[-1].x_m == pytest.approx(1.50)
+    assert vertical_route(dock_exit_m=0.20)[-1].x_m == pytest.approx(0.0)
 
 
 @pytest.mark.parametrize(
@@ -73,7 +73,7 @@ def test_dynamic_even_lanes_and_geometry_invariants(width_x_m, expected_lanes):
     assert [leg.y_m for leg in lanes] == [length_y_m, 0.0] * (expected_lanes // 2)
     spacing = lanes[0].x_m - lanes[1].x_m
     assert 0.0 <= spacing <= brush_width_m + 1e-12
-    assert (x, y, yaw) == pytest.approx((2.2 * exit_m, 0, 180))
+    assert (x, y, yaw) == pytest.approx((0.0, 0.0, 180))
     assert [leg.action for leg in route[-2:]] == ["turn_for_reverse", "reverse_to_dock"]
     assert [leg.action for leg in route if leg.reverse] == ["reverse_to_dock"]
 

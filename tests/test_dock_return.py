@@ -10,7 +10,6 @@ import pytest
 
 from spc_control.dock_return import (
     DOCK_RANGE_MAX_MM,
-    DOCK_SEAT_START_MM,
     DOCK_STOP_MM,
     DockFrames,
     DockReturnGuide,
@@ -19,18 +18,9 @@ from spc_control.dock_return import (
 )
 from spc_control.vertical_route import Leg
 from spc_control.vertical_runner import (
-    AiCr02Controller,
-    CMD_M1_DIR,
-    CMD_M1_EN,
-    CMD_M1_SPD,
-    CMD_M2_DIR,
-    CMD_M2_EN,
-    CMD_M2_SPD,
-    DOCK_SEAT_MAX_CYCLES,
     MockAiCr02Controller,
     MockImuReader,
     VerticalTrialRunner,
-    compute_dock_seat_codes,
 )
 
 
@@ -173,20 +163,16 @@ class ReturnPlant(MockAiCr02Controller):
             self.pos2 -= round(step * 1_000_000)
             return
         assert d1 == d2 == 0
+        assert c1 > 0 and c2 > 0
         self.commands.append((c1, c2))
-        single = (c1 == 0) != (c2 == 0)
-        step = .0025 if single else .005
-        eff1 = c1 if c1 > 0 else 12
-        eff2 = c2 if c2 > 0 else 12
+        step = .005
         # M1 is right; faster reverse on M1 rotates clockwise.
-        self.imu.yaw_deg += .25 * (eff2 - eff1)
+        self.imu.yaw_deg += .25 * (c2 - c1)
         yaw = math.radians(self.imu.yaw_deg)
         self.depth -= step * math.cos(yaw)
         self.offset += step * math.sin(yaw)
-        if c1 > 0:
-            self.pos1 -= 5000
-        if c2 > 0:
-            self.pos2 += 5000
+        self.pos1 -= 5000
+        self.pos2 += 5000
         self.enabled = True
 
     def send_stop(self, disable=False):
@@ -262,8 +248,6 @@ def test_closed_loop_return_from_both_sides(tmp_path, offset):
     assert result["tof1_confirmed"] is True
     assert result["visual_pose_verified"] is True
     assert result["completion_basis"] == "tof1"
-    assert result["dock_seat_triggered"] is True
-    assert result["dock_seat_m1_cycles"] > 0 and result["dock_seat_m2_cycles"] > 0
     assert result["guided_samples"] == len(plant.commands)
     assert abs(plant.offset) < abs(offset) / 2
     assert abs(plant.depth - plant.depth_at_dock) < .016
@@ -333,7 +317,7 @@ def test_dock_vision_errors_never_stop_driving(tmp_path, fault, expected_fault):
         assert result["tof1_confirmed"] is True
         assert result["completion_basis"] == "tof1"
     if fault == "undershoot":
-        assert 158 <= len(plant.commands) <= 165
+        assert 158 <= len(plant.commands) <= 160
 
 
 def test_missing_dock_camera_still_completes_route(tmp_path, monkeypatch):
@@ -405,7 +389,7 @@ def test_tracking_loss_continues_route_and_reacquires(tmp_path, fault):
 def test_reverse_front_telemetry_does_not_abort_fallback(tmp_path):
     plant, summary = run_approach(tmp_path, 0., "edge")
     assert summary["status"] == "COMPLETED"
-    assert plant.stopped_cleanly and len(plant.commands) == 163
+    assert plant.stopped_cleanly and len(plant.commands) == 159
     with open(summary["files"]["jsonl"]) as stream:
         assert any(s["tof_mm"].get("tof4") == 400 for s in map(json.loads, stream))
 
@@ -714,7 +698,6 @@ def test_dock_vision_warms_up_during_turn_for_reverse_and_guides_immediately(tmp
     assert "DOCK_ALIGNMENT_LIMIT" not in dock_res["vision_faults"]
     assert dock_res["rear_tof_enabled"] is True
     assert dock_res["tof1_confirmed"] is True
-    assert dock_res["dock_seat_triggered"] is True
 
 
 def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, camera):
@@ -765,7 +748,6 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, came
     assert dock_res["guided_samples"] > 0
     assert dock_res["rear_tof_enabled"] is True
     assert dock_res["tof1_confirmed"] is True
-    assert dock_res["dock_seat_triggered"] is True
     with open(result["files"]["jsonl"]) as stream:
         rev_rows = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
     first_guide = next(r for r in rev_rows if r["dock"]["phase"] == "guide")
@@ -890,23 +872,18 @@ def test_unclamped_vision_guidance_converges_from_large_offset(tmp_path):
 
         def set_tracks(self, d1, c1, d2, c2):
             assert d1 == d2 == 0
+            assert c1 > 0 and c2 > 0
             self.commands.append((c1, c2))
-            single = (c1 == 0) != (c2 == 0)
-            eff1 = c1 if c1 > 0 else 12
-            eff2 = c2 if c2 > 0 else 12
-            speed = 0.05 if single else 0.10
             dt = 0.33
-            w_target = (2.5 if single else self.w_cmd_mag) * (eff2 - eff1) + 0.2
+            w_target = self.w_cmd_mag * (c2 - c1) + 0.2
             for _ in range(33):
                 self.imu.gyro_z_dps += (w_target - self.imu.gyro_z_dps) * (0.01 / self.tau)
                 self.imu.yaw_deg += self.imu.gyro_z_dps * 0.01
                 rad = math.radians(self.imu.yaw_deg)
-                self.depth -= speed * math.cos(rad) * 0.01
-                self.offset += speed * math.sin(rad) * 0.01
-            if c1 > 0:
-                self.pos1 -= 33000
-            if c2 > 0:
-                self.pos2 += 33000
+                self.depth -= 0.10 * math.cos(rad) * 0.01
+                self.offset += 0.10 * math.sin(rad) * 0.01
+            self.pos1 -= 33000
+            self.pos2 += 33000
             self.time += dt
             self.enabled = True
 
@@ -1343,7 +1320,7 @@ def test_return_rear_fallback_does_not_loop_or_ignore_stop(tmp_path, mode):
         assert len(plant.commands) == 160 and not dock["tof1_confirmed"]
 
 
-def test_vision_lost_enables_tof1_survives_far_sentinel_and_extends_past_shortfall(tmp_path):
+def test_vision_lost_enables_tof1_survives_far_sentinel_without_encoder_extension(tmp_path):
     class ShortfallPlant(ReturnPlant):
         travel = 1.60
 
@@ -1408,16 +1385,14 @@ def test_vision_lost_enables_tof1_survives_far_sentinel_and_extends_past_shortfa
     assert dock["tof1_trigger"] == "vision_lost"
     assert dock["tof1_out_of_range_count"] > 0
     assert "tof1_fallback_reason" not in dock
-    assert dock["tof1_extended_counts"] > 0
-    assert dock["tof1_confirmed"] is True
-    assert dock["completion_basis"] == "tof1"
+    assert "tof1_extended_counts" not in dock
+    assert len(plant.commands) == 160
     with open(summary["files"]["jsonl"]) as stream:
         rev = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
     assert rev
     assert any(r["dock"]["span"] == pytest.approx(0.04) for r in rev)
     lost_rows = [r for r in rev if r["dock"]["steering"] == "route"]
     assert lost_rows and all(r["dock"]["target_yaw_deg"] == 0.0 for r in lost_rows)
-    assert any(r["cmd"] == [0, 13, 0, 13] for r in rev if (r.get("tof_mm", {}).get("tof1") or 9999) <= 350)
 
 
 def test_far_single_frame_vision_glare_does_not_trigger_vision_lost_tof1(tmp_path):
@@ -1500,81 +1475,12 @@ def test_far_single_frame_vision_glare_does_not_trigger_vision_lost_tof1(tmp_pat
     assert dock_b["tof1_started_at_m"] <= 1.5
 
 
-def test_tof1_single_short_spike_rejected_and_requires_three_consecutive_stop_reads(tmp_path):
-    class SpikePlant(ReturnPlant):
-        travel = 1.60
-
-        def __init__(self, imu):
-            super().__init__(imu, 0.0, None)
-            self.depth = 1.00
-            self.tof1_calls = 0
-
-        def route(self, exit_distance):
-            return [
-                Leg("exit_dock", -exit_distance, 0., 180.),
-                Leg("shift_lane", -self.travel, 0., 180.),
-                Leg("reverse_to_dock", 0.0, 0., 180., reverse=True),
-            ]
-
-        def set_tracks(self, d1, c1, d2, c2):
-            if d1 == d2 == 1:
-                super().set_tracks(d1, c1, d2, c2)
-                return
-            self.commands.append((c1, c2))
-            self.depth -= 0.01
-            self.pos1 -= 10_000
-            self.pos2 += 10_000
-            self.enabled = True
-
-        def latest(self):
-            if not self.returning:
-                return None
-            if self.depth > 2.50:
-                return DockView(self.time, 0.50, 0.65, 0.04, 0.0)
-            return None
-
-        def query_tof(self, ch_name, timeout_s=.22):
-            if ch_name == "tof1":
-                self.tof1_calls += 1
-                # Spike #1 while out-of-range (followed by 8191 so rear_range_seen stays False).
-                if self.tof1_calls == 3:
-                    return 62
-                dist_mm = round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
-                if dist_mm > 2000:
-                    return 8191
-                # Spike #2 while in valid approach range (followed by true distance > 113 mm).
-                if dist_mm > 500 and not getattr(self, "_in_range_spiked", False):
-                    self._in_range_spiked = True
-                    return 62
-                return dist_mm
-            return super().query_tof(ch_name, timeout_s)
-
-    imu = MockImuReader()
-    plant = SpikePlant(imu)
-    runner = VerticalTrialRunner(
-        plant, imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
-        out_dir=tmp_path, stop_file=tmp_path / "stop",
-        counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
-        clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=0.05,
-    )
-    runner._build_route = lambda: plant.route(runner.dock_exit_m)
-    summary = runner.run()
-    dock = summary["dock_return"]
-    assert summary["status"] == "COMPLETED"
-    assert dock["tof1_stop_spike_rejected"] >= 2
-    assert dock["tof1_confirmed"] is True
-    assert dock["completion_basis"] == "tof1"
-    assert "tof1_fallback_reason" not in dock
-    assert plant.depth <= plant.depth_at_dock + 0.02
-
-
 def test_tof1_warmup_none_and_transient_sunlight_dropouts_do_not_trigger_fallback(tmp_path):
     class DropoutPlant(ReturnPlant):
-        travel = 1.60
+        travel = 2.30
 
         def __init__(self, imu):
             super().__init__(imu, 0.0, None)
-            self.depth = 1.00
             self.tof1_calls = 0
             self.in_range_calls = 0
 
@@ -1636,93 +1542,31 @@ def test_tof1_warmup_none_and_transient_sunlight_dropouts_do_not_trigger_fallbac
     assert dock["completion_basis"] == "tof1"
 
 
-def test_compute_dock_seat_codes_alternation_and_yaw_guard():
-    assert DOCK_SEAT_START_MM == 150
+def test_tof1_120mm_stops_immediately_without_seating_or_extra_reverse(tmp_path):
     assert DOCK_STOP_MM == 120
     assert DOCK_RANGE_MAX_MM == 125
-    assert compute_dock_seat_codes(None, yaw_deg=0.0, target_yaw_deg=0.0) == (13, 0, "m1")
-    assert compute_dock_seat_codes(None, yaw_deg=-1.0, target_yaw_deg=0.0) == (0, 13, "m2")
-    assert compute_dock_seat_codes("m1", yaw_deg=0.0, target_yaw_deg=0.0) == (13, 0, "m1")
-    assert compute_dock_seat_codes("m2", yaw_deg=0.0, target_yaw_deg=0.0) == (0, 13, "m2")
-    # |yaw_err| > 8 deg overrides alternation to steer back toward target_yaw_deg.
-    assert compute_dock_seat_codes("m1", yaw_deg=-9.0, target_yaw_deg=0.0) == (0, 13, "m2")
-    assert compute_dock_seat_codes("m2", yaw_deg=9.0, target_yaw_deg=0.0) == (13, 0, "m1")
 
-
-def test_ai_cr02_single_wheel_make_before_break_and_refresh():
-    class FakeSerial:
-        def __init__(self):
-            self.writes: list[bytes] = []
-
-        def write(self, data: bytes) -> None:
-            self.writes.append(bytes(data))
-
-        def flush(self) -> None:
-            pass
-
-    from spc_hw_bridge.ai_cr02 import AiCr02StreamParser
-
-    ser = FakeSerial()
-    ctrl = object.__new__(AiCr02Controller)
-    ctrl._ser = ser
-    ctrl._lock_fd = None
-    ctrl._parser = AiCr02StreamParser(capture_text=True)
-    ctrl._roller_running = False
-    ctrl._roller_stop_pending = False
-    ctrl._reset_tracks()
-    ctrl._send = lambda payload, pace_s=0.018: AiCr02Controller._send(ctrl, payload, pace_s=0.0)
-
-    ctrl.set_tracks(0, 13, 0, 13)
-    ser.writes.clear()
-
-    # Switch to M1 only: never send SPD=0, assert M1 EN=1 before clearing M2 EN=0.
-    ctrl.set_tracks(0, 13, 0, 0)
-    frames_m1 = [(w[3], w[4]) for w in ser.writes]
-    assert (CMD_M1_SPD, 0) not in frames_m1 and (CMD_M2_SPD, 0) not in frames_m1
-    assert frames_m1.index((CMD_M1_EN, 1)) < frames_m1.index((CMD_M2_EN, 0))
-    ser.writes.clear()
-
-    ctrl.refresh_tracks()
-    assert [(w[3], w[4]) for w in ser.writes] == [(CMD_M1_EN, 1)]
-    ser.writes.clear()
-
-    # Switch to M2 only: send M2 dir/spd if changed, assert M2 EN=1 before clearing M1 EN=0.
-    ctrl.set_tracks(0, 0, 0, 13)
-    frames_m2 = [(w[3], w[4]) for w in ser.writes]
-    assert (CMD_M1_SPD, 0) not in frames_m2 and (CMD_M2_SPD, 0) not in frames_m2
-    assert frames_m2.index((CMD_M2_EN, 1)) < frames_m2.index((CMD_M1_EN, 0))
-    ser.writes.clear()
-
-    ctrl.refresh_tracks()
-    assert [(w[3], w[4]) for w in ser.writes] == [(CMD_M2_EN, 1)]
-    ser.writes.clear()
-
-    # Periodic 10th-call force resend with single wheel active still never writes SPD=0.
-    ctrl._tracks_refresh_count = 9
-    ctrl.set_tracks(0, 13, 0, 0)
-    frames_10 = [(w[3], w[4]) for w in ser.writes]
-    assert (CMD_M1_DIR, 0) in frames_10 and (CMD_M1_SPD, 13) in frames_10
-    assert (CMD_M2_DIR, 0) not in frames_10 and (CMD_M2_SPD, 0) not in frames_10
-    assert frames_10.index((CMD_M1_EN, 1)) < frames_10.index((CMD_M2_EN, 0))
-
-
-@pytest.mark.parametrize("stop_mm,expect_confirmed", [
-    (120, True),
-    (125, True),
-    (126, False),
-])
-def test_dock_seating_alternates_wheels_from_150mm_and_stops_at_120mm(tmp_path, stop_mm, expect_confirmed):
-    class SeatPlant(ReturnPlant):
-        def __init__(self, imu):
+    class ImmediateStopPlant(ReturnPlant):
+        def __init__(self, imu, readings, *, ready_mm=None):
             super().__init__(imu, 0.0, None)
-            self.depth = self.depth_at_dock + 0.12
+            self.depth = self.depth_at_dock + 0.15
+            self.readings = list(readings)
+            self.ready_mm = ready_mm
+            self.tof1_reads = 0
+            self.stop_read_cmd_count: int | None = None
+            self.cmds_after_enable: int | None = None
             self.stopped_mode = False
+            self.tof1_enabled = False
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels:
+                self.tof1_enabled = True
+                self.cmds_after_enable = 0
+            return super().enable_tofs(mode, channels)
 
         def set_tracks(self, d1, c1, d2, c2):
-            if d1 == d2 == 0 and (c1 == 0) != (c2 == 0):
-                # Trigger side ToF2 edge during seating to confirm side polling is suspended.
-                self.tof_values["tof2"] = 400
-                self.tof_values["tof3"] = 400
+            if self.tof1_enabled and self.cmds_after_enable is not None:
+                self.cmds_after_enable += 1
             super().set_tracks(d1, c1, d2, c2)
 
         def send_stop(self, disable=False):
@@ -1733,75 +1577,28 @@ def test_dock_seating_alternates_wheels_from_150mm_and_stops_at_120mm(tmp_path, 
         def query_tof(self, ch_name, timeout_s=.22):
             if ch_name == "tof1":
                 if self.stopped_mode:
-                    return stop_mm
-                return round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
-            return super().query_tof(ch_name, timeout_s)
-
-        def latest(self):
-            return DockView(self.time, 0.5, 0.68, 0.08, 0.0)
-
-    imu = MockImuReader()
-    plant = SeatPlant(imu)
-    plant.returning = True
-    runner = VerticalTrialRunner(
-        plant, imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
-        side_tof_guard=True, out_dir=tmp_path, stop_file=tmp_path / "stop",
-        counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
-        clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=0.05,
-    )
-    runner._dock_stats = {
-        "required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0,
-        "rear_tof_enabled": False, "tof1_confirmed": False, "visual_pose_verified": False,
-        "seat_threshold_mm": DOCK_SEAT_START_MM, "dock_seat_triggered": False,
-        "dock_seat_cycles": 0, "dock_seat_m1_cycles": 0, "dock_seat_m2_cycles": 0,
-    }
-    runner._dock_guide = DockReturnGuide(None, 0.0, 0.35, None)
-    log_path = tmp_path / "seat.jsonl"
-    with open(log_path, "w", encoding="utf-8") as jf:
-        _row, status, reason = runner._execute_straight_leg(
-            0, Leg("reverse_to_dock", 0.0, 0.0, 180.0, reverse=True), 0.0, (-0.25, 0.0), 0.0, jf,
-            dock_source=plant,
-        )
-    assert status == "OK", reason
-    rows = [json.loads(line) for line in log_path.read_text(encoding="utf-8").splitlines() if line.strip()]
-    approach_rows = [r for r in rows if not r["dock"]["seating"]]
-    seat_rows = [r for r in rows if r["dock"]["seating"]]
-    assert approach_rows and all(r["cmd"][1] > 0 and r["cmd"][3] > 0 for r in approach_rows)
-    assert len(seat_rows) >= 4
-    cmds = [r["cmd"] for r in seat_rows]
-    assert all(c in ([0, 13, 0, 0], [0, 0, 0, 13]) for c in cmds)
-    for prev, curr in zip(cmds, cmds[1:]):
-        assert prev != curr
-    assert all("side_steer" not in r for r in seat_rows)
-    assert all("tof2" not in r["tof_mm"] and "tof3" not in r["tof_mm"] for r in seat_rows)
-    assert runner._dock_stats["dock_seat_triggered"] is True
-    assert runner._dock_stats["dock_seat_m1_cycles"] > 0 and runner._dock_stats["dock_seat_m2_cycles"] > 0
-    assert runner._dock_stats["tof1_confirmed"] is expect_confirmed
-    if not expect_confirmed:
-        assert runner._dock_stats["rear_unconfirmed"] is True
-
-
-def test_dock_seat_rejects_single_150mm_spike_and_caps_stalled_seating(tmp_path):
-    # (a) Single 135 mm spike while far (> 500 mm) does not enter seating.
-    class SingleSpikePlant(ReturnPlant):
-        def __init__(self, imu):
-            super().__init__(imu, 0.0, None)
-            self.depth = self.depth_at_dock + 0.55
-            self.tof1_reads = 0
-
-        def query_tof(self, ch_name, timeout_s=.22):
-            if ch_name == "tof1":
+                    return 120
+                if self.ready_mm is not None and self.tof1_reads == 0:
+                    self.tof1_reads += 1
+                    return self.ready_mm
+                idx = self.tof1_reads
                 self.tof1_reads += 1
-                if self.tof1_reads == 2:
-                    return 135
-                return round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+                val = self.readings[min(idx, len(self.readings) - 1)]
+                if val == 120 and self.stop_read_cmd_count is None:
+                    self.stop_read_cmd_count = len(self.commands)
+                return val
             return super().query_tof(ch_name, timeout_s)
 
         def latest(self):
             return DockView(self.time, 0.5, 0.68, 0.08, 0.0)
 
+    # (a) Approach through <= 150 mm keeps both tracks active, ignores invalid values,
+    #     and stops on the very first valid ToF1 <= 120 mm reading with zero extra commands.
     imu_a = MockImuReader()
-    plant_a = SingleSpikePlant(imu_a)
+    plant_a = ImmediateStopPlant(
+        imu_a,
+        [160, 145, None, 0, 8190, 8191, 65535, 130, 120],
+    )
     plant_a.returning = True
     runner_a = VerticalTrialRunner(
         plant_a, imu_a, horizontal_scale=1.0, dock_source=plant_a, vision_lane_mode="off",
@@ -1812,40 +1609,30 @@ def test_dock_seat_rejects_single_150mm_spike_and_caps_stalled_seating(tmp_path)
     runner_a._dock_stats = {
         "required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0,
         "rear_tof_enabled": False, "tof1_confirmed": False, "visual_pose_verified": False,
-        "dock_seat_triggered": False, "dock_seat_cycles": 0,
-        "dock_seat_m1_cycles": 0, "dock_seat_m2_cycles": 0,
+        "stop_threshold_mm": DOCK_STOP_MM,
     }
     runner_a._dock_guide = DockReturnGuide(None, 0.0, 0.35, None)
-    log_a = io.StringIO()
-    _row, status_a, reason_a = runner_a._execute_straight_leg(
-        0, Leg("reverse_to_dock", 0.0, 0.0, 180.0, reverse=True), 0.0, (-0.15, 0.0), 0.0, log_a,
-        dock_source=plant_a,
-    )
+    log_a = tmp_path / "a.jsonl"
+    with open(log_a, "w", encoding="utf-8") as jf:
+        _row, status_a, reason_a = runner_a._execute_straight_leg(
+            0, Leg("reverse_to_dock", 0.0, 0.0, 180.0, reverse=True), 0.0, (-0.25, 0.0), 0.0, jf,
+            dock_source=plant_a,
+        )
     assert status_a == "OK", reason_a
-    rows_a = [json.loads(line) for line in log_a.getvalue().splitlines() if line.strip()]
-    assert not any(r["dock"]["seating"] and (r["tof_mm"].get("tof1") or 0) > 200 for r in rows_a)
-    assert runner_a._dock_stats.get("dock_seat_started_tof1_mm") != 135
+    assert plant_a.stopped_cleanly is True
+    assert plant_a.stop_read_cmd_count is not None
+    assert len(plant_a.commands) == plant_a.stop_read_cmd_count
+    assert all(c1 > 0 and c2 > 0 for c1, c2 in plant_a.commands)
+    assert not any(k.startswith("dock_seat") or k == "seat_threshold_mm" for k in runner_a._dock_stats)
+    assert "tof1_extended_counts" not in runner_a._dock_stats
+    assert runner_a._dock_stats["tof1_confirmed"] is True
+    assert runner_a._dock_stats["completion_basis"] == "tof1"
+    rows_a = [json.loads(line) for line in log_a.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert rows_a and all("seating" not in r["dock"] and "seat_wheel" not in r["dock"] for r in rows_a)
 
-    # (b) Stalled at 124 mm cleanly stops via DOCK_SEAT_MAX_CYCLES timeout with tof1_confirmed=True.
-    class StalledSeatPlant(ReturnPlant):
-        def __init__(self, imu):
-            super().__init__(imu, 0.0, None)
-            self.depth = self.depth_at_dock + 0.012  # constant 124 mm
-
-        def set_tracks(self, d1, c1, d2, c2):
-            self.commands.append((c1, c2))
-            self.enabled = True
-
-        def query_tof(self, ch_name, timeout_s=.22):
-            if ch_name == "tof1":
-                return 124
-            return super().query_tof(ch_name, timeout_s)
-
-        def latest(self):
-            return DockView(self.time, 0.5, 0.68, 0.08, 0.0)
-
+    # (b) First ready reading <= 120 mm right after prox_trigger stops with 0 further drive cycles.
     imu_b = MockImuReader()
-    plant_b = StalledSeatPlant(imu_b)
+    plant_b = ImmediateStopPlant(imu_b, [120], ready_mm=120)
     plant_b.returning = True
     runner_b = VerticalTrialRunner(
         plant_b, imu_b, horizontal_scale=1.0, dock_source=plant_b, vision_lane_mode="off",
@@ -1856,102 +1643,16 @@ def test_dock_seat_rejects_single_150mm_spike_and_caps_stalled_seating(tmp_path)
     runner_b._dock_stats = {
         "required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0,
         "rear_tof_enabled": False, "tof1_confirmed": False, "visual_pose_verified": False,
-        "dock_seat_triggered": False, "dock_seat_cycles": 0,
-        "dock_seat_m1_cycles": 0, "dock_seat_m2_cycles": 0,
+        "stop_threshold_mm": DOCK_STOP_MM,
     }
     runner_b._dock_guide = DockReturnGuide(None, 0.0, 0.35, None)
-    log_b = io.StringIO()
     _row, status_b, reason_b = runner_b._execute_straight_leg(
-        0, Leg("reverse_to_dock", 0.0, 0.0, 180.0, reverse=True), 0.0, (-0.15, 0.0), 0.0, log_b,
+        0, Leg("reverse_to_dock", 0.0, 0.0, 180.0, reverse=True), 0.0, (-0.25, 0.0), 0.0, io.StringIO(),
         dock_source=plant_b,
     )
     assert status_b == "OK", reason_b
-    assert runner_b._dock_stats["dock_seat_triggered"] is True
-    assert runner_b._dock_stats["dock_seat_timeout"] is True
-    assert runner_b._dock_stats["dock_seat_cycles"] == DOCK_SEAT_MAX_CYCLES
+    assert plant_b.tof1_enabled is True
+    assert plant_b.cmds_after_enable == 0
+    assert plant_b.stopped_cleanly is True
     assert runner_b._dock_stats["tof1_confirmed"] is True
-
-
-def test_dock_seating_watchdog_gap_stays_below_500ms(tmp_path):
-    imu = MockImuReader()
-
-    class SeatWatchdogProbe(MockAiCr02Controller):
-        def __init__(self):
-            super().__init__(imu, counts_per_step=10_000)
-            self.now = 0.0
-            self.driving = False
-            self.enable_events: list[float] = []
-            self.max_gap = 0.0
-            self.tof1_reads = 0
-            self.seat_cmds: list[tuple[int, int]] = []
-
-        def latest(self):
-            return DockView(self.now, 0.5, 0.68, 0.08, 0.0)
-
-        def set_tracks(self, d1, c1, d2, c2):
-            if self.driving and self.enable_events:
-                self.max_gap = max(self.max_gap, self.now - self.enable_events[-1])
-            self.driving = True
-            self.enable_events.append(self.now)
-            if (c1 == 0) != (c2 == 0):
-                self.seat_cmds.append((c1, c2))
-            super().set_tracks(d1, c1, d2, c2)
-
-        def refresh_tracks(self):
-            if self.driving and self.enable_events:
-                self.max_gap = max(self.max_gap, self.now - self.enable_events[-1])
-            self.enable_events.append(self.now)
-
-        def send_stop(self, disable=False):
-            if self.driving and self.enable_events:
-                self.max_gap = max(self.max_gap, self.now - self.enable_events[-1])
-            self.driving = False
-            super().send_stop(disable)
-
-        def query_driver(self, bus_cmd, timeout_s=0.45):
-            if self.driving:
-                self.now += min(timeout_s, 0.17)
-            return super().query_driver(bus_cmd, timeout_s)
-
-        def query_tof(self, ch_name, timeout_s=0.22):
-            if self.driving:
-                self.now += min(timeout_s, 0.21)
-            if ch_name == "tof1":
-                self.tof1_reads += 1
-                seq = (220, 180, 148, 142, 136, 130, 125, 120)
-                return seq[min(self.tof1_reads - 1, len(seq) - 1)]
-            return 90
-
-    ctrl = SeatWatchdogProbe()
-    runner = VerticalTrialRunner(
-        ctrl,
-        imu,
-        counts_per_meter=1_000_000,
-        horizontal_scale=1.0,
-        dock_source=ctrl,
-        stop_file=tmp_path / "stop",
-        out_dir=tmp_path,
-        clock_fn=lambda: ctrl.now,
-        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
-    )
-    runner._dock_stats = {
-        "required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0,
-        "rear_tof_enabled": False, "tof1_confirmed": False, "visual_pose_verified": False,
-        "dock_seat_triggered": False, "dock_seat_cycles": 0,
-        "dock_seat_m1_cycles": 0, "dock_seat_m2_cycles": 0,
-    }
-    runner._dock_guide = DockReturnGuide(None, 0.0, 0.35, None)
-    _row, status, reason = runner._execute_straight_leg(
-        0,
-        Leg("reverse_to_dock", 0.0, 0.0, 180.0, reverse=True),
-        0.0,
-        (-0.20, 0.0),
-        0.0,
-        io.StringIO(),
-        dock_source=ctrl,
-    )
-    assert status == "OK", reason
-    assert runner._dock_stats["dock_seat_triggered"] is True
-    assert runner._dock_stats["tof1_confirmed"] is True
-    assert len(ctrl.seat_cmds) >= 3
-    assert ctrl.max_gap < 0.50
+    assert runner_b._dock_stats["completion_basis"] == "tof1"

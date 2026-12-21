@@ -6,8 +6,6 @@ import math
 
 
 DEFAULT_DOCK_EXIT_M = 0.20
-RETURN_EXTENSION_FACTOR = 1.2
-MIN_RETURN_EXTRA_M = 1.50
 
 
 @dataclass(frozen=True)
@@ -81,10 +79,9 @@ def vertical_route(
                 )
 
     # Even lanes finish downhill at (x, 0, -90 deg). Turn right 90 deg and reverse straight to dock.
-    reverse_limit_x = max(dock_exit_m + RETURN_EXTENSION_FACTOR * dock_exit_m, MIN_RETURN_EXTRA_M)
     route.extend([
         Leg("turn_for_reverse", x, 0.0, 180, turn_deg=-90),
-        Leg("reverse_to_dock", reverse_limit_x, 0.0, 180, reverse=True),
+        Leg("reverse_to_dock", 0.0, 0.0, 180, reverse=True),
     ])
     return route
 

@@ -46,9 +46,8 @@ for _candidate in _source_dirs:
         if _cand_str not in sys.path:
             sys.path.insert(0, _cand_str)
 
-from spc_control.dock_return import (DOCK_PROXIMITY_SPAN, DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_SEAT_EXIT_MM,
-                                     DOCK_SEAT_START_MM, DOCK_STOP_MM, DockDecision, DockReturnGuide, RearDockFeed,
-                                     stationary_view, valid_rear_range)
+from spc_control.dock_return import (DOCK_PROXIMITY_SPAN, DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_STOP_MM,
+                                     DockDecision, DockReturnGuide, RearDockFeed, stationary_view, valid_rear_range)
 from spc_control.run_video import RecordingPreview, RunVideo
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, vertical_route
 from spc_control.vision_travel import VisionTravel
@@ -140,8 +139,8 @@ _FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
-DEFAULT_UPHILL_SCALE = 0.93
-DEFAULT_DOWNHILL_SCALE = 0.52
+DEFAULT_UPHILL_SCALE = 0.91
+DEFAULT_DOWNHILL_SCALE = 0.53
 DEFAULT_HORIZONTAL_SCALE = 0.78
 DEFAULT_CRUISE_CODE = 15
 DEFAULT_SLOW_CODE = 14
@@ -167,17 +166,9 @@ DOCK_VISION_LOSS_TOF_CYCLES = 2
 DOCK_VISION_LOSS_MIN_SPAN = 0.03
 DOCK_VISION_LOSS_MIN_FRAMES = 2
 DOCK_VISION_LOSS_MAX_ORIGIN_M = 1.5
-DOCK_TOF_STOP_CONSECUTIVE = 3
 DOCK_TOF_LOSS_CONSECUTIVE = 3
 DOCK_TOF_WARMUP_MISSES = 3
-DOCK_TOF_MAX_EXTRA_M = 1.0
 DOCK_FINAL_SLOW_MM = 350
-DOCK_SEAT_TRIGGER_CONSECUTIVE = 2
-DOCK_SEAT_CLEAR_CONSECUTIVE = 2
-DOCK_SEAT_CODE = MIN_DRIVE_CODE
-DOCK_SEAT_MAX_YAW_ERR_DEG = 8.0
-DOCK_SEAT_MAX_S = 15.0
-DOCK_SEAT_MAX_CYCLES = 40
 DOCK_SENSOR_READY_TIMEOUT_S = 3.0
 DOCK_YAW_LEAD_S = 0.25
 DOCK_YAW_LEAD_CAP_DEG = 2.5
@@ -511,30 +502,6 @@ def apply_turn_side_tof_bias(
             else:
                 c1 = clamp_code(c1 + 1, min_code, max_code)
     return (m1_dir, c1, m2_dir, c2)
-
-
-def compute_dock_seat_codes(
-    next_wheel: str | None,
-    *,
-    yaw_deg: float,
-    target_yaw_deg: float,
-    seat_code: int = DOCK_SEAT_CODE,
-    max_yaw_err_deg: float = DOCK_SEAT_MAX_YAW_ERR_DEG,
-) -> tuple[int, int, str]:
-    """Return single-wheel reverse dock-seating codes (m1_code, m2_code, active_wheel)."""
-    code = clamp_code(seat_code, MIN_DRIVE_CODE, 16)
-    yaw_err = (
-        wrap_deg(target_yaw_deg - yaw_deg)
-        if math.isfinite(yaw_deg) and math.isfinite(target_yaw_deg)
-        else 0.0
-    )
-    if next_wheel not in ("m1", "m2"):
-        wheel = "m2" if yaw_err > 0.0 else "m1"
-    elif max_yaw_err_deg > 0.0 and abs(yaw_err) > max_yaw_err_deg:
-        wheel = "m2" if yaw_err > 0.0 else "m1"
-    else:
-        wheel = next_wheel
-    return (code, 0, "m1") if wheel == "m1" else (0, code, "m2")
 
 
 class _SideTofSteerState:
@@ -1135,10 +1102,8 @@ class AiCr02Controller:
     def _reset_tracks(self) -> None:
         self._last_m1_dir = None
         self._last_m1_spd = None
-        self._last_m1_en = 0
         self._last_m2_dir = None
         self._last_m2_spd = None
-        self._last_m2_en = 0
         self._tracks_refresh_count = 0
         self._dir_confirm_resends = 0
 
@@ -1206,16 +1171,14 @@ class AiCr02Controller:
         self._send(bytes([CMD_MOTORS_STOP]))
 
     def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
-        """Send changed (and periodic refresh) direction/speed commands and refresh enables."""
-        m1_en = 1 if int(m1_code) > 0 else 0
-        m2_en = 1 if int(m2_code) > 0 else 0
-        m1_code = clamp_code(m1_code, MIN_DRIVE_CODE, 20) if m1_en else 0
-        m2_code = clamp_code(m2_code, MIN_DRIVE_CODE, 20) if m2_en else 0
+        """Send changed (and periodic refresh) direction/speed commands and refresh both enables."""
+        m1_code = clamp_code(m1_code, MIN_DRIVE_CODE, 20)
+        m2_code = clamp_code(m2_code, MIN_DRIVE_CODE, 20)
         self._tracks_refresh_count += 1
         force_resend = self._tracks_refresh_count % 10 == 0
         dir_flipped = (
-            (m1_en and self._last_m1_dir is not None and m1_dir != self._last_m1_dir)
-            or (m2_en and self._last_m2_dir is not None and m2_dir != self._last_m2_dir)
+            (self._last_m1_dir is not None and m1_dir != self._last_m1_dir)
+            or (self._last_m2_dir is not None and m2_dir != self._last_m2_dir)
         )
         if dir_flipped:
             self._dir_confirm_resends = 2
@@ -1226,40 +1189,27 @@ class AiCr02Controller:
         else:
             confirm_dir = False
         force_dir_spd = force_resend or confirm_dir
-        if m1_en:
-            if force_dir_spd or m1_dir != self._last_m1_dir:
-                self._send(bytes([CMD_M1_DIR, m1_dir]))
-                self._last_m1_dir = m1_dir
-            if force_dir_spd or m1_code != self._last_m1_spd:
-                self._send(bytes([CMD_M1_SPD, m1_code]))
-                self._last_m1_spd = m1_code
-        if m2_en:
-            if force_dir_spd or m2_dir != self._last_m2_dir:
-                self._send(bytes([CMD_M2_DIR, m2_dir]))
-                self._last_m2_dir = m2_dir
-            if force_dir_spd or m2_code != self._last_m2_spd:
-                self._send(bytes([CMD_M2_SPD, m2_code]))
-                self._last_m2_spd = m2_code
-        # Make-before-break: assert active enables before clearing any inactive enable.
-        if m1_en:
-            self._send(bytes([CMD_M1_EN, 0x01]))
-        if m2_en:
-            self._send(bytes([CMD_M2_EN, 0x01]))
-        if not m1_en:
-            self._send(bytes([CMD_M1_EN, 0x00]))
-        if not m2_en:
-            self._send(bytes([CMD_M2_EN, 0x00]))
-        self._last_m1_en = m1_en
-        self._last_m2_en = m2_en
+        if force_dir_spd or m1_dir != self._last_m1_dir:
+            self._send(bytes([CMD_M1_DIR, m1_dir]))
+            self._last_m1_dir = m1_dir
+        if force_dir_spd or m1_code != self._last_m1_spd:
+            self._send(bytes([CMD_M1_SPD, m1_code]))
+            self._last_m1_spd = m1_code
+        if force_dir_spd or m2_dir != self._last_m2_dir:
+            self._send(bytes([CMD_M2_DIR, m2_dir]))
+            self._last_m2_dir = m2_dir
+        if force_dir_spd or m2_code != self._last_m2_spd:
+            self._send(bytes([CMD_M2_SPD, m2_code]))
+            self._last_m2_spd = m2_code
+        self._send(bytes([CMD_M1_EN, 0x01]))
+        self._send(bytes([CMD_M2_EN, 0x01]))
 
     def refresh_tracks(self) -> None:
-        """Re-assert active motor enable keepalive without changing direction or speed."""
-        if not (self._last_m1_en or self._last_m2_en):
+        """Re-assert motor enable keepalive without changing active direction or speed."""
+        if self._last_m1_dir is None or self._last_m2_dir is None:
             return
-        if self._last_m1_en:
-            self._send(bytes([CMD_M1_EN, 0x01]))
-        if self._last_m2_en:
-            self._send(bytes([CMD_M2_EN, 0x01]))
+        self._send(bytes([CMD_M1_EN, 0x01]))
+        self._send(bytes([CMD_M2_EN, 0x01]))
 
     def query_driver(self, bus_cmd: int, timeout_s: float = 0.45) -> DriverStatus:
         """Query 0x66 (M1 right) or 0x67 (M2 left) and parse ASCII telemetry."""
@@ -1929,11 +1879,6 @@ class VerticalTrialRunner:
             "vision_fault_count": 0,
             "vision_faults": [],
             "stop_threshold_mm": DOCK_STOP_MM,
-            "seat_threshold_mm": DOCK_SEAT_START_MM,
-            "dock_seat_triggered": False,
-            "dock_seat_cycles": 0,
-            "dock_seat_m1_cycles": 0,
-            "dock_seat_m2_cycles": 0,
             "proximity_span_threshold": DOCK_PROXIMITY_SPAN,
         }
         if guided and self.dock_source is None and record_video:
@@ -2894,26 +2839,6 @@ class VerticalTrialRunner:
             return None
         return reason
 
-    def _confirm_dock_stop_tof1(
-        self, first_mm: int, *, keepalive: Any = None,
-    ) -> tuple[bool, int | None]:
-        """Require consecutive valid <= DOCK_STOP_MM readings before ending dock return."""
-        last_mm: int | None = first_mm
-        for _ in range(DOCK_TOF_STOP_CONSECUTIVE - 1):
-            if self._check_stop():
-                return False, last_mm
-            if keepalive is not None:
-                keepalive()
-            mm = self.ctrl.query_tof("tof1")
-            self._dock_stats["approach_tof1_mm"] = mm
-            last_mm = mm
-            if not (valid_rear_range(mm) and mm <= DOCK_STOP_MM):
-                self._dock_stats["tof1_stop_spike_rejected"] = (
-                    self._dock_stats.get("tof1_stop_spike_rejected", 0) + 1
-                )
-                return False, last_mm
-        return True, last_mm
-
     def _verify_dock_transition(self) -> tuple[tuple[int, int] | None, str | None]:
         """Keep the tracks stopped while ToF1 initializes on the shared serial link."""
         result, reason = self._wait_for_dock_sensors()
@@ -3068,44 +2993,6 @@ class VerticalTrialRunner:
         rear_active = False
         tracks_driving = False
         m1_code = m2_code = self.slow_code
-        dock_seating = False
-        dock_seat_trigger_streak = 0
-        dock_seat_clear_streak = 0
-        dock_seat_next_wheel: str | None = None
-        dock_seat_started_s: float | None = None
-        dock_seat_cycles = 0
-        dock_seat_m1_cycles = 0
-        dock_seat_m2_cycles = 0
-
-        def _reset_dock_seat() -> None:
-            nonlocal dock_seating, dock_seat_trigger_streak, dock_seat_clear_streak, dock_seat_next_wheel
-            dock_seating = False
-            dock_seat_trigger_streak = 0
-            dock_seat_clear_streak = 0
-            dock_seat_next_wheel = None
-
-        def _update_dock_seat(mm: int) -> None:
-            nonlocal dock_seating, dock_seat_trigger_streak, dock_seat_clear_streak
-            nonlocal dock_seat_next_wheel, dock_seat_started_s
-            if mm <= DOCK_SEAT_START_MM:
-                dock_seat_trigger_streak += 1
-                dock_seat_clear_streak = 0
-                if not dock_seating and dock_seat_trigger_streak >= DOCK_SEAT_TRIGGER_CONSECUTIVE:
-                    now_seat = self._clock()
-                    dock_seating = True
-                    dock_seat_started_s = now_seat
-                    dock_seat_next_wheel = None
-                    side_state.close_if_active(now_seat, run_t0, status="DOCK_SEATING")
-                    self._dock_stats["dock_seat_triggered"] = True
-                    self._dock_stats["dock_seat_started_tof1_mm"] = mm
-            elif dock_seating and mm > DOCK_SEAT_EXIT_MM:
-                dock_seat_clear_streak += 1
-                if dock_seat_clear_streak >= DOCK_SEAT_CLEAR_CONSECUTIVE:
-                    _reset_dock_seat()
-            else:
-                dock_seat_trigger_streak = 0
-                dock_seat_clear_streak = 0
-
         encoder_misses = 0
         seen_dock_vision = False
         vision_seen_streak = 0
@@ -3114,7 +3001,6 @@ class VerticalTrialRunner:
         tof1_invalid_streak = 0
         tof1_warmup_misses = 0
         tof1_trigger: str | None = None
-        max_extended_counts = original_counts + round(DOCK_TOF_MAX_EXTRA_M * self.counts_per_meter * scale)
         imu_snap_samples: list[float] = []
         last_imu_snap_obs_ts: float | None = None
         last_imu_snap_s: float = -1e9
@@ -3186,49 +3072,11 @@ class VerticalTrialRunner:
                     rear_stamp = self._clock()
                     self._dock_stats["approach_tof1_mm"] = rear_mm
                     if valid_rear_range(rear_mm):
+                        rear_range_seen = True
+                        tof1_invalid_streak = 0
                         if rear_mm <= DOCK_STOP_MM:
-                            keepalive = (
-                                (lambda: self._refresh_tracks_if_driving(m_dir, m1_code, m2_code))
-                                if tracks_driving
-                                else None
-                            )
-                            confirmed, rear_mm = self._confirm_dock_stop_tof1(rear_mm, keepalive=keepalive)
-                            if confirmed:
-                                rear_range_seen = True
-                                tof1_invalid_streak = 0
-                                break
-                            if stop_reason := self._check_stop():
-                                status, reason = "ABORTED", stop_reason
-                                break
-                            if valid_rear_range(rear_mm):
-                                rear_range_seen = True
-                                tof1_invalid_streak = 0
-                                _update_dock_seat(rear_mm)
-                            elif (
-                                tof1_trigger == "vision_lost"
-                                and not rear_range_seen
-                                and rear_mm in RANGE_SENTINELS
-                            ):
-                                self._dock_stats["tof1_out_of_range_count"] = (
-                                    self._dock_stats.get("tof1_out_of_range_count", 0) + 1
-                                )
-                            elif (
-                                tof1_trigger == "vision_lost"
-                                and not rear_range_seen
-                                and rear_mm is None
-                                and tof1_warmup_misses < DOCK_TOF_WARMUP_MISSES
-                            ):
-                                tof1_warmup_misses += 1
-                                self._dock_stats["tof1_warmup_miss_count"] = tof1_warmup_misses
-                            else:
-                                tof1_invalid_streak += 1
-                                self._dock_stats["tof1_transient_miss_count"] = (
-                                    self._dock_stats.get("tof1_transient_miss_count", 0) + 1
-                                )
-                        else:
-                            rear_range_seen = True
-                            tof1_invalid_streak = 0
-                            _update_dock_seat(rear_mm)
+                            stop_cmd_avg = fwd_avg
+                            break
                     elif (
                         tof1_trigger == "vision_lost"
                         and not rear_range_seen
@@ -3265,52 +3113,19 @@ class VerticalTrialRunner:
                                 break
                             if positions is None:
                                 rear_active = False
-                                _reset_dock_seat()
                                 continue
                             pos1, pos2 = positions
                             ready_rear = self._dock_stats.get("approach_tof1_mm")
                             if valid_rear_range(ready_rear):
+                                rear_range_seen = True
                                 if ready_rear <= DOCK_STOP_MM:
-                                    confirmed, ready_rear = self._confirm_dock_stop_tof1(ready_rear)
-                                    if confirmed:
-                                        rear_range_seen = True
-                                        break
-                                    if stop_reason := self._check_stop():
-                                        status, reason = "ABORTED", stop_reason
-                                        break
-                                    if valid_rear_range(ready_rear):
-                                        rear_range_seen = True
-                                        dock_seat_trigger_streak = 1 if ready_rear <= DOCK_SEAT_START_MM else 0
-                                else:
-                                    rear_range_seen = True
-                                    dock_seat_trigger_streak = 1 if ready_rear <= DOCK_SEAT_START_MM else 0
+                                    stop_cmd_avg = fwd_avg
+                                    break
                             continue
 
-                if dock_seating and dock_seat_started_s is not None and (
-                    (self._clock() - dock_seat_started_s) >= DOCK_SEAT_MAX_S
-                    or dock_seat_cycles >= DOCK_SEAT_MAX_CYCLES
-                ):
-                    self._dock_stats["dock_seat_timeout"] = True
-                    stop_cmd_avg = fwd_avg
-                    break
-
             if remaining <= 0:
-                if (returning and rear_active and target_counts < max_extended_counts and (
-                    (valid_rear_range(rear_mm) and rear_mm > DOCK_STOP_MM)
-                    or (dock_seating and rear_mm is None)
-                )):
-                    ext_m = (
-                        max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0)
-                        if valid_rear_range(rear_mm)
-                        else 0.05
-                    )
-                    needed = round(progress + ext_m * self.counts_per_meter * scale)
-                    target_counts = min(max_extended_counts, max(target_counts, needed))
-                    self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
-                    remaining = target_counts - progress
-                else:
-                    stop_cmd_avg = fwd_avg
-                    break
+                stop_cmd_avg = fwd_avg
+                break
 
             if leg.action == "downhill":
                 base_code = MIN_DRIVE_CODE if remaining <= downhill_slow_counts else self.downhill_code
@@ -3486,26 +3301,15 @@ class VerticalTrialRunner:
                         break
                     if positions is None:
                         rear_active = False
-                        _reset_dock_seat()
                         continue
                     pos1, pos2 = positions
                     ready_rear = self._dock_stats.get("approach_tof1_mm")
                     if valid_rear_range(ready_rear):
+                        rear_range_seen = True
                         tof1_invalid_streak = 0
                         if ready_rear <= DOCK_STOP_MM:
-                            confirmed, ready_rear = self._confirm_dock_stop_tof1(ready_rear)
-                            if confirmed:
-                                rear_range_seen = True
-                                break
-                            if stop_reason := self._check_stop():
-                                status, reason = "ABORTED", stop_reason
-                                break
-                            if valid_rear_range(ready_rear):
-                                rear_range_seen = True
-                                dock_seat_trigger_streak = 1 if ready_rear <= DOCK_SEAT_START_MM else 0
-                        else:
-                            rear_range_seen = True
-                            dock_seat_trigger_streak = 1 if ready_rear <= DOCK_SEAT_START_MM else 0
+                            stop_cmd_avg = fwd_avg
+                            break
                     continue
                 else:
                     if not rear_active:
@@ -3523,23 +3327,7 @@ class VerticalTrialRunner:
             if guiding:
                 effective_target_yaw = wrap_deg(dock.yaw_deg + dock_dec.trim_deg)
             yaw_err = wrap_deg(effective_target_yaw - snap.yaw_deg)
-            seat_wheel: str | None = None
-            if dock_seating:
-                m1_code, m2_code, seat_wheel = compute_dock_seat_codes(
-                    dock_seat_next_wheel,
-                    yaw_deg=snap.yaw_deg,
-                    target_yaw_deg=target_yaw_imu,
-                )
-                dock_seat_next_wheel = "m2" if seat_wheel == "m1" else "m1"
-                dock_seat_cycles += 1
-                if seat_wheel == "m1":
-                    dock_seat_m1_cycles += 1
-                else:
-                    dock_seat_m2_cycles += 1
-                self._dock_stats["dock_seat_cycles"] = dock_seat_cycles
-                self._dock_stats["dock_seat_m1_cycles"] = dock_seat_m1_cycles
-                self._dock_stats["dock_seat_m2_cycles"] = dock_seat_m2_cycles
-            elif side_state.active_channel is not None:
+            if side_state.active_channel is not None:
                 max_side_code = max(base_code, MIN_DRIVE_CODE + 1) if downhill else 16
                 m1_code, m2_code = compute_side_tof_steer_codes(
                     side_state.active_channel,
@@ -3633,7 +3421,7 @@ class VerticalTrialRunner:
                 tof_sample["tof4"] = self.ctrl.query_tof("tof4")
             else:
                 tof_sample["tof4"], front = self._sample_front()
-            if self.side_tof_guard and not front and not dock_seating:
+            if self.side_tof_guard and not front:
                 if side_state.active_channel is None:
                     side_channels: tuple[str, ...] = ("tof2",) if cycle % 2 == 0 else ("tof3",)
                 else:
@@ -3842,7 +3630,6 @@ class VerticalTrialRunner:
                 sample_doc["tof1_mono_s"] = rear_stamp
             if dock_dec is not None:
                 sample_doc["dock"] = {**asdict(dock_dec), "steering": "guide" if guiding else "route",
-                                      "seating": dock_seating, "seat_wheel": seat_wheel,
                                       "target_yaw_deg": effective_target_yaw,
                                       "frame_stamp": view.stamp if view is not None else None,
                                       "span": round(view.span, 4) if view is not None else None}
@@ -3865,21 +3652,8 @@ class VerticalTrialRunner:
             jf.write(json.dumps(sample_doc) + "\n")
             cycle += 1
             if sign_dir * fwd_avg >= target_counts - shift_allowance:
-                if (returning and rear_active and target_counts < max_extended_counts and (
-                    (valid_rear_range(rear_mm) and rear_mm > DOCK_STOP_MM)
-                    or (dock_seating and rear_mm is None)
-                )):
-                    ext_m = (
-                        max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0)
-                        if valid_rear_range(rear_mm)
-                        else 0.05
-                    )
-                    needed = round(sign_dir * fwd_avg + ext_m * self.counts_per_meter * scale)
-                    target_counts = min(max_extended_counts, max(target_counts, needed))
-                    self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
-                else:
-                    stop_cmd_avg = fwd_avg
-                    break
+                stop_cmd_avg = fwd_avg
+                break
             self._sleep(0.02)
 
         side_state.close_if_active(self._clock(), run_t0, status="LEG_END")
@@ -4191,24 +3965,22 @@ class MockAiCr02Controller:
             self.refresh_count += 1
 
     def set_tracks(self, m1_dir: int, m1_code: int, m2_dir: int, m2_code: int) -> None:
-        self.enabled = bool(m1_code > 0 or m2_code > 0)
+        self.enabled = True
         self.m1_dir = m1_dir
         self.m1_code = m1_code
         self.m2_dir = m2_dir
         self.m2_code = m2_code
-        if m1_code > 0 and m2_code > 0 and m1_dir != m2_dir:
+        if m1_dir != m2_dir:
             self.imu.step_motion(m1_dir, m1_code, m2_dir, m2_code, 0.1)
         else:
             s1 = 1 if m1_dir == 1 else -1
             s2 = 1 if m2_dir == 1 else -1
-            step1 = round(self.counts_per_step * max(1, m1_code - 10) / 4.0) if m1_code > 0 else 0
-            step2 = round(self.counts_per_step * max(1, m2_code - 10) / 4.0) if m2_code > 0 else 0
+            step1 = round(self.counts_per_step * max(1, m1_code - 10) / 4.0)
+            step2 = round(self.counts_per_step * max(1, m2_code - 10) / 4.0)
             self.pos1 += s1 * step1
             self.pos2 -= s2 * step2
             if m1_code != m2_code:
-                eff1 = m1_code if m1_code > 0 else 12
-                eff2 = m2_code if m2_code > 0 else 12
-                self.imu.step_motion(m1_dir, eff1, m2_dir, eff2, 0.04)
+                self.imu.step_motion(m1_dir, m1_code, m2_dir, m2_code, 0.04)
             else:
                 self.imu.gyro_z_dps = 0.0
 
