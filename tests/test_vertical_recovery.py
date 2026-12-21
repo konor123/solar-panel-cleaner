@@ -247,8 +247,8 @@ def test_shift_accounts_for_measured_coast_without_changing_target(tmp_path):
         row, status, _ = runner._execute_straight_leg(
             4, vr.Leg("shift_lane", -.5, 0, 180), 0., (0., 0.), 0., io.StringIO(),
         )
-        assert status == "OK" and row["target_counts"] == 325000
-        return abs(row["enc_dist_avg_cm"] - 32.5)
+        assert status == "OK" and row["target_counts"] == 390000
+        return abs(row["enc_dist_avg_cm"] - 39.0)
     initial = shift()
     assert shift() < initial
 
