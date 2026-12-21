@@ -1542,7 +1542,7 @@ def test_tof1_warmup_none_and_transient_sunlight_dropouts_do_not_trigger_fallbac
     assert dock["completion_basis"] == "tof1"
 
 
-def test_tof1_120mm_stops_immediately_without_seating_or_extra_reverse(tmp_path):
+def test_tof1_120mm_overrides_extra_reverse_and_stops_immediately_without_seating(tmp_path):
     assert DOCK_STOP_MM == 120
     assert DOCK_RANGE_MAX_MM == 125
 
@@ -1656,3 +1656,32 @@ def test_tof1_120mm_stops_immediately_without_seating_or_extra_reverse(tmp_path)
     assert plant_b.stopped_cleanly is True
     assert runner_b._dock_stats["tof1_confirmed"] is True
     assert runner_b._dock_stats["completion_basis"] == "tof1"
+
+    # (c) ToF1 <= 120 mm strictly supersedes remaining 20% extra reverse past the dock origin.
+    imu_c = MockImuReader()
+    plant_c = ImmediateStopPlant(imu_c, [160, 145, 130, 120])
+    plant_c.returning = True
+    runner_c = VerticalTrialRunner(
+        plant_c, imu_c, horizontal_scale=1.0, dock_source=plant_c, vision_lane_mode="off",
+        out_dir=tmp_path / "c", stop_file=tmp_path / "stop_c",
+        counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+        clock_fn=lambda: plant_c.time, sleep_fn=plant_c.sleep, settle_s=0.05,
+    )
+    runner_c._dock_stats = {
+        "required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0,
+        "rear_tof_enabled": False, "tof1_confirmed": False, "visual_pose_verified": False,
+        "stop_threshold_mm": DOCK_STOP_MM,
+    }
+    runner_c._dock_guide = DockReturnGuide(None, 0.0, 0.35, None)
+    row_c, status_c, reason_c = runner_c._execute_straight_leg(
+        0, Leg("reverse_to_dock", 0.54, 0.0, 180.0, reverse=True), 0.0, (-0.25, 0.0), 0.0, io.StringIO(),
+        dock_source=plant_c,
+    )
+    assert status_c == "OK", reason_c
+    assert plant_c.stopped_cleanly is True
+    assert plant_c.stop_read_cmd_count is not None
+    assert len(plant_c.commands) == plant_c.stop_read_cmd_count
+    assert abs(row_c["enc_dist_avg_cm"]) < 70.0
+    assert runner_c._dock_stats["extra_reverse_m"] == pytest.approx(0.54)
+    assert runner_c._dock_stats["tof1_confirmed"] is True
+    assert runner_c._dock_stats["completion_basis"] == "tof1"

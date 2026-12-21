@@ -248,10 +248,10 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert rows[-2]["action"] == "turn_for_reverse"
     rev_row = rows[-1]
     assert rev_row["action"] == "reverse_to_dock"
-    assert float(rev_row["cmd_dist_cm"]) == 270.0
-    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.0)
+    assert float(rev_row["cmd_dist_cm"]) == pytest.approx(324.0)
+    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.54)
     assert [int(rows[i]["target_counts"]) for i in (0, 2, 4, 6, 24)] == [
-        1_404_000, 16_380_000, 3_510_000, 10_440_000, 18_954_000,
+        1_404_000, 16_380_000, 3_510_000, 10_440_000, 22_744_800,
     ]
     with open(summary["files"]["jsonl"], encoding="utf-8") as stream:
         turns = [s for s in map(json.loads, stream) if s["action"] == "turn_for_reverse"]
@@ -261,7 +261,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert 0.85 <= float(rev_row["x_wheel_ratio"]) <= 1.15
 
 
-def test_return_targets_dock_origin_without_extra_reverse_or_delaying_rear_guard(tmp_path):
+def test_return_adds_20pct_extra_reverse_without_delaying_rear_guard(tmp_path):
     imu = MockImuReader()
     ctrl = MockAiCr02Controller(imu, counts_per_step=300_000)
     runner = VerticalTrialRunner(
@@ -272,10 +272,10 @@ def test_return_targets_dock_origin_without_extra_reverse_or_delaying_rear_guard
     assert summary["status"] == "COMPLETED"
     assert summary["legs"][-2]["target_x_m"] == -2.75
     reverse = summary["legs"][-1]
-    assert reverse["target_x_m"] == pytest.approx(0.0)
-    assert reverse["cmd_dist_cm"] == 275.0
-    assert reverse["target_counts"] == 19_305_000
-    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.0)
+    assert reverse["target_x_m"] == pytest.approx(0.55)
+    assert reverse["cmd_dist_cm"] == pytest.approx(330.0)
+    assert reverse["target_counts"] == 23_166_000
+    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.55)
     assert summary["dock_return"]["rear_tof_enabled"] is False
     assert summary["dock_return"]["tof1_confirmed"] is False
     assert summary["dock_return"]["completion_basis"] == "encoder"

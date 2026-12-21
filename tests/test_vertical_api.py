@@ -54,7 +54,7 @@ def test_build_plan_segments_tracks_vertical_n_route():
     assert segments[-1]["kind"] == "reverse_to_dock"
     assert segments[-1]["reverse"] is True
     assert segments[-1]["a"]["x"] == -3.0
-    assert segments[-1]["b"]["x"] == 0.0
+    assert segments[-1]["b"]["x"] == 0.6
 
 
 def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
