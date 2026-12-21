@@ -591,11 +591,7 @@ def test_controller_hard_guard_periodic_resend_eintr_and_watchdog_refresh(tmp_pa
         from spc_hw_bridge.ai_cr02 import AiCr02StreamParser
 
         ctrl_obj._parser = AiCr02StreamParser(capture_text=True)
-        ctrl_obj._last_m1_dir = None
-        ctrl_obj._last_m1_spd = None
-        ctrl_obj._last_m2_dir = None
-        ctrl_obj._last_m2_spd = None
-        ctrl_obj._tracks_refresh_count = 0
+        ctrl_obj._reset_tracks()
         return ctrl_obj
 
     # 1. Hard guard clamps codes < 13 to 13, and every 10th call forces dir/spd resend
