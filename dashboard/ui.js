@@ -136,8 +136,6 @@ function render(){
  const d=live
  txt('conn',auth?'접속 키 필요':live.online?'● 연결됨 · '+(live.via==='USB'?'USB':'Wi-Fi'):'○ 연결 끊김')
  $('pair').hidden=!live.local||!live.lan
- $('vendor').hidden=!live.online||live.via==='USB'
- if(!$('vendor').hidden)$('vendor').href='http://'+live.via+':8090/v63r3/flat-5m5-return-precision.html'
  txt('dest',live.online?'SC-01　·　'+live.via+':8091　/　'+(live.lan||'로컬 전용'):'SC-01')
  const alert=auth?'관제 PC에서 모바일 연결을 누른 뒤 QR을 스캔하세요.':!live.online?'실시간 통신 끊김 · 네트워크와 로봇 전원을 확인하세요.':[live.active?'실제 작업 진행 중 · '+(phases[live.kind]||live.state):'',warnings().length?'진단 경고 · 상세 내용 확인 필요':'',!live.encoder?'엔코더 준비 미확인':'',live.error].filter(Boolean).join('　/　')||'실시간 상태 수신 중'
  txt('alert',alert);$('alert').className=(live.ready&&!warnings().length)?'good':''
