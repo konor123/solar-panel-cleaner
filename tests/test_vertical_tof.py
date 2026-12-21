@@ -128,16 +128,23 @@ def test_departure_requires_consecutive_finite_edges(tmp_path, first, last, bloc
         assert "tof_warning" in summary["preflight"]
 
 
-@pytest.mark.parametrize("first,last,edge", [(None, 400, None), (65535, 90, None), (400, 0, None),
-                                              (400, 90, None), (400, 401, "TOF_EDGE:TOF4=401")])
-def test_front_confirmation_refreshes_tracks(tmp_path, first, last, edge):
+@pytest.mark.parametrize("first,last,edge,refreshed,stopped", [
+    (None, 400, None, 1, False),
+    (65535, 90, None, 1, False),
+    (400, 0, None, 0, True),
+    (400, 90, None, 0, True),
+    (400, 401, "TOF_EDGE:TOF4=401", 0, True),
+])
+def test_front_confirmation_refreshes_tracks(tmp_path, first, last, edge, refreshed, stopped):
     ctrl = MockAiCr02Controller(MockImuReader())
     samples = iter((first, last))
     ctrl.query_tof = lambda channel: next(samples)
     ctrl.set_tracks(1, 13, 1, 13)
     runner = VerticalTrialRunner(ctrl, ctrl.imu, out_dir=tmp_path, stop_file=tmp_path/"stop")
     assert runner._sample_front() == (last, edge)
-    assert ctrl.refresh_count == 1
+    assert ctrl.refresh_count == refreshed
+    assert ctrl.enabled is True
+    assert (ctrl.m1_code == 0 and ctrl.m2_code == 0) is stopped
 
 
 def test_clear_text_discards_partial_ascii_preserving_binary():

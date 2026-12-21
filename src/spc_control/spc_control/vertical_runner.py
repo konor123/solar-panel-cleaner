@@ -138,7 +138,7 @@ _FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
-DEFAULT_DOWNHILL_SCALE = 0.50
+DEFAULT_DOWNHILL_SCALE = 0.40
 DEFAULT_HORIZONTAL_SCALE = 0.70
 DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
@@ -148,7 +148,14 @@ DOCK_YAW_LEAD_S = 0.25
 DOCK_YAW_LEAD_CAP_DEG = 2.5
 DOCK_GUIDE_DEADBAND_DEG = 0.50
 DOCK_ROUTE_DEADBAND_DEG = 0.50
-RETREAT_MAX_M = 0.06
+RETREAT_MAX_M = 0.30
+RETREAT_NON_CLEANING_MAX_M = 0.08
+RETREAT_CLEAR_MARGIN_M = 0.08
+RETREAT_TIMEOUT_S = 10.0
+RETREAT_HEADING_MAX_DEG = 8.0
+RETREAT_ESCALATE_S = 0.8
+RETREAT_ESCALATE_MAX_S = 0.6
+RETREAT_STALL_S = 2.0
 RETREAT_PULSE_S = 0.12
 RETREAT_REAR_MIN_MM = 250
 RETREAT_MAX_PULSES = 3
@@ -217,14 +224,8 @@ def compute_leg_target_counts(
 
 
 def downhill_trim_counts(m1: int, m2: int, target: int, counts_per_meter: float) -> int:
-    """Limit the contribution of the faster track at the nominal downhill stop."""
-    slow, fast = sorted((m1, m2))
-    if slow <= 0 or fast > 2 * slow:
-        return 0
-    # Tolerate a 10% lag on the slower track. A steering correction can
-    # otherwise bring the mean to target well before both tracks get there.
-    shortfall = round(0.90 * target) - slow
-    return max(0, min(shortfall, target // 10, round(0.08 * counts_per_meter)))
+    """Never extend downhill travel past the nominal encoder target."""
+    return 0
 
 
 def compute_straight_codes(
@@ -257,10 +258,10 @@ def compute_straight_codes(
 def downhill_balance(
     codes: tuple[int, int], right: int, left: int, yaw_error: float, counts_per_meter: float,
 ) -> tuple[int, int]:
-    """Remove excess drive on the leading wheel unless heading needs a large correction."""
+    """Remove excess drive on the leading wheel regardless of heading error."""
     lead = right - left
     tolerance = max(.025 * counts_per_meter, .10 * (right + left) / 2)
-    if min(right, left) <= 0 or abs(lead) <= tolerance or abs(yaw_error) >= 3.:
+    if min(right, left) <= 0 or abs(lead) <= tolerance:
         return codes
     if lead * (codes[0] - codes[1]) > 0:
         return (min(codes),) * 2
@@ -1808,7 +1809,7 @@ class VerticalTrialRunner:
         return summary
 
     def _sample_front(self) -> tuple[int | None, str | None]:
-        """Confirm an edge with two adjacent finite readings, refreshing the track watchdog."""
+        """Confirm a front edge while halting forward motion on the first valid exceedance."""
         counts = {}
         for attempt in range(2):
             mm = self.ctrl.query_tof("tof4")
@@ -1817,12 +1818,40 @@ class VerticalTrialRunner:
             )
             if attempt or (valid_rear_range(mm) and mm <= self.tof_edge_mm) or self._check_stop():
                 break
-            if hasattr(self.ctrl, "refresh_tracks"):
+            if valid_rear_range(mm) and mm > self.tof_edge_mm:
+                self._send_stop(disable=False, stop_roller=False)
+            elif hasattr(self.ctrl, "refresh_tracks"):
                 self.ctrl.refresh_tracks()
         if not valid_rear_range(mm):
             self._tof_invalid_count += 1
         self._tof_counts["tof4"] = counts["tof4"]
         return mm, edge
+
+    def _recovery_positions(
+        self, fallback: tuple[int, int] | None = None,
+    ) -> tuple[int, int] | None:
+        self._stopped_fault = None
+        pos1 = fallback[0] if fallback is not None else None
+        pos2 = fallback[1] if fallback is not None else None
+        for _ in range(2):
+            if self._check_stop() or self._check_hard_stop():
+                break
+            pair = (self.ctrl.query_driver(CMD_DRIVER_BUS4), self.ctrl.query_driver(CMD_DRIVER_BUS5))
+            self._stopped_fault = self._driver_fault(*pair)
+            if self._stopped_fault:
+                return None
+            if any(d.voltage_v is not None and d.voltage_v < 18 for d in pair):
+                self._stopped_fault = "RETREAT_LOW_VOLTAGE"
+                return None
+            if pair[0].pos is not None:
+                pos1 = pair[0].pos
+            if pair[1].pos is not None:
+                pos2 = pair[1].pos
+            if pair[0].pos is not None and pair[1].pos is not None:
+                return pos1, pos2
+        if pos1 is not None and pos2 is not None:
+            return pos1, pos2
+        return None
 
     def _stopped_positions(self) -> tuple[int, int] | None:
         self._stopped_fault = None
@@ -1841,40 +1870,49 @@ class VerticalTrialRunner:
     def _front_recovery(
         self, idx: int, leg: Leg, first_mm: int, run_t0: float, jf: Any,
         *, start_positions: tuple[int, int] | None = None,
-    ) -> tuple[tuple[int, int] | None, str | None]:
-        """Hold stationary for confirmation, then retreat in individually guarded pulses."""
-        self._send_stop(disable=True, stop_roller=False)
+        last_positions: tuple[int, int] | None = None,
+    ) -> tuple[tuple[int, int] | None, str | None, bool]:
+        """Halt without disabling tracks, pause roller, and actively reverse off the edge."""
+        self._send_stop(disable=False, stop_roller=True)
         edge = f"TOF_EDGE:TOF4={first_mm}"
+        cleaning_straight = not leg.reverse and leg.action in ("uphill", "downhill")
         repeated = any(r["leg_idx"] == idx for r in self._recoveries)
         event: dict[str, Any] = {
-            "leg_idx": idx, "action": leg.action, "first_mm": first_mm, "pulses": 0,
+            "leg_idx": idx, "action": leg.action, "first_mm": first_mm, "pulses": 0, "cycles": 0,
             "start_s": round(self._clock() - run_t0, 3), "status": "BLOCKED",
         }
         self._recoveries.append(event)
         start = self._clock()
-        deadline = start + self.tof_edge_hold_s + 10.
-        self._sleep(self._settle_s)
-        origin = self._stopped_positions()
+        deadline = start + RETREAT_TIMEOUT_S
+        if stop := (self._check_stop() or self._check_hard_stop()):
+            return None, f"RETREAT_STOP:{stop}", False
+        if repeated:
+            return None, "RETREAT_REPEATED_EDGE", False
+
+        origin = self._recovery_positions(fallback=last_positions)
         if origin is None:
-            return None, self._stopped_fault or "RETREAT_DRIVE_UNVERIFIED"
-        yaw0 = self.imu.snapshot().yaw_deg
-        max_counts = round(RETREAT_MAX_M * self.counts_per_meter)
+            return None, self._stopped_fault or "RETREAT_DRIVE_UNVERIFIED", False
+
+        cap_m = RETREAT_MAX_M if cleaning_straight else RETREAT_NON_CLEANING_MAX_M
+        max_counts = round(cap_m * self.counts_per_meter)
         if start_positions is not None:
-            forward = min(origin[0] - start_positions[0], start_positions[1] - origin[1])
+            ref = origin
+            if last_positions is not None and leg.action == "downhill":
+                last_fwd = min(last_positions[0] - start_positions[0], start_positions[1] - last_positions[1])
+                if last_fwd > 0:
+                    ref = last_positions
+            forward = min(ref[0] - start_positions[0], start_positions[1] - ref[1])
             max_counts = min(max_counts, max(0, forward))
         event["max_reverse_counts"] = max_counts
+        if max_counts <= 0:
+            return None, edge, False
+
+        yaw0 = self.imu.snapshot().yaw_deg
 
         def warn(reason: str) -> None:
             warnings = event.setdefault("warnings", [])
             if reason not in warnings:
                 warnings.append(reason)
-
-        def rear_clearance() -> int | None:
-            rear = self.ctrl.query_tof("tof1", timeout_s=.4)
-            event["rear_mm"] = rear
-            if not valid_rear_range(rear):
-                warn("RETREAT_REAR_OPEN" if rear in RANGE_SENTINELS else "RETREAT_REAR_UNVERIFIED")
-            return rear
 
         def blocked() -> str | None:
             stop = self._check_stop() or self._check_hard_stop()
@@ -1883,11 +1921,11 @@ class VerticalTrialRunner:
                 return "RETREAT_STOP:" + stop
             if self._clock() >= deadline:
                 return "RETREAT_TIMEOUT"
-            if not math.isfinite(yaw) or not math.isfinite(yaw0) or abs(wrap_deg(yaw - yaw0)) > 5.:
+            if not math.isfinite(yaw) or not math.isfinite(yaw0) or abs(wrap_deg(yaw - yaw0)) > RETREAT_HEADING_MAX_DEG:
                 return "RETREAT_HEADING"
             return None
 
-        def surface() -> int | None:
+        def surface(*, reverse_code: int | None = None) -> int | None:
             if self.side_tof_guard:
                 for channel in ("tof2", "tof3"):
                     side = self.ctrl.query_tof(channel)
@@ -1895,122 +1933,152 @@ class VerticalTrialRunner:
                         return None
             front = self.ctrl.query_tof("tof4")
             if not valid_rear_range(front) and not blocked():
+                if reverse_code is not None:
+                    self.ctrl.set_tracks(0, reverse_code, 0, reverse_code)
                 front = self.ctrl.query_tof("tof4")
             return front
 
-        def retreat() -> tuple[tuple[int, int] | None, str | None]:
-            if repeated:
-                return None, "RETREAT_REPEATED_EDGE"
-            positions = origin
-            prior = (0, 0)
-            high_count = 1
-            high_since = start
-            for _ in range(128):
-                if why := blocked():
-                    return None, why
-                front = surface()
-                if not valid_rear_range(front):
-                    return None, "RETREAT_SURFACE_UNVERIFIED"
-                if front <= self.tof_edge_mm:
-                    self._sleep(.1)
-                    confirm = surface()
-                    if not valid_rear_range(confirm) or confirm > self.tof_edge_mm:
-                        return None, "RETREAT_UNSTABLE_SURFACE"
-                    event["clear_mm"] = [front, confirm]
-                    return positions, None
-                high_count += 1
-                if high_count < 3 or self._clock() - high_since < self.tof_edge_hold_s:
-                    self._sleep(.1)
-                    continue
-                # Do not start a further pulse if the observed mean step would exceed the budget.
-                next_step = max(prior) / max(1, event["pulses"])
-                if not max_counts or event["pulses"] >= RETREAT_MAX_PULSES or max(prior) + next_step > max_counts:
-                    return None, edge
+        positions = origin
+        rear: int | None = None
+        failure: str | None = "RETREAT_TIMEOUT"
+        margin_counts = round(RETREAT_CLEAR_MARGIN_M * self.counts_per_meter)
+        clear_count = 0
+        clear_origin: tuple[int, int] | None = None
+        first_clear_mm: int | None = None
+        reverse_code = MIN_DRIVE_CODE
+        reverse_start_s = self._clock()
+        escalated_at: float | None = None
+        max_rev = (0, 0)
+        cycle = 0
+
+        try:
+            if cleaning_straight:
+                event["rear_check"] = "skipped_traversed_path"
+            else:
                 if not self._rear_tof_requested:
                     self._rear_tof_requested = True
                     if not self.ctrl.enable_tofs(mode=0, channels=("tof1",)):
                         warn("RETREAT_REAR_START_FAILED")
                 if why := blocked():
-                    return None, why
-                rear = rear_clearance()
+                    return None, why, False
+                rear = self.ctrl.query_tof("tof1", timeout_s=0.35)
+                event["rear_mm"] = rear
                 if valid_rear_range(rear) and rear <= RETREAT_REAR_MIN_MM:
-                    return None, "RETREAT_REAR_OBSTACLE"
-                if why := blocked():
-                    return None, why
-                if self._stopped_positions() != positions:
-                    return None, self._stopped_fault or "RETREAT_DRIVE_UNVERIFIED"
-                front = surface()
-                if not valid_rear_range(front):
-                    return None, "RETREAT_SURFACE_UNVERIFIED"
-                if front <= self.tof_edge_mm:
-                    high_count = 0
-                    high_since = self._clock()
-                    continue
-                rear = rear_clearance()
-                if valid_rear_range(rear) and rear <= RETREAT_REAR_MIN_MM:
-                    return None, "RETREAT_REAR_OBSTACLE"
-                if why := blocked():
-                    return None, why
-                try:
-                    self._release_brake()
-                    if why := blocked():
-                        return None, why
-                    self.ctrl.set_tracks(0, MIN_DRIVE_CODE, 0, MIN_DRIVE_CODE)
-                    event["pulses"] += 1
-                    for _ in range(6):
-                        self._sleep(RETREAT_PULSE_S / 6)
-                        if why := blocked():
-                            return None, why
-                finally:
-                    self._send_stop(disable=True, stop_roller=False)
-                self._sleep(self._settle_s)
-                positions = self._stopped_positions()
-                if positions is None:
-                    return None, self._stopped_fault or "RETREAT_DRIVE_UNVERIFIED"
-                moved = (origin[0] - positions[0], positions[1] - origin[1])
-                event["reverse_counts"] = list(moved)
-                jf.write(json.dumps({"t_s": round(self._clock() - run_t0, 3), "leg_idx": idx,
-                                     "action": "front_retreat", "yaw_deg": self.imu.snapshot().yaw_deg,
-                                     "cmd": [0, MIN_DRIVE_CODE, 0, MIN_DRIVE_CODE],
-                                     "roller_level_cmd": CLEANING_ROLLER_LEVEL if self._roller_active else 0,
-                                     "tof_mm": {"tof1": rear, "tof4": front}, "reverse_counts": moved}) + "\n")
-                steps = [a - b for a, b in zip(moved, prior)]
-                if min(steps) <= 0 or max(steps) > 2 * min(steps) or max(moved) > max_counts:
-                    return None, "RETREAT_ENCODER_LIMIT"
-                prior = moved
-            return None, "RETREAT_TIMEOUT"
+                    return None, "RETREAT_REAR_OBSTACLE", False
+                if not valid_rear_range(rear):
+                    warn("RETREAT_REAR_OPEN" if rear in RANGE_SENTINELS else "RETREAT_REAR_UNVERIFIED")
 
-        try:
-            positions, failure = retreat()
+            reverse_start_s = self._clock()
+            for _ in range(256):
+                if why := blocked():
+                    failure = why
+                    break
+                now = self._clock()
+                if leg.action == "downhill" and not leg.reverse:
+                    if escalated_at is None and now - reverse_start_s >= RETREAT_ESCALATE_S and max(max_rev) <= 0:
+                        reverse_code = MIN_DRIVE_CODE + 1
+                        escalated_at = now
+                        event["escalated_code"] = reverse_code
+                    elif escalated_at is not None and reverse_code > MIN_DRIVE_CODE:
+                        moved_now = (origin[0] - positions[0], positions[1] - origin[1])
+                        if min(moved_now) > 0 or now - escalated_at >= RETREAT_ESCALATE_MAX_S:
+                            reverse_code = MIN_DRIVE_CODE
+
+                self.ctrl.set_tracks(0, reverse_code, 0, reverse_code)
+                if event["pulses"] == 0:
+                    event["pulses"] = 1
+                event["cycles"] += 1
+                self._sleep(0.08)
+                if why := blocked():
+                    failure = why
+                    break
+
+                d1, d2 = self._poll_both_drivers(
+                    0, reverse_code, reverse_code, cycle, refresh=True, keepalive_only=True
+                )
+                if fault := self._driver_fault(d1, d2):
+                    failure = fault
+                    break
+                if any(d.voltage_v is not None and d.voltage_v < 18 for d in (d1, d2)):
+                    failure = "RETREAT_LOW_VOLTAGE"
+                    break
+                positions = (
+                    d1.pos if d1.pos is not None else positions[0],
+                    d2.pos if d2.pos is not None else positions[1],
+                )
+                moved = (origin[0] - positions[0], positions[1] - origin[1])
+                max_rev = (max(max_rev[0], moved[0]), max(max_rev[1], moved[1]))
+                event["reverse_counts"] = [moved[0], moved[1]]
+
+                front = surface(reverse_code=reverse_code)
+                tof_doc: dict[str, int | None] = {"tof4": front}
+                if rear is not None or not cleaning_straight:
+                    tof_doc["tof1"] = rear
+                jf.write(json.dumps({
+                    "t_s": round(self._clock() - run_t0, 3), "leg_idx": idx,
+                    "action": "front_retreat", "yaw_deg": self.imu.snapshot().yaw_deg,
+                    "cmd": [0, reverse_code, 0, reverse_code],
+                    "roller_level_cmd": 0,
+                    "tof_mm": tof_doc, "reverse_counts": list(moved),
+                }) + "\n")
+
+                if valid_rear_range(front) and front <= self.tof_edge_mm:
+                    clear_count += 1
+                    if clear_count == 1:
+                        first_clear_mm = front
+                    if clear_count == 2 and clear_origin is None:
+                        clear_origin = positions
+                        event["clear_mm"] = [first_clear_mm, front]
+                else:
+                    clear_count = 0
+                    clear_origin = None
+                    first_clear_mm = None
+
+                if clear_count >= 2 and clear_origin is not None:
+                    extra = 0.5 * ((clear_origin[0] - positions[0]) + (positions[1] - clear_origin[1]))
+                    budget_left = max_counts - max(moved[0], moved[1])
+                    if extra >= margin_counts or budget_left <= 0:
+                        failure = None
+                        break
+                if max(moved[0], moved[1]) >= max_counts:
+                    failure = None if clear_count >= 1 else edge
+                    break
+                if self._clock() - reverse_start_s >= RETREAT_STALL_S and max(max_rev) <= 0:
+                    failure = "RETREAT_STALLED"
+                    break
+                cycle += 1
         finally:
-            if self._rear_tof_requested:
-                self._rear_tof_requested = not self.ctrl.stop_rear_tof()
+            try:
+                self._send_stop(disable=False, stop_roller=False)
+            finally:
+                if self._rear_tof_requested:
+                    self._rear_tof_requested = not self.ctrl.stop_rear_tof()
+
         if self._rear_tof_requested:
             warn("RETREAT_REAR_STOP_FAILED")
+        if failure:
+            return None, failure, False
         if why := blocked():
-            return None, why
-        early = (not leg.reverse and leg.action in ("uphill", "downhill")
-                 and failure in (edge, "RETREAT_REPEATED_EDGE", "RETREAT_REAR_OBSTACLE"))
-        if early:
-            event["reason"] = failure
-        elif failure:
-            return None, failure
-        else:
-            if self._stopped_positions() != positions:
-                return None, self._stopped_fault or "RETREAT_DRIVE_UNVERIFIED"
-            front = surface()
-            if not valid_rear_range(front) or front > self.tof_edge_mm:
-                return None, "RETREAT_UNSTABLE_SURFACE"
+            return None, why, False
+
+        self._sleep(min(self._settle_s, 0.25))
+        settled = self._recovery_positions(fallback=positions)
+        if settled is None:
+            return None, self._stopped_fault or "RETREAT_DRIVE_UNVERIFIED", False
+        positions = settled
+        front = surface()
+        if not valid_rear_range(front) or front > self.tof_edge_mm:
+            return None, "RETREAT_UNSTABLE_SURFACE", False
         if why := blocked():
-            return None, why
+            return None, why, False
+
         self._tof_counts.pop("tof4", None)
         self._tof_since.pop("tof4", None)
-        self._release_brake()
-        if why := blocked():
-            self._send_stop(disable=True)
-            return None, why
-        event.update(status="EARLY_FINISH" if early else "RESUMED", end_s=round(self._clock() - run_t0, 3))
-        return positions, None
+        if cleaning_straight:
+            event.update(status="EARLY_FINISH", end_s=round(self._clock() - run_t0, 3))
+            return positions, None, True
+        event.update(status="RESUMED", end_s=round(self._clock() - run_t0, 3))
+        return positions, None, False
 
     def _execute_turn_leg(
         self,
@@ -2108,7 +2176,7 @@ class VerticalTrialRunner:
                 status, reason = "ABORTED", stop_reason
                 break
             if front and not any(self._tof_counts.get(ch) for ch in ("tof2", "tof3")):
-                positions, front = self._front_recovery(idx, leg, tof_sample["tof4"], run_t0, jf)
+                positions, front, _ = self._front_recovery(idx, leg, tof_sample["tof4"], run_t0, jf)
                 if positions is not None:
                     stall_since = None
                     cycle = 0
@@ -2470,10 +2538,7 @@ class VerticalTrialRunner:
                         continue
 
             if leg.action == "downhill":
-                if remaining <= downhill_slow_counts:
-                    base_code = max(MIN_DRIVE_CODE, min(self.downhill_code, self.slow_code) - 1)
-                else:
-                    base_code = min(self.downhill_code, self.slow_code) if short_leg else self.downhill_code
+                base_code = MIN_DRIVE_CODE
             else:
                 base_code = (
                     self.slow_code if (short_leg or remaining <= slow_counts) else self.cruise_code
@@ -2616,10 +2681,13 @@ class VerticalTrialRunner:
                 m1_code, m2_code = compute_straight_codes(
                     yaw_err, base_code, reverse=leg.reverse, deadband_deg=deadband
                 )
-            if downhill and paired_advance:
-                m1_code, m2_code = downhill_balance(
-                    (m1_code, m2_code), fwd_m1, fwd_m2, yaw_err, self.counts_per_meter,
-                )
+            if downhill:
+                if paired_advance:
+                    m1_code, m2_code = downhill_balance(
+                        (m1_code, m2_code), fwd_m1, fwd_m2, yaw_err, self.counts_per_meter,
+                    )
+                m1_code = min(m1_code, MIN_DRIVE_CODE)
+                m2_code = min(m2_code, MIN_DRIVE_CODE)
             stop_reason = self._check_stop()
             if stop_reason:
                 status, reason = "ABORTED", stop_reason
@@ -2680,34 +2748,28 @@ class VerticalTrialRunner:
                 now_s=self._clock(),
                 hold_s=self.tof_edge_hold_s,
             )
-            tof_pending = downhill and (
-                not valid_rear_range(tof_sample.get("tof4")) or any(self._tof_counts.get(ch) for ch in active_tof)
-            )
             if stop_reason := self._check_stop():
                 status, reason = "ABORTED", stop_reason
                 break
             if (front and not leg.reverse
-                    and target_counts <= nominal_counts
-                    and (leg.action != "exit_dock" or min(fwd_m1, fwd_m2) > RETREAT_MAX_M * self.counts_per_meter)
+                    and (leg.action != "exit_dock" or min(fwd_m1, fwd_m2) > RETREAT_NON_CLEANING_MAX_M * self.counts_per_meter)
                     and not any(self._tof_counts.get(ch) for ch in ("tof2", "tof3"))):
                 tracks_driving = False
-                positions, front = self._front_recovery(
-                    idx, leg, tof_sample["tof4"], run_t0, jf, start_positions=(pos1_0, pos2_0),
+                positions, front, early_finish = self._front_recovery(
+                    idx, leg, tof_sample["tof4"], run_t0, jf,
+                    start_positions=(pos1_0, pos2_0), last_positions=(pos1, pos2),
                 )
-                if positions is None and front is None:
-                    stop_cmd_avg = fwd_avg
-                    break
                 if positions is not None:
                     pos1, pos2 = positions
+                    if early_finish:
+                        _, _, stop_cmd_avg = _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)
+                        break
                     x_origin = (pos1 - pos1_0, pos2_0 - pos2)
                     paired_advance = False
                     travel = None
                     if self._active_vision_ctrl is not None:
                         self._active_vision_ctrl.reset_leg(leg.action, reverse=False)
                     continue
-            if target_counts > nominal_counts and tof_pending:
-                stop_cmd_avg = fwd_avg
-                break
             edge = front or edge
             if edge:
                 status, reason = "ABORTED", edge
@@ -2717,7 +2779,7 @@ class VerticalTrialRunner:
                     "tof_mm": tof_sample, "abort_reason": edge,
                 }
                 if downhill:
-                    fault_sample["downhill_trim_counts"] = target_counts - nominal_counts
+                    fault_sample["downhill_trim_counts"] = 0
                 break
 
             if stop_reason := self._check_stop():
@@ -2797,16 +2859,6 @@ class VerticalTrialRunner:
                     all(d.ack and d.pos is not None and d.fault == 0 for d in (last_drv1, last_drv2))
                     and fwd_m1 > prev_m1 and fwd_m2 > prev_m2
                 )
-                if target_counts > nominal_counts and not paired_advance:
-                    stop_cmd_avg = fwd_avg
-                    break
-                if (target_counts == nominal_counts and fwd_avg >= nominal_counts and not tof_pending
-                        and paired_advance and min(fwd_m1, fwd_m2) > 0
-                        and max(fwd_m1, fwd_m2) <= 2 * min(fwd_m1, fwd_m2)):
-                    # Freeze the adjusted target once, even if the tracks diverge further.
-                    target_counts += downhill_trim_counts(fwd_m1, fwd_m2, nominal_counts, self.counts_per_meter)
-                    if nominal_counts < original_counts:
-                        target_counts = min(target_counts, original_counts)
             sample_doc: dict[str, Any] = {
                 "t_s": round(self._clock() - run_t0, 3),
                 "leg_idx": idx,
@@ -2835,7 +2887,7 @@ class VerticalTrialRunner:
             if returning:
                 sample_doc["tof1_active"] = rear_active
             if downhill:
-                sample_doc["downhill_trim_counts"] = target_counts - nominal_counts
+                sample_doc["downhill_trim_counts"] = 0
             if rear_active:
                 sample_doc["tof_mm"]["tof1"] = rear_mm
                 sample_doc["tof1_mono_s"] = rear_stamp

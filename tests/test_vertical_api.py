@@ -168,7 +168,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
             assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-            assert st["vertical_config"]["downhill_scale"] == 0.50
+            assert st["vertical_config"]["downhill_scale"] == 0.40
             assert st["vertical_config"]["horizontal_scale"] == 0.70
             assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
@@ -195,7 +195,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         vp = plan["vertical_params"]
         assert vp["dock_exit_m"] == 0.35
         assert vp["uphill_scale"] == 0.9
-        assert vp["downhill_scale"] == 0.50
+        assert vp["downhill_scale"] == 0.40
         assert vp["horizontal_scale"] == 0.70
         assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
@@ -217,11 +217,11 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             port,
             "POST",
             "/api/v1/multisensor/area-coverage-v63r2/coverage-plan",
-            {"length_m": 2.0, "width_m": 3.0, "downhill_scale": 0.4, "reverse_arc_turn": False},
+            {"length_m": 2.0, "width_m": 3.0, "downhill_scale": 0.45, "reverse_arc_turn": False},
         )
         assert code == 200
         override = override_res["plan"]["vertical_params"]
-        assert override["downhill_scale"] == 0.4
+        assert override["downhill_scale"] == 0.45
         assert override["horizontal_scale"] == 0.70
         assert override["reverse_arc_turn"] is False
 
@@ -281,7 +281,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200
         assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-        assert live_st["vertical_config"]["downhill_scale"] == 0.50
+        assert live_st["vertical_config"]["downhill_scale"] == 0.40
         assert live_st["vertical_config"]["horizontal_scale"] == 0.70
         assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"

@@ -19,12 +19,12 @@ from spc_control.vertical_route import Leg
 ])
 def test_downhill_trim_at_nominal_stop(right, left, extra):
     for a, b in [(right, left), (left, right)]:
-        assert vr.downhill_trim_counts(a, b, 7_200_000, 9_000_000) == extra
+        assert vr.downhill_trim_counts(a, b, 7_200_000, 9_000_000) == 0
 
 
 def test_trim_is_limited_by_both_distance_and_fraction():
-    assert vr.downhill_trim_counts(250, 150, 200, 1000) == 20
-    assert vr.downhill_trim_counts(2500, 1500, 2000, 1000) == 80
+    assert vr.downhill_trim_counts(250, 150, 200, 1000) == 0
+    assert vr.downhill_trim_counts(2500, 1500, 2000, 1000) == 0
 
 
 class DownhillReplay(vr.MockAiCr02Controller):
@@ -64,9 +64,9 @@ def test_downhill_freezes_trim_and_logs_actual_stop_target(tmp_path):
         tmp_path, (930, 670, 95, True), (980, 680, 96, True), (990, 710, 94, True),
     )
     assert status == "OK"
-    assert [s["downhill_trim_counts"] for s in samples] == [0, 0, 50, 50, 50]
-    assert row["target_counts"] == samples[-1]["target_counts"] == 850
-    assert row["enc_dist_avg_cm"] == 85.0
+    assert [s["downhill_trim_counts"] for s in samples] == [0, 0, 0]
+    assert row["target_counts"] == samples[-1]["target_counts"] == 800
+    assert row["enc_dist_avg_cm"] == 80.0
 
 
 @pytest.mark.parametrize("mm,ack", [(176, True), (None, True), (65535, True), (90, False)])
@@ -95,7 +95,24 @@ def test_trim_finishes_on_unverified_feedback(tmp_path, feedback):
 ])
 def test_downhill_limits_acceleration_of_leading_track(pair, encoders, expected):
     assert vr.downhill_balance(pair, *encoders, 1.8, 1000) == expected
-    assert vr.downhill_balance(pair, *encoders, -4., 1000) == pair
+    assert vr.downhill_balance(pair, *encoders, -4., 1000) == expected
+
+
+def test_downhill_caps_both_tracks_at_min_drive_code_under_large_yaw_error(tmp_path):
+    ctrl = DownhillReplay([(600, 400, 90, True), (900, 750, 90, True)])
+    ctrl.imu.yaw_deg = 84.0
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, counts_per_meter=1000, downhill_scale=0.40, downhill_code=14,
+        stop_file=tmp_path / "stop", out_dir=tmp_path, sleep_fn=lambda dt: None, clock_fn=lambda: 0.,
+    )
+    log = io.StringIO()
+    _, status, reason = runner._execute_straight_leg(
+        6, Leg("downhill", -0.85, 0, -90), 90., (-0.85, 2.), 0., log,
+    )
+    assert status == "OK" and reason is None
+    samples = [json.loads(line) for line in log.getvalue().splitlines()]
+    assert samples
+    assert all(max(s["cmd"][1], s["cmd"][3]) <= vr.MIN_DRIVE_CODE for s in samples)
 
 
 def test_downhill_mean_cannot_hide_excessive_skew(tmp_path):

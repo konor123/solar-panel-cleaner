@@ -160,7 +160,7 @@ def test_cleaning_interruption_stops_roller_before_any_other_motion(tmp_path, fa
             before = self.roller_level
             super().send_stop(disable, stop_roller=stop_roller)
             if before and not self.roller_level:
-                assert before == 10 and disable and stop_roller is not False
+                assert before == 10 and (disable or stop_roller is True)
                 stopped.append(True)
 
     stopped = []
@@ -172,11 +172,41 @@ def test_cleaning_interruption_stops_roller_before_any_other_motion(tmp_path, fa
             runner.run()
     else:
         result = runner.run()
+        assert result["status"] == "ABORTED"
+        assert stopped
         if failure == "edge":
-            assert result["front_recoveries"][0]["status"] == "EARLY_FINISH"
-            assert result["status"] == "COMPLETED"
+            assert result["front_recoveries"][0]["status"] == "BLOCKED"
+            assert result["abort_reason"] == "TOF_EDGE:TOF4=500"
         else:
-            assert result["status"] == "ABORTED"
             assert result["abort_reason"].startswith("STOP_FILE")
     assert ctrl.started and stopped == [True]
+    assert ctrl.roller_level == 0 and ctrl.stopped_cleanly
+
+
+def test_resolved_cleaning_edge_pauses_roller_then_restarts_next_lane(tmp_path):
+    class ClearOnReverse(vr.MockAiCr02Controller):
+        starts = 0
+
+        def start_roller(self):
+            self.starts += 1
+            super().start_roller()
+
+        def set_tracks(self, d1, c1, d2, c2):
+            if d1 == d2 == 1 and self.pos1 >= 80_000:
+                self.tof_values["tof4"] = 500
+            elif d1 == d2 == 0:
+                assert self.roller_level == 0
+                self.tof_values["tof4"] = 95
+            super().set_tracks(d1, c1, d2, c2)
+
+    ctrl = ClearOnReverse(vr.MockImuReader(), counts_per_step=40_000)
+    runner = make_runner(tmp_path, ctrl)
+    runner._build_route = lambda: [
+        vr.Leg("uphill", 0., 2., 180),
+        vr.Leg("downhill", 0., 0., 0),
+    ]
+    result = runner.run()
+    assert result["status"] == "COMPLETED"
+    assert result["front_recoveries"][0]["status"] == "EARLY_FINISH"
+    assert ctrl.starts == 2
     assert ctrl.roller_level == 0 and ctrl.stopped_cleanly

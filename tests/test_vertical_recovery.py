@@ -9,12 +9,16 @@ from spc_control import vertical_runner as vr
 
 
 class EdgePlant(vr.MockAiCr02Controller):
-    def __init__(self, stop, failure=None):
+    def __init__(self, stop, failure=None, *, turn=False, action="uphill"):
         super().__init__(vr.MockImuReader(), counts_per_step=20_000)
         self.now = 0.
         self.stop = stop
         self.failure = failure
+        self.turn = turn
+        self.action = action
         self.motion = []
+        self.reverse_cmds = []
+        self.stop_calls = []
         self.reversals = 0
         self.starts = 0
         self.edge = False
@@ -34,6 +38,10 @@ class EdgePlant(vr.MockAiCr02Controller):
         self.starts += 1
         super().start_roller()
 
+    def send_stop(self, disable=False, *, stop_roller=None):
+        self.stop_calls.append((disable, stop_roller))
+        super().send_stop(disable, stop_roller=stop_roller)
+
     def query_tof(self, ch_name, timeout_s=.22):
         if ch_name == "tof1":
             assert self.rear_on and self.m1_code == self.m2_code == 0
@@ -46,6 +54,8 @@ class EdgePlant(vr.MockAiCr02Controller):
         if ch_name == "tof4" and self.edge:
             if self.detected_at is None:
                 self.detected_at = len(self.motion)
+            elif not self.turn and self.failure == "stop":
+                self.stop.touch()
             return 919
         return super().query_tof(ch_name, timeout_s)
 
@@ -62,16 +72,21 @@ class EdgePlant(vr.MockAiCr02Controller):
         assert not self.stop.exists()
         self.motion.append((d1, d2))
         if d1 == d2 == 0:
-            assert self.rear_on and c1 == c2 == vr.MIN_DRIVE_CODE
+            if self.turn:
+                assert self.rear_on
+            else:
+                assert not self.rear_on
+            assert self.roller_level == 0
+            self.reverse_cmds.append((c1, c2))
             self.reversals += 1
-            self.edge = self.failure == "persistent"
             if self.failure == "mid_stop":
                 self.stop.touch()
-            if self.failure == "overrun":
-                self.pos1 -= 70000
-                self.pos2 += 70000
+            if self.failure == "escalate" and c1 == vr.MIN_DRIVE_CODE and self.edge:
+                return
             if self.failure == "stalled":
                 return
+            if self.failure != "persistent":
+                self.edge = False
         else:
             assert not self.rear_on
             if d1 != d2 and self.roller_level:
@@ -81,15 +96,32 @@ class EdgePlant(vr.MockAiCr02Controller):
         super().set_tracks(d1, c1, d2, c2)
 
 
-def run_edge(tmp_path, turn=False, failure=None):
-    ctrl = EdgePlant(tmp_path / "stop", failure)
+def run_edge(tmp_path, turn=False, failure=None, action="uphill"):
+    ctrl = EdgePlant(tmp_path / "stop", failure, turn=turn, action=action)
+    if action == "downhill":
+        ctrl.imu.yaw_deg = 90.0
     runner = vr.VerticalTrialRunner(
         ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
         counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
         sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
     )
-    first = vr.Leg("turn_across", 0., 0., 270, turn_deg=90) if turn else vr.Leg("uphill", 0., .6, 180)
-    runner._build_route = lambda: [first, vr.Leg("turn_into_lane", 0., .6, 90, turn_deg=-90)]
+    if turn:
+        first = vr.Leg("turn_across", 0., 0., 270, turn_deg=90)
+        second = vr.Leg("turn_into_lane", 0., .6, 90, turn_deg=-90)
+    elif action == "downhill":
+        first = vr.Leg("downhill", 0., 0., 90)
+        prev = (0., 1.5)
+        runner._build_route = lambda: [first]
+        # Execute directly with prev_xy so downhill moves 1.5m
+        log = io.StringIO()
+        row, status, reason = runner._execute_straight_leg(0, first, 90., prev, 0., log)
+        return ctrl, {"status": "COMPLETED" if status == "OK" else "ABORTED", "abort_reason": reason,
+                      "legs": [row], "front_recoveries": runner._recoveries,
+                      "jsonl_lines": log.getvalue().splitlines()}
+    else:
+        first = vr.Leg("uphill", 0., .6, 180)
+        second = vr.Leg("turn_into_lane", 0., .6, 90, turn_deg=-90)
+    runner._build_route = lambda: [first, second]
     result = runner.run()
     assert ctrl.stopped_cleanly and not ctrl.rear_on
     assert ctrl.roller_level == ctrl.m1_code == ctrl.m2_code == 0
@@ -97,61 +129,70 @@ def run_edge(tmp_path, turn=False, failure=None):
 
 
 @pytest.mark.parametrize("turn", [False, True])
-def test_edge_stops_retreats_and_finishes_same_leg_once(tmp_path, turn):
+def test_edge_stops_retreats_and_finishes_cleaning_or_resumes_turn(tmp_path, turn):
     ctrl, summary = run_edge(tmp_path, turn)
     assert summary["status"] == "COMPLETED"
     assert summary["legs_completed"] == summary["legs_total"] == 2
     assert [r["leg_idx"] for r in summary["legs"]] == [0, 1]
     recovery, = summary["front_recoveries"]
-    assert recovery["status"] == "RESUMED" and recovery["reverse_counts"] == [15000, 15000]
-    assert recovery["end_s"] - recovery["start_s"] >= 2.
-    assert ctrl.reversals == 1
-    i = ctrl.detected_at
-    assert ctrl.motion[i-1] == ctrl.motion[i+1] and ctrl.motion[i] == (0, 0)
-    assert ctrl.starts == (0 if turn else 1)
-    first = summary["legs"][0]
-    if turn:
-        assert first["yaw_end_deg"] == pytest.approx(90, abs=2.5)
+    assert recovery["status"] == ("RESUMED" if turn else "EARLY_FINISH")
+    assert recovery["end_s"] - recovery["start_s"] < 2.0
+    assert ctrl.reversals >= 1
+    assert (False, True) in ctrl.stop_calls
+    if not turn:
+        assert recovery["rear_check"] == "skipped_traversed_path"
+        assert ctrl.motion[ctrl.detected_at] == (0, 0)
+        assert (1, 1) not in ctrl.motion[ctrl.detected_at:]
+        assert ctrl.starts == 1
     else:
-        assert first["target_counts"] == 540000
-        assert 54 <= first["enc_dist_avg_cm"] < 59
+        assert summary["legs"][0]["yaw_end_deg"] == pytest.approx(90, abs=2.5)
+        assert ctrl.starts == 0
     samples = [json.loads(line) for line in Path(summary["files"]["jsonl"]).read_text().splitlines()]
-    pulse, = [s for s in samples if s["action"] == "front_retreat"]
-    assert pulse["leg_idx"] == 0 and pulse["roller_level_cmd"] == (0 if turn else 10)
+    pulses = [s for s in samples if s["action"] == "front_retreat"]
+    assert pulses and all(p["leg_idx"] == 0 and p["roller_level_cmd"] == 0 for p in pulses)
 
 
-@pytest.mark.parametrize("failure,pulses", [
-    ("rolling", 0), ("stop", 0), ("stalled", 1), ("mid_stop", 1), ("overrun", 1),
-])
-def test_unsafe_motion_or_stop_never_pivots_or_retries(tmp_path, failure, pulses):
+def test_rolling_driver_does_not_block_retreat(tmp_path):
+    ctrl, summary = run_edge(tmp_path, failure="rolling")
+    assert summary["status"] == "COMPLETED"
+    assert summary["front_recoveries"][0]["status"] == "EARLY_FINISH"
+    assert ctrl.reversals >= 1
+
+
+def test_downhill_stall_escalates_once_then_drops_back(tmp_path):
+    ctrl, summary = run_edge(tmp_path, action="downhill", failure="escalate")
+    assert summary["status"] == "COMPLETED"
+    event, = summary["front_recoveries"]
+    assert event["status"] == "EARLY_FINISH"
+    assert event["escalated_code"] == 14
+    assert (14, 14) in ctrl.reverse_cmds
+    assert ctrl.reverse_cmds[-1] == (13, 13)
+
+
+@pytest.mark.parametrize("failure", ["stop", "mid_stop", "stalled", "persistent"])
+def test_unresolved_or_unsafe_edge_aborts_without_pivot_or_false_ok(tmp_path, failure):
     ctrl, summary = run_edge(tmp_path, failure=failure)
     assert summary["status"] == "ABORTED" and summary["legs_completed"] == 0
-    assert summary["abort_reason"].startswith("RETREAT_")
     assert not summary["safe_stop_align_x"]["attempted"]
-    assert ctrl.reversals == pulses and all(a == b for a, b in ctrl.motion)
-    assert len(ctrl.motion) == ctrl.detected_at + pulses
+    assert all(a == b for a, b in ctrl.motion)
+    if failure == "persistent":
+        assert summary["abort_reason"] == "TOF_EDGE:TOF4=919"
+    elif failure == "stalled":
+        assert summary["abort_reason"] == "RETREAT_STALLED"
+    else:
+        assert "STOP_FILE" in summary["abort_reason"]
 
 
 @pytest.mark.parametrize("failure,warning", [
     ("start_ack", "RETREAT_REAR_START_FAILED"), ("no_range", "RETREAT_REAR_OPEN"),
     ("timeout", "RETREAT_REAR_UNVERIFIED"), ("stop_ack", "RETREAT_REAR_STOP_FAILED"),
-    ("ack", None), ("surface", None),
 ])
-def test_recovery_retries_and_warns(tmp_path, failure, warning):
-    ctrl, result = run_edge(tmp_path, failure=failure)
-    assert result["status"] == "COMPLETED" and ctrl.reversals == 1
+def test_turn_recovery_warns_and_resumes(tmp_path, failure, warning):
+    ctrl, result = run_edge(tmp_path, turn=True, failure=failure)
+    assert result["status"] == "COMPLETED" and ctrl.reversals >= 1
     event, = result["front_recoveries"]
     assert event["status"] == "RESUMED"
-    if warning:
-        assert warning in event["warnings"]
-
-
-@pytest.mark.parametrize("failure,pulses", [("blocked", 0), ("repeated", 1), ("persistent", 3)])
-def test_unresolved_cleaning_edge_finishes_and_turns(tmp_path, failure, pulses):
-    ctrl, result = run_edge(tmp_path, failure=failure)
-    assert result["status"] == "COMPLETED" and result["legs_completed"] == 2
-    assert result["front_recoveries"][-1]["status"] == "EARLY_FINISH"
-    assert ctrl.reversals == pulses and any(a != b for a, b in ctrl.motion)
+    assert warning in event["warnings"]
 
 
 def test_unresolved_turn_edge_cannot_skip_turn(tmp_path):
