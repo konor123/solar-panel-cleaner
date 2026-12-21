@@ -172,12 +172,13 @@ def test_cleaning_interruption_stops_roller_before_any_other_motion(tmp_path, fa
             runner.run()
     else:
         result = runner.run()
-        assert result["status"] == "ABORTED"
         assert stopped
         if failure == "edge":
-            assert result["front_recoveries"][0]["status"] == "BLOCKED"
-            assert result["abort_reason"] == "TOF_EDGE:TOF4=500"
+            assert result["status"] == "COMPLETED"
+            assert result["front_recoveries"][0]["status"] == "EARLY_FINISH"
+            assert result["front_recoveries"][0]["tof4_ignored"] is True
         else:
+            assert result["status"] == "ABORTED"
             assert result["abort_reason"].startswith("STOP_FILE")
     assert ctrl.started and stopped == [True]
     assert ctrl.roller_level == 0 and ctrl.stopped_cleanly

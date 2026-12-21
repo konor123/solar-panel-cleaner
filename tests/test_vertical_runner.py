@@ -12,6 +12,7 @@ from spc_control.vertical_runner import (
     CMD_DRIVER_BUS5,
     CMD_M2_SPD,
     DEFAULT_TOF_EDGE_HOLD_S,
+    INTER_LEG_SETTLE_S,
     MIN_DRIVE_CODE,
     AiCr02Controller,
     DriverStatus,
@@ -885,7 +886,7 @@ def test_choose_safe_stop_x_yaw_directions():
     "target_leg_idx,mode,expected_prefix",
     [
         (2, "tof_edge_high", None),
-        (6, "tof_edge_400", "TOF_EDGE:TOF4=400"),
+        (6, "tof_edge_400", "RETREAT_REPEATED_EDGE"),
         (6, "stop_file", "STOP_FILE_TRIGGERED"),
     ],
 )
@@ -937,13 +938,15 @@ def test_invalid_front_continues_but_confirmed_turn_edge_and_stop_are_handled(tm
         return
     assert summary["status"] == "ABORTED"
     assert str(summary["abort_reason"]).startswith(expected_prefix)
-    assert summary["legs_completed"] == target_leg_idx
     info = summary["safe_stop_align_x"]
     if mode != "stop_file":
+        assert summary["legs_completed"] == target_leg_idx + 1
         assert not info["attempted"] and not info["performed"]
-        assert ctrl.stopped_cleanly and summary["legs"][-1]["leg_idx"] == target_leg_idx
-        assert summary["front_recoveries"][0]["status"] == "BLOCKED"
+        assert ctrl.stopped_cleanly and summary["legs"][-1]["leg_idx"] == target_leg_idx + 1
+        assert summary["front_recoveries"][0]["status"] == "EARLY_FINISH"
+        assert summary["front_recoveries"][-1]["status"] == "BLOCKED"
         return
+    assert summary["legs_completed"] == target_leg_idx
     assert info["attempted"] is True and info["performed"] is True and info["status"] == "OK"
     assert abs(wrap_deg(0.0 - imu.yaw_deg)) <= 5.0
     assert ctrl.stopped_cleanly is True
@@ -1159,37 +1162,39 @@ def test_exit_dock_motion_grace_and_sign_check(tmp_path, mode):
             assert status == "OK" and reason is None
 
 
-def test_turn_leg_waits_for_residual_spin_to_settle(tmp_path):
-    from dataclasses import replace
+def test_turn_leg_exits_without_long_motor_free_wait(tmp_path):
     from io import StringIO
 
-    polls = {"count": 0}
+    driver_polls = {"count": 0}
     stop_calls = []
+    sleeps = []
 
-    class SpinningTurn(MockAiCr02Controller):
+    class TrackTurn(MockAiCr02Controller):
         def send_stop(self, disable=False, *, stop_roller=None):
             stop_calls.append(disable)
             super().send_stop(disable, stop_roller=stop_roller)
 
         def query_driver(self, bus_cmd):
-            polls["count"] += 1
-            sample = super().query_driver(bus_cmd)
-            # First 2 pairs (4 polls) still report residual spin 5000 erpm; 3rd pair settles to 100.
-            erpm = 5000 if polls["count"] <= 4 else 100
-            return replace(sample, speed_erpm=erpm)
+            driver_polls["count"] += 1
+            return super().query_driver(bus_cmd)
 
     imu = MockImuReader()
     imu.yaw_deg = 2.0
-    ctrl = SpinningTurn(imu)
+    ctrl = TrackTurn(imu)
     now = [0.0]
+
+    def fake_sleep(dt):
+        sleeps.append(dt)
+        now[0] += dt
+
     runner = VerticalTrialRunner(
         ctrl, imu, out_dir=tmp_path, stop_file=tmp_path / "stop",
-        settle_s=0.1, clock_fn=lambda: now[0],
-        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+        settle_s=0.5, clock_fn=lambda: now[0], sleep_fn=fake_sleep,
     )
     _, status, reason = runner._execute_turn_leg(
         5, Leg("turn_into_lane", -0.8, 2.5, 90.0, turn_deg=90.0), 90.0, 0.0, StringIO(),
     )
     assert status == "OK" and reason is None
-    assert polls["count"] >= 6
+    assert driver_polls["count"] == 0
     assert stop_calls == [False]
+    assert sleeps and sleeps[-1] <= INTER_LEG_SETTLE_S

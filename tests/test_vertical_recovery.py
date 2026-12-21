@@ -169,15 +169,13 @@ def test_downhill_stall_escalates_once_then_drops_back(tmp_path):
     assert ctrl.reverse_cmds[-1] == (13, 13)
 
 
-@pytest.mark.parametrize("failure", ["stop", "mid_stop", "stalled", "persistent"])
+@pytest.mark.parametrize("failure", ["stop", "mid_stop", "stalled"])
 def test_unresolved_or_unsafe_edge_aborts_without_pivot_or_false_ok(tmp_path, failure):
     ctrl, summary = run_edge(tmp_path, failure=failure)
     assert summary["status"] == "ABORTED" and summary["legs_completed"] == 0
     assert not summary["safe_stop_align_x"]["attempted"]
     assert all(a == b for a, b in ctrl.motion)
-    if failure == "persistent":
-        assert summary["abort_reason"] == "TOF_EDGE:TOF4=919"
-    elif failure == "stalled":
+    if failure == "stalled":
         assert summary["abort_reason"] == "RETREAT_STALLED"
     else:
         assert "STOP_FILE" in summary["abort_reason"]
@@ -346,26 +344,33 @@ def test_downhill_turn_recovery_skips_tof1_and_escalates_to_14(tmp_path):
     assert not ctrl.rear_on
 
 
-def test_cleaning_straight_retreat_uses_25cm_clear_margin(tmp_path):
+def test_cleaning_straight_retreat_reverses_30cm_ignoring_tof4(tmp_path):
     class LongDownhillPlant(EdgePlant):
         def __init__(self, stop):
             super().__init__(stop, action="downhill")
             self.imu.yaw_deg = 90.0
-            self.clear_pos = None
+            self.in_retreat = False
+            self.tof4_during_retreat = 0
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof4" and self.in_retreat:
+                self.tof4_during_retreat += 1
+            return super().query_tof(ch_name, timeout_s)
 
         def set_tracks(self, d1, c1, d2, c2):
             self.motion.append((d1, d2))
             if d1 == d2 == 0:
+                self.in_retreat = True
                 assert not self.rear_on
                 assert self.roller_level == 0
                 self.reverse_cmds.append((c1, c2))
                 self.reversals += 1
-                self.edge = False
-                if self.clear_pos is None and self.reversals == 2:
-                    self.clear_pos = (self.pos1, self.pos2)
+                # Keep ToF4 > 175 throughout retreat to prove it is ignored.
             else:
-                # Reach >= 0.5 m forward before triggering the edge.
-                if self.pos1 >= 500_000:
+                if self.in_retreat and d1 != d2:
+                    self.in_retreat = False
+                    self.edge = False
+                elif self.pos1 >= 500_000:
                     self.edge = True
             vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
 
@@ -375,11 +380,18 @@ def test_cleaning_straight_retreat_uses_25cm_clear_margin(tmp_path):
         counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
         sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
     )
-    leg = vr.Leg("downhill", 0.0, 0.0, 90.0)
-    row, status, reason = runner._execute_straight_leg(0, leg, 90.0, (0.0, 2.5), 0.0, io.StringIO())
-    assert status == "OK" and reason is None
+    first = vr.Leg("downhill", 0.0, 0.0, 90.0)
+    second = vr.Leg("turn_across", 0.0, 0.0, 0.0, turn_deg=-90.0)
+    log = io.StringIO()
+    row0, st0, r0 = runner._execute_straight_leg(0, first, 90.0, (0.0, 2.5), 0.0, log)
+    assert st0 == "OK" and r0 is None
+    row1, st1, r1 = runner._execute_turn_leg(1, second, 0.0, 0.0, log)
+    assert st1 == "OK" and r1 is None
     event, = runner._recoveries
     assert event["status"] == "EARLY_FINISH"
-    assert event["max_reverse_counts"] == 450_000
-    assert min(event["reverse_counts"]) >= 250_000
-    assert row["status"] == "OK"
+    assert event["tof4_ignored"] is True
+    assert event["max_reverse_counts"] == 300_000
+    assert min(event["reverse_counts"]) >= 300_000
+    assert ctrl.tof4_during_retreat == 0
+    assert row0["status"] == "OK"
+    assert row1["action"] == "turn_across" and row1["status"] == "OK"
