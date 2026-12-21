@@ -213,9 +213,9 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         clock_fn=fake_clock,
         settle_s=0.05,
     )
-    assert runner.uphill_scale == pytest.approx(0.95)
+    assert runner.uphill_scale == pytest.approx(0.93)
     assert runner.downhill_scale == pytest.approx(0.50)
-    assert runner.horizontal_scale == 0.70
+    assert runner.horizontal_scale == 0.65
     assert runner.cruise_code == 15
     assert runner.slow_code == 14
     assert runner.downhill_code == 14
@@ -240,7 +240,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert 0.85 <= float(rows[0]["x_wheel_ratio"]) <= 1.20
     assert rows[1]["action"] == "turn_uphill"
     assert rows[2]["action"] == "uphill"
-    assert float(rows[2]["scale_used"]) == pytest.approx(0.95)
+    assert float(rows[2]["scale_used"]) == pytest.approx(0.93)
     assert float(rows[2]["acc_x_end"]) > 2.5
     assert rows[6]["action"] == "downhill"
     assert float(rows[6]["scale_used"]) == pytest.approx(0.50)
@@ -251,7 +251,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert float(rev_row["cmd_dist_cm"]) == 420.0
     assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(1.50)
     assert [int(rows[i]["target_counts"]) for i in (0, 2, 4, 6, 24)] == [
-        1_260_000, 17_100_000, 3_150_000, 9_000_000, 26_460_000,
+        1_170_000, 16_740_000, 2_925_000, 9_000_000, 24_570_000,
     ]
     with open(summary["files"]["jsonl"], encoding="utf-8") as stream:
         turns = [s for s in map(json.loads, stream) if s["action"] == "turn_for_reverse"]
@@ -274,7 +274,7 @@ def test_return_extends_limit_without_delaying_rear_guard(tmp_path):
     reverse = summary["legs"][-1]
     assert reverse["target_x_m"] == pytest.approx(1.50)
     assert reverse["cmd_dist_cm"] == 425.0
-    assert reverse["target_counts"] == 26_775_000
+    assert reverse["target_counts"] == 24_862_500
     assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(1.50)
     assert summary["dock_return"]["rear_tof_enabled"] is False
     assert summary["dock_return"]["tof1_confirmed"] is False
@@ -758,9 +758,9 @@ def test_return_pivot_stops_on_driver_fault(tmp_path):
 def test_vertical_cli_defaults_and_no_arc_override():
     args = build_arg_parser().parse_args([])
     assert args.dock_exit_m == 0.20
-    assert args.uphill_scale == 0.95
+    assert args.uphill_scale == 0.93
     assert args.downhill_scale == 0.50
-    assert args.horizontal_scale == 0.70
+    assert args.horizontal_scale == 0.65
     assert args.cruise_code == 15
     assert args.slow_code == 14
     assert args.downhill_code == 14

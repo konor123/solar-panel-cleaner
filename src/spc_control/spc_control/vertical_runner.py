@@ -139,9 +139,9 @@ _FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
-DEFAULT_UPHILL_SCALE = 0.95
+DEFAULT_UPHILL_SCALE = 0.93
 DEFAULT_DOWNHILL_SCALE = 0.50
-DEFAULT_HORIZONTAL_SCALE = 0.70
+DEFAULT_HORIZONTAL_SCALE = 0.65
 DEFAULT_CRUISE_CODE = 15
 DEFAULT_SLOW_CODE = 14
 DEFAULT_DOWNHILL_CODE = 14
@@ -171,6 +171,8 @@ INTER_LEG_SETTLE_S = 0.05
 RETREAT_MAX_M = 0.20
 RETREAT_NON_CLEANING_MAX_M = 0.04
 RETREAT_DOWNHILL_TURN_MAX_M = 0.10
+RETREAT_UPHILL_TURN_MAX_M = 0.10
+RETREAT_MAX_ATTEMPTS_PER_LEG = 5
 RETREAT_TIMEOUT_S = 20.0
 RETREAT_HEADING_MAX_DEG = 15.0
 RETREAT_ESCALATE_S = 0.4
@@ -1928,9 +1930,10 @@ class VerticalTrialRunner:
         self._send_stop(disable=False, stop_roller=True)
         edge = f"TOF_EDGE:TOF4={first_mm}"
         cleaning_straight = not leg.reverse and leg.action in ("uphill", "downhill")
-        repeated = any(r["leg_idx"] == idx for r in self._recoveries)
+        prior_attempts = sum(1 for r in self._recoveries if r["leg_idx"] == idx)
         event: dict[str, Any] = {
             "leg_idx": idx, "action": leg.action, "first_mm": first_mm, "pulses": 0, "cycles": 0,
+            "attempt": prior_attempts + 1,
             "start_s": round(self._clock() - run_t0, 3), "status": "BLOCKED",
         }
         self._recoveries.append(event)
@@ -1938,7 +1941,7 @@ class VerticalTrialRunner:
         deadline = start + RETREAT_TIMEOUT_S
         if stop := (self._check_stop() or self._check_hard_stop()):
             return None, f"RETREAT_STOP:{stop}", False
-        if repeated:
+        if prior_attempts >= RETREAT_MAX_ATTEMPTS_PER_LEG:
             return None, "RETREAT_REPEATED_EDGE", False
 
         origin = self._recovery_positions(fallback=last_positions)
@@ -1960,10 +1963,12 @@ class VerticalTrialRunner:
         )
         uphill_turn = facing_uphill and leg.action.startswith("turn_")
 
-        if cleaning_straight:
+        if cleaning_straight or prior_attempts >= 1:
             cap_m = RETREAT_MAX_M
         elif downhill_turn:
             cap_m = RETREAT_DOWNHILL_TURN_MAX_M
+        elif uphill_turn:
+            cap_m = RETREAT_UPHILL_TURN_MAX_M
         else:
             cap_m = RETREAT_NON_CLEANING_MAX_M
         max_counts = round(cap_m * self.counts_per_meter)
@@ -2123,7 +2128,9 @@ class VerticalTrialRunner:
                     jf.flush()
 
                 avg_moved = 0.5 * (moved[0] + moved[1])
-                if (avg_moved >= max_counts and min(moved[0], moved[1]) > 0) or max(moved[0], moved[1]) >= max_counts:
+                if avg_moved >= max_counts and (
+                    min(moved[0], moved[1]) > 0 or max(moved[0], moved[1]) >= 2 * max_counts
+                ):
                     failure = None
                     break
                 cycle += 1

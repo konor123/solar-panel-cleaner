@@ -168,9 +168,9 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
             assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-            assert st["vertical_config"]["uphill_scale"] == 0.95
+            assert st["vertical_config"]["uphill_scale"] == 0.93
             assert st["vertical_config"]["downhill_scale"] == 0.50
-            assert st["vertical_config"]["horizontal_scale"] == 0.70
+            assert st["vertical_config"]["horizontal_scale"] == 0.65
             assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
             assert st["vertical_config"]["vision_max_trim_deg"] == 2.5
@@ -195,9 +195,9 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert plan["width_m"] == 3.0
         vp = plan["vertical_params"]
         assert vp["dock_exit_m"] == 0.20
-        assert vp["uphill_scale"] == 0.95
+        assert vp["uphill_scale"] == 0.93
         assert vp["downhill_scale"] == 0.50
-        assert vp["horizontal_scale"] == 0.70
+        assert vp["horizontal_scale"] == 0.65
         assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
         assert vp["x_uphill_yaw_bias_deg"] == 0.0
@@ -223,7 +223,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200
         override = override_res["plan"]["vertical_params"]
         assert override["downhill_scale"] == 0.40
-        assert override["horizontal_scale"] == 0.70
+        assert override["horizontal_scale"] == 0.65
         assert override["reverse_arc_turn"] is False
 
         # 4b. Reject speed codes below MIN_DRIVE_CODE=13 and invalid vision/safety parameters
@@ -282,9 +282,9 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200
         assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-        assert live_st["vertical_config"]["uphill_scale"] == 0.95
+        assert live_st["vertical_config"]["uphill_scale"] == 0.93
         assert live_st["vertical_config"]["downhill_scale"] == 0.50
-        assert live_st["vertical_config"]["horizontal_scale"] == 0.70
+        assert live_st["vertical_config"]["horizontal_scale"] == 0.65
         assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"
         assert live_st["vertical_config"]["vision_max_trim_deg"] == 2.5

@@ -244,8 +244,8 @@ def test_shift_accounts_for_measured_coast_without_changing_target(tmp_path):
         row, status, _ = runner._execute_straight_leg(
             4, vr.Leg("shift_lane", -.5, 0, 180), 0., (0., 0.), 0., io.StringIO(),
         )
-        assert status == "OK" and row["target_counts"] == 350000
-        return abs(row["enc_dist_avg_cm"] - 35.)
+        assert status == "OK" and row["target_counts"] == 325000
+        return abs(row["enc_dist_avg_cm"] - 32.5)
     initial = shift()
     assert shift() < initial
 
@@ -602,7 +602,7 @@ def test_uphill_turn_recovery_skips_tof1_and_holds_watchdog_and_logs_raw_driver(
     event, = runner._recoveries
     assert event["status"] == "RESUMED"
     assert event["rear_check"] == "skipped_uphill_slope"
-    assert event["max_reverse_counts"] == 40_000
+    assert event["max_reverse_counts"] == 100_000
     assert ctrl.events[:4] == [
         ("send_stop", False),
         ("query_driver", vr.CMD_DRIVER_BUS4, 0.18),
@@ -619,3 +619,97 @@ def test_uphill_turn_recovery_skips_tof1_and_holds_watchdog_and_logs_raw_driver(
     assert "origin" in first_ret and "pos" in first_ret
     assert set(first_ret["drv"].keys()) == {"m1", "m2"}
     assert len(first_ret["drv"]["m1"]) == 4 and first_ret["drv"]["m1"][0] is True
+
+
+def test_retreat_ignores_single_track_threshold_while_other_track_has_negative_inertia(tmp_path):
+    class InertiaTurnPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, turn=True, action="turn_across")
+            self.imu.yaw_deg = -89.0
+            self.imu.acc_mps2 = (3.35, 0.0, 9.20)
+            self.origin = None
+            self.seq = [
+                (-252_000, -118_440),
+                (-522_000, -83_835),
+                (-177_165, 369_000),
+                (-177_165, 950_000),
+                (120_000, 1_100_000),
+                (750_000, 1_150_000),
+            ]
+            self.seq_idx = 0
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                if self.origin is None:
+                    self.origin = (self.pos1, self.pos2)
+                m1_rev, m2_rev = self.seq[min(self.seq_idx, len(self.seq) - 1)]
+                self.seq_idx += 1
+                self.pos1 = self.origin[0] - m1_rev
+                self.pos2 = self.origin[1] + m2_rev
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                self.edge = False
+                return
+            if len(self.motion) == 2:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = InertiaTurnPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=9_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    leg = vr.Leg("turn_across", -0.35, 2.5, 180, turn_deg=90)
+    _, status, reason = runner._execute_turn_leg(35, leg, 0.0, 0.0, io.StringIO())
+    assert status == "OK" and reason is None
+    event, = runner._recoveries
+    assert event["status"] == "RESUMED"
+    assert event["max_reverse_counts"] == 900_000
+    assert ctrl.reversals == len(ctrl.seq)
+    assert event["reverse_counts"] == [750_000, 1_150_000]
+    assert min(event["reverse_counts"]) > 0
+
+
+def test_repeated_turn_edge_continues_reversing_up_to_limit(tmp_path):
+    class RepeatedEdgeTurnPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, turn=True, action="turn_across")
+            self.imu.yaw_deg = -89.0
+            self.imu.acc_mps2 = (3.35, 0.0, 9.20)
+            self.entries = 0
+
+        def send_stop(self, disable=False, *, stop_roller=None):
+            if not disable and stop_roller is True:
+                self.entries += 1
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == "tof4" and self.entries < 3:
+                return 930
+            return vr.MockAiCr02Controller.query_tof(self, ch_name, timeout_s)
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                self.pos1 -= 50_000
+                self.pos2 += 50_000
+                return
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = RepeatedEdgeTurnPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    leg = vr.Leg("turn_across", -0.35, 2.5, 180, turn_deg=90)
+    _, status, reason = runner._execute_turn_leg(35, leg, 0.0, 0.0, io.StringIO())
+    assert status == "OK" and reason is None
+    assert len(runner._recoveries) == 3
+    assert [e["attempt"] for e in runner._recoveries] == [1, 2, 3]
+    assert [e["status"] for e in runner._recoveries] == ["RESUMED", "RESUMED", "RESUMED"]
+    assert [e["max_reverse_counts"] for e in runner._recoveries] == [100_000, 200_000, 200_000]
