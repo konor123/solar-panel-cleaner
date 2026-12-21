@@ -627,3 +627,70 @@ def test_invalid_frame_discards_partial_lock_samples(bad):
     update(bad, 1.1)
     assert ctrl._clean_streak["front"] == 0
     assert not ctrl._lock_offsets["front"] and not ctrl._lock_mount_ests["front"]
+
+
+def test_lane_keeping_snaps_target_yaw_to_90_and_corrects_imu_drift(tmp_path: Path):
+    from spc_control.vertical_route import Leg
+
+    t = [100.0]
+
+    def fake_clock() -> float:
+        t[0] += 0.4
+        return t[0]
+
+    def fake_sleep(dt: float) -> None:
+        t[0] += max(dt, 0.2)
+
+    class ConstantAlignedVision:
+        def latest_observations(self) -> dict[str, LaneObservation | None]:
+            now_s = t[0]
+            return {
+                "front": _obs("front", now_s, offset_mm=0.0, angle_deg=0.0),
+                "rear": _obs("rear", now_s, offset_mm=0.0, angle_deg=0.0),
+            }
+
+    imu = MockImuReader()
+    ctrl = MockAiCr02Controller(imu, counts_per_step=80_000)
+    runner = VerticalTrialRunner(
+        ctrl,
+        imu,
+        vision_lane_mode="assist",
+        vision_source=ConstantAlignedVision(),
+        out_dir=tmp_path,
+        stop_file=tmp_path / "STOP",
+        sleep_fn=fake_sleep,
+        clock_fn=fake_clock,
+        settle_s=0.02,
+        counts_per_meter=1_000_000,
+    )
+    runner._vision_stats = {
+        "mode": "assist",
+        "enabled": True,
+        "samples": 0,
+        "valid_obs": 0,
+        "seam_holds": 0,
+        "active_trims": 0,
+        "travel_valid": 0,
+        "travel_adjustments_mm": {},
+        "max_abs_trim_deg": 0.0,
+        "imu_yaw_snaps": 0,
+        "imu_yaw_snap_total_deg": 0.0,
+        "mount_angle_deg": {},
+    }
+    vision_ctrl = VisionLaneController(mode="assist", mount_angle_deg={"front": 0.0, "rear": 0.0})
+    runner._active_vision_ctrl = vision_ctrl
+    runner._active_vision_source = ConstantAlignedVision()
+    imu.yaw_deg = -92.5
+    imu.gyro_z_dps = 0.0
+    log = tmp_path / "lane.jsonl"
+    with log.open("w", encoding="utf-8") as jf:
+        _, status, reason = runner._execute_straight_leg(
+            0, Leg("uphill", -0.20, 2.0, 90), -90.0, (-0.20, 0.0), t[0], jf,
+        )
+    assert status == "OK", reason
+    samples = [json.loads(line) for line in log.read_text(encoding="utf-8").splitlines() if line.strip()]
+    assert samples
+    assert all(s["target_yaw_deg"] == -90.0 for s in samples)
+    assert runner._vision_stats["imu_yaw_snaps"] > 0
+    assert runner._vision_stats["imu_yaw_snap_total_deg"] > 0.0
+    assert abs(imu.yaw_deg - (-90.0)) < 1.5

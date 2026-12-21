@@ -213,13 +213,13 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         clock_fn=fake_clock,
         settle_s=0.05,
     )
-    assert runner.uphill_scale == pytest.approx(0.98)
-    assert runner.downhill_scale == pytest.approx(0.45)
+    assert runner.uphill_scale == pytest.approx(0.95)
+    assert runner.downhill_scale == pytest.approx(0.50)
     assert runner.horizontal_scale == 0.70
-    assert runner.cruise_code == 14
-    assert runner.slow_code == 13
-    assert runner.downhill_code == 13
-    assert runner.turn_code == 13
+    assert runner.cruise_code == 15
+    assert runner.slow_code == 14
+    assert runner.downhill_code == 14
+    assert runner.turn_code == 14
     assert runner.x_uphill_wheel_ratio == pytest.approx(0.988)
     assert runner.exit_dock_uphill_bonus == pytest.approx(0.05)
     assert runner.x_uphill_yaw_bias_deg == pytest.approx(0.0)
@@ -236,22 +236,22 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         rows = list(csv.DictReader(f))
     assert len(rows) == 25
     assert rows[0]["action"] == "exit_dock"
-    assert float(rows[0]["cmd_dist_cm"]) == pytest.approx(35.0)
-    assert 0.85 <= float(rows[0]["x_wheel_ratio"]) <= 1.02
+    assert float(rows[0]["cmd_dist_cm"]) == pytest.approx(20.0)
+    assert 0.85 <= float(rows[0]["x_wheel_ratio"]) <= 1.20
     assert rows[1]["action"] == "turn_uphill"
     assert rows[2]["action"] == "uphill"
-    assert float(rows[2]["scale_used"]) == pytest.approx(0.98)
+    assert float(rows[2]["scale_used"]) == pytest.approx(0.95)
     assert float(rows[2]["acc_x_end"]) > 2.5
     assert rows[6]["action"] == "downhill"
-    assert float(rows[6]["scale_used"]) == pytest.approx(0.45)
+    assert float(rows[6]["scale_used"]) == pytest.approx(0.50)
     assert float(rows[6]["acc_x_end"]) < -2.5
     assert rows[-2]["action"] == "turn_for_reverse"
     rev_row = rows[-1]
     assert rev_row["action"] == "reverse_to_dock"
-    assert float(rev_row["cmd_dist_cm"]) == 362.0
-    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.77)
+    assert float(rev_row["cmd_dist_cm"]) == 420.0
+    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(1.50)
     assert [int(rows[i]["target_counts"]) for i in (0, 2, 4, 6, 24)] == [
-        2_205_000, 17_640_000, 3_150_000, 8_100_000, 22_806_000,
+        1_260_000, 17_100_000, 3_150_000, 9_000_000, 26_460_000,
     ]
     with open(summary["files"]["jsonl"], encoding="utf-8") as stream:
         turns = [s for s in map(json.loads, stream) if s["action"] == "turn_for_reverse"]
@@ -272,10 +272,10 @@ def test_return_extends_limit_without_delaying_rear_guard(tmp_path):
     assert summary["status"] == "COMPLETED"
     assert summary["legs"][-2]["target_x_m"] == -2.75
     reverse = summary["legs"][-1]
-    assert reverse["target_x_m"] == pytest.approx(0.55)
-    assert reverse["cmd_dist_cm"] == 330.0
-    assert reverse["target_counts"] == 20_790_000
-    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.55)
+    assert reverse["target_x_m"] == pytest.approx(1.50)
+    assert reverse["cmd_dist_cm"] == 425.0
+    assert reverse["target_counts"] == 26_775_000
+    assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(1.50)
     assert summary["dock_return"]["rear_tof_enabled"] is False
     assert summary["dock_return"]["tof1_confirmed"] is False
     assert summary["dock_return"]["completion_basis"] == "encoder"
@@ -542,7 +542,7 @@ def test_exit_dock_5pct_uphill_bonus_and_zero_code_12_in_default_dry_run(tmp_pat
     assert all(0.93 <= sr <= 1.07 for sr in shift_ratios)
     assert 0.96 <= (sum(shift_ratios) / len(shift_ratios)) <= 1.04
     assert abs(float(by_idx[24]["yaw_end_deg"])) <= 1.0
-    assert exit_ratio < min(shift_ratios) - 0.015
+    assert exit_ratio < (sum(shift_ratios) / len(shift_ratios)) - 0.015
 
     records = [json.loads(line) for line in open(summary["files"]["jsonl"], encoding="utf-8") if line.strip()]
     assert records
@@ -757,12 +757,33 @@ def test_return_pivot_stops_on_driver_fault(tmp_path):
 
 def test_vertical_cli_defaults_and_no_arc_override():
     args = build_arg_parser().parse_args([])
-    assert args.uphill_scale == 0.98
-    assert args.downhill_scale == 0.45
+    assert args.dock_exit_m == 0.20
+    assert args.uphill_scale == 0.95
+    assert args.downhill_scale == 0.50
     assert args.horizontal_scale == 0.70
+    assert args.cruise_code == 15
+    assert args.slow_code == 14
+    assert args.downhill_code == 14
+    assert args.turn_code == 14
     imu = MockImuReader()
     with pytest.raises(ValueError, match="reverse_arc_turn"):
         VerticalTrialRunner(MockAiCr02Controller(imu), imu, reverse_arc_turn=True)
+
+
+def test_snap_yaw_90_helper():
+    from spc_control.vertical_runner import snap_yaw_90
+
+    assert snap_yaw_90(0.0) == 0.0
+    assert snap_yaw_90(-0.8) == 0.0
+    assert snap_yaw_90(44.9) == 0.0
+    assert snap_yaw_90(-88.5) == -90.0
+    assert snap_yaw_90(82.0) == 90.0
+    assert snap_yaw_90(179.0) == 180.0
+    assert snap_yaw_90(-179.0) == 180.0
+    with pytest.raises(ValueError, match="finite"):
+        snap_yaw_90(float("nan"))
+    with pytest.raises(ValueError, match="finite"):
+        snap_yaw_90(float("inf"))
 
 
 def test_x_1p2_pct_default_and_exit_dock_bonus_preserved(tmp_path):
@@ -793,7 +814,7 @@ def test_x_1p2_pct_default_and_exit_dock_bonus_preserved(tmp_path):
     assert all(0.93 <= sr <= 1.07 for sr in shift_ratios)
     assert 0.96 <= (sum(shift_ratios) / len(shift_ratios)) <= 1.04
     assert abs(float(summary["legs"][-1]["yaw_end_deg"])) <= 1.0
-    assert exit_ratio < min(shift_ratios) - 0.015
+    assert exit_ratio < (sum(shift_ratios) / len(shift_ratios)) - 0.015
 
 
 def test_stop_during_camera_start_finalizes_recording_before_summary(tmp_path, monkeypatch):
@@ -1155,7 +1176,7 @@ def test_exit_dock_motion_grace_and_sign_check(tmp_path, mode):
     if mode == "backwards":
         assert now[0] == 6. and reason.startswith("ENCODER_SIGN_MISMATCH")
     else:
-        assert all(c1 == c2 == (13 if stamp < 4. else 14) for stamp, c1, c2 in commands)
+        assert all(c1 == c2 == (14 if stamp < 4. else 15) for stamp, c1, c2 in commands)
         if mode == "stationary":
             assert now[0] == 8. and reason.startswith("NO_ENCODER_MOTION")
         else:

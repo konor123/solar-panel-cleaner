@@ -10,6 +10,7 @@ import math
 import os
 import re
 import signal
+import statistics
 import struct
 import sys
 import threading
@@ -138,21 +139,38 @@ _FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
-DEFAULT_UPHILL_SCALE = 0.98
-DEFAULT_DOWNHILL_SCALE = 0.45
+DEFAULT_UPHILL_SCALE = 0.95
+DEFAULT_DOWNHILL_SCALE = 0.50
 DEFAULT_HORIZONTAL_SCALE = 0.70
+DEFAULT_CRUISE_CODE = 15
+DEFAULT_SLOW_CODE = 14
+DEFAULT_DOWNHILL_CODE = 14
+DEFAULT_TURN_CODE = 14
 DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
 DOCK_TOF_START_M = 1.0
+DOCK_VISION_LOSS_TOF_CYCLES = 2
+DOCK_TOF_MAX_EXTRA_M = 1.0
+DOCK_FINAL_SLOW_MM = 350
 DOCK_SENSOR_READY_TIMEOUT_S = 3.0
 DOCK_YAW_LEAD_S = 0.25
 DOCK_YAW_LEAD_CAP_DEG = 2.5
 DOCK_GUIDE_DEADBAND_DEG = 0.50
 DOCK_ROUTE_DEADBAND_DEG = 0.50
+DOWNHILL_YAW_DEADBAND_DEG = 2.0
+VISION_IMU_SNAP_MIN_CONSEC = 3
+VISION_IMU_SNAP_MAX_GYRO_DPS = 3.0
+VISION_IMU_SNAP_MAX_SPREAD_DEG = 2.0
+VISION_IMU_SNAP_MIN_ERR_DEG = 0.3
+VISION_IMU_SNAP_MAX_ERR_DEG = 10.0
+VISION_IMU_SNAP_GAIN = 0.5
+VISION_IMU_SNAP_MAX_STEP_DEG = 1.0
+VISION_IMU_SNAP_COOLDOWN_S = 1.0
+VISION_IMU_SNAP_MAX_PER_LEG_DEG = 4.0
 INTER_LEG_SETTLE_S = 0.05
-RETREAT_MAX_M = 0.30
-RETREAT_NON_CLEANING_MAX_M = 0.08
-RETREAT_DOWNHILL_TURN_MAX_M = 0.20
+RETREAT_MAX_M = 0.20
+RETREAT_NON_CLEANING_MAX_M = 0.04
+RETREAT_DOWNHILL_TURN_MAX_M = 0.10
 RETREAT_TIMEOUT_S = 20.0
 RETREAT_HEADING_MAX_DEG = 15.0
 RETREAT_ESCALATE_S = 0.4
@@ -196,6 +214,13 @@ def wrap_deg(angle_deg: float) -> float:
     if wrapped == -0.0:
         return 0.0
     return wrapped
+
+
+def snap_yaw_90(angle_deg: float) -> float:
+    """Snap an angle in degrees to the nearest 90-degree multiple in (-180, 180]."""
+    if not math.isfinite(angle_deg):
+        raise ValueError(f"angle_deg must be finite, got {angle_deg}")
+    return wrap_deg(round(angle_deg / 90.0) * 90.0)
 
 
 def clamp_code(code: int, min_code: int = MIN_DRIVE_CODE, max_code: int = 16) -> int:
@@ -650,6 +675,14 @@ class Imu760Reader:
             self._prev_pkt_mono = None
             return mean, std, len(samples)
 
+    def adjust_yaw_deg(self, delta_deg: float) -> float:
+        """Apply a bounded yaw drift correction while preserving gyro integration."""
+        if not math.isfinite(delta_deg):
+            return self.snapshot().yaw_deg
+        with self._lock:
+            self._yaw_deg = wrap_deg(self._yaw_deg + delta_deg)
+            return self._yaw_deg
+
     def snapshot(self) -> ImuSnapshot:
         """Return latest integrated yaw, gyro_z, accel, count, and age."""
         now = time.monotonic()
@@ -1092,10 +1125,10 @@ class VerticalTrialRunner:
         uphill_scale: float = DEFAULT_UPHILL_SCALE,
         downhill_scale: float = DEFAULT_DOWNHILL_SCALE,
         horizontal_scale: float = DEFAULT_HORIZONTAL_SCALE,
-        cruise_code: int = 14,
-        slow_code: int = 13,
-        downhill_code: int = 13,
-        turn_code: int = 13,
+        cruise_code: int = DEFAULT_CRUISE_CODE,
+        slow_code: int = DEFAULT_SLOW_CODE,
+        downhill_code: int = DEFAULT_DOWNHILL_CODE,
+        turn_code: int = DEFAULT_TURN_CODE,
         x_uphill_wheel_ratio: float = 0.988,
         exit_dock_uphill_bonus: float = 0.05,
         x_uphill_yaw_bias_deg: float = 0.0,
@@ -1573,6 +1606,8 @@ class VerticalTrialRunner:
             "travel_valid": 0,
             "travel_adjustments_mm": {},
             "max_abs_trim_deg": 0.0,
+            "imu_yaw_snaps": 0,
+            "imu_yaw_snap_total_deg": 0.0,
             "mount_angle_deg": {},
         }
         has_return = any(leg.action == "reverse_to_dock" for leg in route)
@@ -1694,7 +1729,7 @@ class VerticalTrialRunner:
                             self._dock_stats["reference_stage"] = "return_only"
                         else:
                             self._dock_stats["reference_stage"] = "vision_unavailable"
-                    target_yaw_imu = wrap_deg(leg.yaw_deg - 180.0)
+                    target_yaw_imu = snap_yaw_90(wrap_deg(leg.yaw_deg - 180.0))
                     if leg.turn_deg != 0:
                         row, status, reason = self._execute_turn_leg(idx, leg, target_yaw_imu, run_t0, jf)
                     else:
@@ -2472,6 +2507,7 @@ class VerticalTrialRunner:
         exit_boost = False
         checked_first_motion = leg.action != "exit_dock"
         uphill_motor = x_leg_uphill_motor(leg)
+        target_yaw_imu = snap_yaw_90(target_yaw_imu)
         leg_x_ratio = self.x_uphill_wheel_ratio
         if leg.action == "exit_dock" and self.exit_dock_uphill_bonus > 0.0:
             leg_x_ratio = max(0.55, self.x_uphill_wheel_ratio - self.exit_dock_uphill_bonus)
@@ -2492,6 +2528,15 @@ class VerticalTrialRunner:
         rear_active = False
         tracks_driving = False
         encoder_misses = 0
+        seen_dock_vision = False
+        vision_lost_streak = 0
+        rear_range_seen = False
+        tof1_trigger: str | None = None
+        max_extended_counts = original_counts + round(DOCK_TOF_MAX_EXTRA_M * self.counts_per_meter * scale)
+        imu_snap_samples: list[float] = []
+        last_imu_snap_obs_ts: float | None = None
+        last_imu_snap_s: float = -1e9
+        leg_imu_snap_total: float = 0.0
         if returning:
             self._dock_stats["extra_reverse_m"] = leg.x_m
             missing = [
@@ -2537,10 +2582,6 @@ class VerticalTrialRunner:
                 elif min(fwd_m1, fwd_m2) > 10_000:
                     checked_first_motion = True
 
-            if remaining <= 0:
-                stop_cmd_avg = fwd_avg
-                break
-
             to_origin = 0.0
             rear_mm = None
             rear_stamp = None
@@ -2553,8 +2594,17 @@ class VerticalTrialRunner:
                     rear_stamp = self._clock()
                     self._dock_stats["approach_tof1_mm"] = rear_mm
                     if valid_rear_range(rear_mm):
+                        rear_range_seen = True
                         if rear_mm <= DOCK_STOP_MM:
                             break
+                    elif (
+                        tof1_trigger == "vision_lost"
+                        and not rear_range_seen
+                        and rear_mm in RANGE_SENTINELS
+                    ):
+                        self._dock_stats["tof1_out_of_range_count"] = (
+                            self._dock_stats.get("tof1_out_of_range_count", 0) + 1
+                        )
                     else:
                         self._send_stop()
                         tracks_driving = False
@@ -2571,11 +2621,29 @@ class VerticalTrialRunner:
                             continue
                         pos1, pos2 = positions
                         ready_rear = self._dock_stats.get("approach_tof1_mm")
-                        if valid_rear_range(ready_rear) and ready_rear <= DOCK_STOP_MM:
-                            break
+                        if valid_rear_range(ready_rear):
+                            rear_range_seen = True
+                            if ready_rear <= DOCK_STOP_MM:
+                                break
                         continue
 
+            if remaining <= 0:
+                if (returning and rear_active and valid_rear_range(rear_mm)
+                        and rear_mm > DOCK_STOP_MM and target_counts < max_extended_counts):
+                    needed = round(
+                        progress
+                        + max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0) * self.counts_per_meter * scale
+                    )
+                    target_counts = min(max_extended_counts, max(target_counts, needed))
+                    self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
+                    remaining = target_counts - progress
+                else:
+                    stop_cmd_avg = fwd_avg
+                    break
+
             if leg.action == "downhill":
+                base_code = MIN_DRIVE_CODE if remaining <= downhill_slow_counts else self.downhill_code
+            elif returning and rear_active and valid_rear_range(rear_mm) and rear_mm <= DOCK_FINAL_SLOW_MM:
                 base_code = MIN_DRIVE_CODE
             else:
                 base_code = (
@@ -2635,6 +2703,63 @@ class VerticalTrialRunner:
                     abs_trim = round(abs(vis_dec.trim_deg), 3)
                     if abs_trim > self._vision_stats["max_abs_trim_deg"]:
                         self._vision_stats["max_abs_trim_deg"] = abs_trim
+            imu_yaw_snap_deg = 0.0
+            if (
+                not returning
+                and leg.action in ("uphill", "downhill", "shift_lane")
+                and not leg.reverse
+                and vis_dec is not None
+                and self._active_vision_ctrl is not None
+                and hasattr(self.imu, "adjust_yaw_deg")
+            ):
+                snap_obs = obs_map.get(vis_dec.camera) if vis_dec.camera else None
+                if (
+                    vis_dec.valid
+                    and not vis_dec.seam_hold
+                    and vis_dec.angle_err_deg is not None
+                    and vis_dec.camera == "front"
+                    and snap_obs is not None
+                    and abs(snap.gyro_z_dps) <= VISION_IMU_SNAP_MAX_GYRO_DPS
+                    and self._active_vision_ctrl.mount_angle_deg.get("front") is not None
+                ):
+                    if snap_obs.timestamp_s != last_imu_snap_obs_ts:
+                        last_imu_snap_obs_ts = snap_obs.timestamp_s
+                        yaw_from_vision = wrap_deg(target_yaw_imu - vis_dec.angle_err_deg)
+                        drift_deg = wrap_deg(yaw_from_vision - snap.yaw_deg)
+                        if abs(drift_deg) <= VISION_IMU_SNAP_MAX_ERR_DEG:
+                            imu_snap_samples.append(drift_deg)
+                            if len(imu_snap_samples) > VISION_IMU_SNAP_MIN_CONSEC:
+                                del imu_snap_samples[:-VISION_IMU_SNAP_MIN_CONSEC]
+                        else:
+                            imu_snap_samples.clear()
+                        if (
+                            len(imu_snap_samples) >= VISION_IMU_SNAP_MIN_CONSEC
+                            and (now - last_imu_snap_s) >= VISION_IMU_SNAP_COOLDOWN_S
+                            and (max(imu_snap_samples) - min(imu_snap_samples)) <= VISION_IMU_SNAP_MAX_SPREAD_DEG
+                        ):
+                            med_drift = statistics.median(imu_snap_samples)
+                            remaining_budget = max(0.0, VISION_IMU_SNAP_MAX_PER_LEG_DEG - abs(leg_imu_snap_total))
+                            if (
+                                VISION_IMU_SNAP_MIN_ERR_DEG <= abs(med_drift) <= VISION_IMU_SNAP_MAX_ERR_DEG
+                                and remaining_budget > 0.0
+                            ):
+                                raw_step = max(
+                                    -VISION_IMU_SNAP_MAX_STEP_DEG,
+                                    min(VISION_IMU_SNAP_MAX_STEP_DEG, VISION_IMU_SNAP_GAIN * med_drift),
+                                )
+                                step_deg = max(-remaining_budget, min(remaining_budget, raw_step))
+                                self.imu.adjust_yaw_deg(step_deg)
+                                snap = self.imu.snapshot()
+                                imu_yaw_snap_deg = round(step_deg, 3)
+                                leg_imu_snap_total += step_deg
+                                last_imu_snap_s = now
+                                self._vision_stats["imu_yaw_snaps"] += 1
+                                self._vision_stats["imu_yaw_snap_total_deg"] = round(
+                                    self._vision_stats["imu_yaw_snap_total_deg"] + step_deg, 3
+                                )
+                                imu_snap_samples.clear()
+                else:
+                    imu_snap_samples.clear()
             if returning:
                 snap = self.imu.snapshot()
                 if not math.isfinite(snap.yaw_deg):
@@ -2649,37 +2774,58 @@ class VerticalTrialRunner:
                     self._record_dock_vision_fault(dock_dec.fault)
                 self._dock_stats["last_decision"] = asdict(dock_dec)
             guiding = dock_dec is not None and dock_dec.phase == "guide"
+            if returning:
+                if guiding:
+                    seen_dock_vision = True
+                    vision_lost_streak = 0
+                elif seen_dock_vision:
+                    vision_lost_streak += 1
+            prox_trigger = guiding and view is not None and view.span >= DOCK_PROXIMITY_SPAN
+            lost_trigger = seen_dock_vision and not guiding and vision_lost_streak >= DOCK_VISION_LOSS_TOF_CYCLES
             if (returning and not rear_active and "tof1_fallback_reason" not in self._dock_stats
-                    and guiding and view is not None and view.span >= DOCK_PROXIMITY_SPAN):
+                    and (prox_trigger or lost_trigger)):
                 if tracks_driving:
                     self._send_stop()
                     tracks_driving = False
                 self._rear_tof_requested = True
                 self._dock_stats["rear_tof_enabled"] = True
-                self._dock_stats["tof1_trigger"] = "vision_proximity"
-                self._dock_stats["tof1_started_span"] = round(view.span, 4)
+                tof1_trigger = "vision_proximity" if prox_trigger else "vision_lost"
+                self._dock_stats["tof1_trigger"] = tof1_trigger
+                if prox_trigger and view is not None:
+                    self._dock_stats["tof1_started_span"] = round(view.span, 4)
                 self._dock_stats["tof1_started_at_m"] = round(to_origin, 4)
                 rear_active = self.ctrl.enable_tofs(mode=0, channels=("tof1",))
                 self._dock_stats["tof1_start_ack"] = rear_active
-                positions, reason = self._dock_transition_or_fallback(
-                    None if rear_active else "DOCK_REAR_START_FAILED"
-                )
-                if reason:
-                    status = "ABORTED"
-                    break
-                if positions is None:
-                    rear_active = False
+                if prox_trigger:
+                    positions, reason = self._dock_transition_or_fallback(
+                        None if rear_active else "DOCK_REAR_START_FAILED"
+                    )
+                    if reason:
+                        status = "ABORTED"
+                        break
+                    if positions is None:
+                        rear_active = False
+                        continue
+                    pos1, pos2 = positions
+                    ready_rear = self._dock_stats.get("approach_tof1_mm")
+                    if valid_rear_range(ready_rear):
+                        rear_range_seen = True
+                        if ready_rear <= DOCK_STOP_MM:
+                            break
                     continue
-                pos1, pos2 = positions
-                ready_rear = self._dock_stats.get("approach_tof1_mm")
-                if valid_rear_range(ready_rear) and ready_rear <= DOCK_STOP_MM:
-                    break
-                continue
-            effective_target_yaw = (
-                wrap_deg(base_effective_target_yaw + vis_dec.trim_deg)
-                if vis_dec is not None
-                else base_effective_target_yaw
-            )
+                else:
+                    if not rear_active:
+                        _, reason = self._dock_transition_or_fallback("DOCK_REAR_START_FAILED")
+                        if reason:
+                            status = "ABORTED"
+                            break
+                        continue
+                    if stop_reason := self._check_stop():
+                        status, reason = "ABORTED", stop_reason
+                        break
+                    self._send_stop(disable=False)
+                    continue
+            effective_target_yaw = base_effective_target_yaw
             if guiding:
                 effective_target_yaw = wrap_deg(dock.yaw_deg + dock_dec.trim_deg)
             yaw_err = wrap_deg(effective_target_yaw - snap.yaw_deg)
@@ -2714,18 +2860,30 @@ class VerticalTrialRunner:
                     uphill_tilt_cap_deg=x_uphill_cap,
                 )
             else:
-                deadband = 0.8 if (uphill_motor is not None or (vis_dec is not None and vis_dec.active)) else 1.5
+                deadband = (
+                    DOWNHILL_YAW_DEADBAND_DEG
+                    if downhill
+                    else (0.8 if uphill_motor is not None else 1.5)
+                )
                 yaw_err = wrap_deg(effective_target_yaw - snap.yaw_deg)
                 m1_code, m2_code = compute_straight_codes(
                     yaw_err, base_code, reverse=leg.reverse, deadband_deg=deadband
                 )
             if downhill:
                 if paired_advance:
-                    m1_code, m2_code = downhill_balance(
-                        (m1_code, m2_code), fwd_m1, fwd_m2, yaw_err, self.counts_per_meter,
-                    )
-                m1_code = min(m1_code, MIN_DRIVE_CODE)
-                m2_code = min(m2_code, MIN_DRIVE_CODE)
+                    lead = fwd_m1 - fwd_m2
+                    extreme_tol = max(0.15 * self.counts_per_meter, 0.25 * (fwd_m1 + fwd_m2) / 2)
+                    if min(fwd_m1, fwd_m2) > 0 and abs(lead) > extreme_tol and lead * (m1_code - m2_code) > 0:
+                        m1_code = m2_code = min(m1_code, m2_code)
+                if abs(yaw_err) <= DOWNHILL_YAW_DEADBAND_DEG:
+                    m1_code = min(m1_code, base_code)
+                    m2_code = min(m2_code, base_code)
+                else:
+                    max_dn = max(base_code, MIN_DRIVE_CODE + 1)
+                    m1_code = min(m1_code, max_dn)
+                    m2_code = min(m2_code, max_dn)
+                    if m1_code > base_code and m2_code > base_code:
+                        m1_code = m2_code = base_code
             stop_reason = self._check_stop()
             if stop_reason:
                 status, reason = "ABORTED", stop_reason
@@ -2933,7 +3091,8 @@ class VerticalTrialRunner:
             if dock_dec is not None:
                 sample_doc["dock"] = {**asdict(dock_dec), "steering": "guide" if guiding else "route",
                                       "target_yaw_deg": effective_target_yaw,
-                                      "frame_stamp": view.stamp if view is not None else None}
+                                      "frame_stamp": view.stamp if view is not None else None,
+                                      "span": round(view.span, 4) if view is not None else None}
                 if frames is not None and frames.previous is not None and view is not None:
                     sample_doc["dock"]["frame_gap_ms"] = round((view.stamp - frames.previous.stamp) * 1000, 2)
             if vis_dec is not None:
@@ -2947,13 +3106,23 @@ class VerticalTrialRunner:
                     "ang_deg": round(vis_obs.angle_deg, 2) if (vis_obs and vis_obs.angle_deg is not None) else None,
                     "trim_deg": vis_dec.trim_deg,
                     "raw_trim_deg": vis_dec.raw_trim_deg,
+                    "imu_yaw_snap_deg": imu_yaw_snap_deg,
                     "age_ms": vis_dec.age_ms,
                 }
             jf.write(json.dumps(sample_doc) + "\n")
             cycle += 1
             if sign_dir * fwd_avg >= target_counts - shift_allowance:
-                stop_cmd_avg = fwd_avg
-                break
+                if (returning and rear_active and valid_rear_range(rear_mm)
+                        and rear_mm > DOCK_STOP_MM and target_counts < max_extended_counts):
+                    needed = round(
+                        sign_dir * fwd_avg
+                        + max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0) * self.counts_per_meter * scale
+                    )
+                    target_counts = min(max_extended_counts, max(target_counts, needed))
+                    self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
+                else:
+                    stop_cmd_avg = fwd_avg
+                    break
             self._sleep(0.02)
 
         if stop_cmd_avg == 0.0:
@@ -3175,6 +3344,12 @@ class MockImuReader:
         self.acc_mps2 = (ax, ay, 9.20)
         self.sample_count += 20
 
+    def adjust_yaw_deg(self, delta_deg: float) -> float:
+        if not math.isfinite(delta_deg):
+            return self.yaw_deg
+        self.yaw_deg = wrap_deg(self.yaw_deg + delta_deg)
+        return self.yaw_deg
+
     def snapshot(self) -> ImuSnapshot:
         return ImuSnapshot(
             yaw_deg=self.yaw_deg,
@@ -3294,10 +3469,10 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--uphill-scale", type=float, default=DEFAULT_UPHILL_SCALE)
     parser.add_argument("--downhill-scale", type=float, default=DEFAULT_DOWNHILL_SCALE)
     parser.add_argument("--horizontal-scale", type=float, default=DEFAULT_HORIZONTAL_SCALE)
-    parser.add_argument("--cruise-code", type=int, default=14)
-    parser.add_argument("--slow-code", type=int, default=13)
-    parser.add_argument("--downhill-code", type=int, default=13)
-    parser.add_argument("--turn-code", type=int, default=13)
+    parser.add_argument("--cruise-code", type=int, default=DEFAULT_CRUISE_CODE)
+    parser.add_argument("--slow-code", type=int, default=DEFAULT_SLOW_CODE)
+    parser.add_argument("--downhill-code", type=int, default=DEFAULT_DOWNHILL_CODE)
+    parser.add_argument("--turn-code", type=int, default=DEFAULT_TURN_CODE)
     parser.add_argument("--x-uphill-wheel-ratio", type=float, default=0.988)
     parser.add_argument("--exit-dock-uphill-bonus", type=float, default=0.05)
     parser.add_argument("--x-uphill-yaw-bias-deg", type=float, default=0.0)

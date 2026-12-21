@@ -98,11 +98,25 @@ def test_downhill_limits_acceleration_of_leading_track(pair, encoders, expected)
     assert vr.downhill_balance(pair, *encoders, -4., 1000) == expected
 
 
-def test_downhill_caps_both_tracks_at_min_drive_code_under_large_yaw_error(tmp_path):
+def test_downhill_allows_single_track_steering_beyond_deadband(tmp_path):
     ctrl = DownhillReplay([(600, 400, 90, True), (900, 750, 90, True)])
-    ctrl.imu.yaw_deg = 84.0
+    ctrl.imu.yaw_deg = 89.0
+    runner_in = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, counts_per_meter=1000, downhill_scale=0.40, downhill_code=13,
+        stop_file=tmp_path / "stop", out_dir=tmp_path, sleep_fn=lambda dt: None, clock_fn=lambda: 0.,
+    )
+    log_in = io.StringIO()
+    _, st_in, r_in = runner_in._execute_straight_leg(
+        6, Leg("downhill", -0.85, 0, -90), 90., (-0.85, 2.), 0., log_in,
+    )
+    assert st_in == "OK" and r_in is None
+    samples_in = [json.loads(line) for line in log_in.getvalue().splitlines()]
+    assert samples_in and all((s["cmd"][1], s["cmd"][3]) == (13, 13) for s in samples_in)
+
+    ctrl2 = DownhillReplay([(600, 400, 90, True), (900, 750, 90, True)])
+    ctrl2.imu.yaw_deg = 84.0
     runner = vr.VerticalTrialRunner(
-        ctrl, ctrl.imu, counts_per_meter=1000, downhill_scale=0.40, downhill_code=14,
+        ctrl2, ctrl2.imu, counts_per_meter=1000, downhill_scale=0.40, downhill_code=13,
         stop_file=tmp_path / "stop", out_dir=tmp_path, sleep_fn=lambda dt: None, clock_fn=lambda: 0.,
     )
     log = io.StringIO()
@@ -112,7 +126,25 @@ def test_downhill_caps_both_tracks_at_min_drive_code_under_large_yaw_error(tmp_p
     assert status == "OK" and reason is None
     samples = [json.loads(line) for line in log.getvalue().splitlines()]
     assert samples
-    assert all(max(s["cmd"][1], s["cmd"][3]) <= vr.MIN_DRIVE_CODE for s in samples)
+    assert any((s["cmd"][1], s["cmd"][3]) == (14, 13) for s in samples)
+    assert all((s["cmd"][1], s["cmd"][3]) != (14, 14) for s in samples)
+
+    ctrl3 = DownhillReplay([(100, 100, 90, True), (600, 600, 90, True), (900, 900, 90, True)])
+    ctrl3.imu.yaw_deg = 84.0
+    runner3 = vr.VerticalTrialRunner(
+        ctrl3, ctrl3.imu, counts_per_meter=1000, downhill_scale=0.40, downhill_code=14,
+        stop_file=tmp_path / "stop", out_dir=tmp_path, sleep_fn=lambda dt: None, clock_fn=lambda: 0.,
+    )
+    log3 = io.StringIO()
+    _, st3, r3 = runner3._execute_straight_leg(
+        6, Leg("downhill", -0.85, 0, -90), 90., (-0.85, 2.), 0., log3,
+    )
+    assert st3 == "OK" and r3 is None
+    samples3 = [json.loads(line) for line in log3.getvalue().splitlines()]
+    assert samples3
+    assert all(max(s["cmd"][1], s["cmd"][3]) <= 14 for s in samples3)
+    assert (samples3[0]["cmd"][1], samples3[0]["cmd"][3]) == (14, 13)
+    assert (samples3[-1]["cmd"][1], samples3[-1]["cmd"][3]) != (14, 14)
 
 
 def test_downhill_mean_cannot_hide_excessive_skew(tmp_path):

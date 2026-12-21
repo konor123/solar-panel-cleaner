@@ -397,8 +397,8 @@ def test_cleaning_straight_retreat_reverses_30cm_ignoring_tof4(tmp_path):
     event, = runner._recoveries
     assert event["status"] == "EARLY_FINISH"
     assert event["tof4_ignored"] is True
-    assert event["max_reverse_counts"] == 300_000
-    assert min(event["reverse_counts"]) >= 300_000
+    assert event["max_reverse_counts"] == 200_000
+    assert min(event["reverse_counts"]) >= 200_000
     assert ctrl.tof4_during_retreat == 0
     assert row0["status"] == "OK"
     assert row1["action"] == "turn_across" and row1["status"] == "OK"
@@ -442,7 +442,7 @@ def test_uphill_inertia_overshoot_completes_without_retreat_stalled(tmp_path):
     event, = runner._recoveries
     assert event["status"] == "EARLY_FINISH"
     assert event["end_s"] - event["start_s"] > 2.5
-    assert min(event["reverse_counts"]) >= 300_000
+    assert min(event["reverse_counts"]) >= 200_000
 
 
 def test_downhill_retreat_re_escalates_and_holds_code_14_if_code_13_stalls_after_dropback(tmp_path):
@@ -493,7 +493,7 @@ def test_downhill_retreat_re_escalates_and_holds_code_14_if_code_13_stalls_after
     assert event["escalated_code"] == 14
     assert event["escalations"] == 2
     assert ctrl.reverse_cmds[-1] == (14, 14)
-    assert min(event["reverse_counts"]) >= 300_000
+    assert min(event["reverse_counts"]) >= 200_000
 
 
 @pytest.mark.parametrize("drift_deg,expect_ok", [(9.0, True), (16.0, False)])
@@ -602,7 +602,7 @@ def test_uphill_turn_recovery_skips_tof1_and_holds_watchdog_and_logs_raw_driver(
     event, = runner._recoveries
     assert event["status"] == "RESUMED"
     assert event["rear_check"] == "skipped_uphill_slope"
-    assert event["max_reverse_counts"] == 80_000
+    assert event["max_reverse_counts"] == 40_000
     assert ctrl.events[:4] == [
         ("send_stop", False),
         ("query_driver", vr.CMD_DRIVER_BUS4, 0.18),

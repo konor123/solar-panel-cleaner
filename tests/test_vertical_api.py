@@ -54,7 +54,7 @@ def test_build_plan_segments_tracks_vertical_n_route():
     assert segments[-1]["kind"] == "reverse_to_dock"
     assert segments[-1]["reverse"] is True
     assert segments[-1]["a"]["x"] == -3.0
-    assert segments[-1]["b"]["x"] == 1.10
+    assert segments[-1]["b"]["x"] == 1.50
 
 
 def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
@@ -168,8 +168,8 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
             assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-            assert st["vertical_config"]["uphill_scale"] == 0.98
-            assert st["vertical_config"]["downhill_scale"] == 0.45
+            assert st["vertical_config"]["uphill_scale"] == 0.95
+            assert st["vertical_config"]["downhill_scale"] == 0.50
             assert st["vertical_config"]["horizontal_scale"] == 0.70
             assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
@@ -194,18 +194,18 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert plan["length_m"] == 2.0
         assert plan["width_m"] == 3.0
         vp = plan["vertical_params"]
-        assert vp["dock_exit_m"] == 0.35
-        assert vp["uphill_scale"] == 0.98
-        assert vp["downhill_scale"] == 0.45
+        assert vp["dock_exit_m"] == 0.20
+        assert vp["uphill_scale"] == 0.95
+        assert vp["downhill_scale"] == 0.50
         assert vp["horizontal_scale"] == 0.70
         assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
         assert vp["x_uphill_yaw_bias_deg"] == 0.0
         assert vp["reverse_arc_turn"] is False
-        assert vp["cruise_code"] == 14
-        assert vp["slow_code"] == 13
-        assert vp["downhill_code"] == 13
-        assert vp["turn_code"] == 13
+        assert vp["cruise_code"] == 15
+        assert vp["slow_code"] == 14
+        assert vp["downhill_code"] == 14
+        assert vp["turn_code"] == 14
         assert vp["vision_lane_mode"] == "assist"
         assert vp["vision_max_trim_deg"] == 2.5
         assert vp["vision_seam_cooldown_s"] == 1.5
@@ -282,8 +282,8 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200
         assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-        assert live_st["vertical_config"]["uphill_scale"] == 0.98
-        assert live_st["vertical_config"]["downhill_scale"] == 0.45
+        assert live_st["vertical_config"]["uphill_scale"] == 0.95
+        assert live_st["vertical_config"]["downhill_scale"] == 0.50
         assert live_st["vertical_config"]["horizontal_scale"] == 0.70
         assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"
@@ -293,7 +293,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert live_st["square_job"]["state"] == "RUNNING"
         prog = live_st["square_job"]["progress"]
         assert prog["kind"] == "uphill"
-        assert prog["vertical_pos"]["x_m"] == -0.35
+        assert prog["vertical_pos"]["x_m"] == -0.2
         assert prog["vertical_pos"]["y_m"] == 1.0
         assert prog["vision"] == {
             "cam": "front",
@@ -310,7 +310,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
 
         code, ls = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/live-state")
         assert code == 200
-        assert ls["pose"]["x"] == -0.35 and ls["pose"]["y"] == 1.0
+        assert ls["pose"]["x"] == -0.2 and ls["pose"]["y"] == 1.0
         assert len(ls["points"]) == 1 and ls["points"][0]["seq"] == 1
         code, ls_after = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/live-state?after=1")
         assert code == 200 and ls_after["points"] == []
@@ -721,7 +721,7 @@ def test_vertical_api_interruption_progress_and_summary(tmp_path: Path, action):
     assert code == 200
     st = ctrl.coverage_status()
     assert st["square_job"]["progress"]["kind"] == "STOPPED_FAULT"
-    assert st["square_job"]["progress"]["vertical_pos"]["x_m"] == -1.35
+    assert st["square_job"]["progress"]["vertical_pos"]["x_m"] == -1.2
     assert st["square_job"]["progress"]["vertical_pos"]["y_m"] == pytest.approx(0.4)
     assert st["square_job"]["result"]["front_recoveries"] == ([{"leg_idx": 10}] if action == "front_retreat" else [])
     assert st["square_job"]["result"]["safe_stop_align_x"] == {

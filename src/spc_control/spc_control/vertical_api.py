@@ -141,10 +141,10 @@ class VerticalDefaults:
     exit_dock_uphill_bonus: float = 0.05
     x_uphill_yaw_bias_deg: float = 0.0
     reverse_arc_turn: bool = False
-    cruise_code: int = 14
-    slow_code: int = 13
-    downhill_code: int = 13
-    turn_code: int = 13
+    cruise_code: int = 15
+    slow_code: int = 14
+    downhill_code: int = 14
+    turn_code: int = 14
     tof_edge_mm: int = 175
     tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S
     safe_stop_align_x: bool = True

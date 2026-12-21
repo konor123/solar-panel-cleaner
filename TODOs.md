@@ -40,8 +40,8 @@
 
 ## 세로(`Y`축) N자 주행 MVP 및 격리 제어 (`:8091`)
 
-- [x] `3 m × 2 m` 세로 N자 6차선 경로 생성기 구현 ([`vertical_route.py`](src/spc_control/spc_control/vertical_route.py), 도크 좌측 이탈 `0.35 m` → 우회전 90° → 세로 왕복 → 도크 앞 정렬 및 직선 후진 복귀)
-- [x] 온보드 독립 주행 실행기 및 현장 시험 반영 보정 구현 ([`vertical_runner.py`](src/spc_control/spc_control/vertical_runner.py): 업힐 배율 `0.98`, 다운힐 배율 `0.45`, 수평 배율 `0.70`, `X`축 상측 바퀴 차동 기본값 `0.988` + IMU 수평 보정, 하강 코드 `13` 상한·연장 제거, `ToF4` 감지 후 후진 중 `ToF4` 무시·`30 cm` 연속 활성 후퇴(하강 방향 회전 포함 `code 14` 재승격·유지, 상향 회전 `ToF1` 대기 생략, 복구 실시간 `flush`·구동기 원시 기록, 복구 방위 허용 `15°`) 및 `EARLY_FINISH` 즉시 다음 차선 회전 연계, 회전·직진 전환 정착 대기 `50 ms` 이하 제한·직진 진입 초기 구동기 조회(`180 ms`) 중간 `0x61` 유지, 연속 롤러 가동, 경사면 완화 정지 규칙 및 `reverse_to_dock` 비전·인코더 폴백, 직렬 교차 프로세스 락)
+- [x] `3 m × 2 m` 세로 N자 6차선 경로 생성기 구현 ([`vertical_route.py`](src/spc_control/spc_control/vertical_route.py), 도크 좌측 이탈 `0.20 m` → 우회전 90° → 세로 왕복 → 도크 앞 정렬 및 직선 후진 복귀)
+- [x] 온보드 독립 주행 실행기 및 현장 시험 반영 보정 구현 ([`vertical_runner.py`](src/spc_control/spc_control/vertical_runner.py): 업힐 배율 `0.95`, 다운힐 배율 `0.50`, 수평 배율 `0.70`, 기본 속도 코드 `15/14/14/14`, `X`축 상측 바퀴 차동 기본값 `0.988` + IMU 수평 보정, 직진 목표 90도 스냅 및 전방 비전 기반 IMU 드리프트 보정, 하강 `±2°` 초과 시 단일 트랙 조향 허용·연장 제거, `ToF4` 감지 후 후진 중 `ToF4` 무시·`20 cm` 연속 활성 후퇴(하강 방향 회전 `10 cm`·`code 14` 재승격·유지, 상향·평지 비청소 `4 cm`, 상향 회전 `ToF1` 대기 생략, 복구 실시간 `flush`·구동기 원시 기록, 복구 방위 허용 `15°`) 및 `EARLY_FINISH` 즉시 다음 차선 회전 연계, 회전·직진 전환 정착 대기 `50 ms` 이하 제한·직진 진입 초기 구동기 조회(`180 ms`) 중간 `0x61` 유지, 연속 롤러 가동, 경사면 완화 정지 규칙 및 `reverse_to_dock` 비전 소실 시 `ToF1` 활성화·범위 초과 유지·동적 한도 연장, 직렬 교차 프로세스 락)
 - [x] AI-CR02 ToF 모드·시작·정지 opcode(`0x10`–`0x42`) 확장 ([`ai_cr02.py`](src/spc_hw_bridge/spc_hw_bridge/ai_cr02.py)) 및 부팅·대기 중 ToF 상시 활성화 유지 (`SerialTofKeeper`, 실패 백오프·UART 절단 방지)
 - [x] 온보드 `/userdata/solar_panel_cleaner_ws/trial_routes/` 격리 HTTP 제어 API(`:8091`, [`vertical_api.py`](src/spc_control/spc_control/vertical_api.py)) 배포 및 `spc-vertical-api` 서비스 기동
 - [x] Android 원격 제어 앱(`v2.2.0` Release) 및 현장 관제 대시보드 연동

@@ -5,8 +5,9 @@ import json
 import math
 
 
-DEFAULT_DOCK_EXIT_M = 0.35
+DEFAULT_DOCK_EXIT_M = 0.20
 RETURN_EXTENSION_FACTOR = 1.2
+MIN_RETURN_EXTRA_M = 1.50
 
 
 @dataclass(frozen=True)
@@ -80,7 +81,7 @@ def vertical_route(
                 )
 
     # Even lanes finish downhill at (x, 0, -90 deg). Turn right 90 deg and reverse straight to dock.
-    reverse_limit_x = dock_exit_m + RETURN_EXTENSION_FACTOR * dock_exit_m
+    reverse_limit_x = max(dock_exit_m + RETURN_EXTENSION_FACTOR * dock_exit_m, MIN_RETURN_EXTRA_M)
     route.extend([
         Leg("turn_for_reverse", x, 0.0, 180, turn_deg=-90),
         Leg("reverse_to_dock", reverse_limit_x, 0.0, 180, reverse=True),
@@ -94,7 +95,7 @@ def main():
         "--dock-exit-m",
         type=float,
         default=DEFAULT_DOCK_EXIT_M,
-        help="Distance from the dock origin to the first turn (default: 0.35 m)",
+        help="Distance from the dock origin to the first turn (default: 0.20 m)",
     )
     parser.add_argument("--width-x-m", type=float, default=3.0, help="Target cleaning width (default: 3.0 m)")
     parser.add_argument("--length-y-m", type=float, default=2.0, help="Target lane length (default: 2.0 m)")

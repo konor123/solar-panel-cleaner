@@ -144,7 +144,7 @@ class ReturnPlant(MockAiCr02Controller):
 
     def set_tracks(self, d1, c1, d2, c2):
         if d1 == d2 == 1:
-            endpoint = .35 if self.outbound_legs == 0 else self.travel
+            endpoint = .20 if self.outbound_legs == 0 else self.travel
             step = min(.005, max(0., endpoint - self.forward))
             self.forward += step
             self.depth += step
@@ -367,10 +367,11 @@ def test_tracking_loss_continues_route_and_reacquires(tmp_path, fault):
     else:
         assert all(phase == "search" for phase in phases[first_loss:])
         assert rows[-1]["target_counts"] == -800000
-        assert result["rear_tof_enabled"] is False
-        assert result["tof1_confirmed"] is False
+        assert result["rear_tof_enabled"] is True
+        assert result["tof1_trigger"] == "vision_lost"
+        assert result["tof1_confirmed"] is True
         assert not result["visual_pose_verified"]
-        assert result["completion_basis"] == "encoder"
+        assert result["completion_basis"] == "tof1"
 
 
 def test_reverse_front_telemetry_does_not_abort_fallback(tmp_path):
@@ -768,7 +769,7 @@ def test_expiry_before_command_uses_route_without_skipping_cycle(tmp_path, monke
         rows = [row for row in map(json.loads, stream) if row["action"] == "reverse_to_dock"]
     fallback = rows[expired[0]]
     assert fallback["dock"]["steering"] == "route" and fallback["dock"]["trim_deg"] == 0
-    assert fallback["cmd"] == [0, 13, 0, 13]
+    assert fallback["cmd"] == [0, runner.slow_code, 0, runner.slow_code]
     assert rows[expired[0] + 1]["dock"]["steering"] == "guide"
 
 
@@ -1304,3 +1305,80 @@ def test_return_rear_fallback_does_not_loop_or_ignore_stop(tmp_path, mode):
         expected = "DOCK_REAR_START_FAILED" if mode == "start_failed" else "DOCK_REAR_RANGE_UNAVAILABLE"
         assert dock["tof1_fallback_reason"] == expected
         assert len(plant.commands) == 160 and not dock["tof1_confirmed"]
+
+
+def test_vision_lost_enables_tof1_survives_far_sentinel_and_extends_past_shortfall(tmp_path):
+    class ShortfallPlant(ReturnPlant):
+        travel = 1.60
+
+        def __init__(self, imu):
+            super().__init__(imu, 0.0, None)
+            # ReturnPlant.set_tracks adds outbound travel (1.60 m), so return starts at 2.60 m.
+            self.depth = 1.00
+            self.out_of_range_hits = 0
+
+        def route(self, exit_distance):
+            return [
+                Leg("exit_dock", -exit_distance, 0., 180.),
+                Leg("shift_lane", -self.travel, 0., 180.),
+                Leg("reverse_to_dock", 0.0, 0., 180., reverse=True),
+            ]
+
+        def set_tracks(self, d1, c1, d2, c2):
+            if d1 == d2 == 1:
+                super().set_tracks(d1, c1, d2, c2)
+                return
+            assert d1 == d2 == 0
+            self.commands.append((c1, c2))
+            step = 0.01
+            self.imu.yaw_deg += 0.1 * (c2 - c1)
+            yaw = math.radians(self.imu.yaw_deg)
+            self.depth -= step * math.cos(yaw)
+            self.offset += step * math.sin(yaw)
+            self.pos1 -= 10_000
+            self.pos2 += 10_000
+            self.enabled = True
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof1":
+                dist_mm = round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+                if dist_mm > 2000:
+                    self.out_of_range_hits += 1
+                    return 8190
+                return dist_mm
+            return super().query_tof(ch_name, timeout_s)
+
+        def latest(self):
+            if not self.returning:
+                return None
+            # Initially visible from afar, then lost before entering 2 m ToF1 range.
+            if self.depth > 2.50:
+                return DockView(self.time, 0.50, 0.65, 0.04, 0.0)
+            return None
+
+    imu = MockImuReader()
+    plant = ShortfallPlant(imu)
+    runner = VerticalTrialRunner(
+        plant, imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
+        out_dir=tmp_path, stop_file=tmp_path / "stop",
+        counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+        clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=0.05,
+    )
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    summary = runner.run()
+    dock = summary["dock_return"]
+    assert summary["status"] == "COMPLETED", summary["abort_reason"]
+    assert dock["rear_tof_enabled"] is True
+    assert dock["tof1_trigger"] == "vision_lost"
+    assert dock["tof1_out_of_range_count"] > 0
+    assert "tof1_fallback_reason" not in dock
+    assert dock["tof1_extended_counts"] > 0
+    assert dock["tof1_confirmed"] is True
+    assert dock["completion_basis"] == "tof1"
+    with open(summary["files"]["jsonl"]) as stream:
+        rev = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
+    assert rev
+    assert any(r["dock"]["span"] == pytest.approx(0.04) for r in rev)
+    lost_rows = [r for r in rev if r["dock"]["steering"] == "route"]
+    assert lost_rows and all(r["dock"]["target_yaw_deg"] == 0.0 for r in lost_rows)
+    assert any(r["cmd"] == [0, 13, 0, 13] for r in rev if (r.get("tof_mm", {}).get("tof1") or 9999) <= 350)

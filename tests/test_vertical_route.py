@@ -7,22 +7,23 @@ from spc_control.vertical_route import compute_even_lane_count, vertical_route
 
 def test_default_route_six_even_lanes_and_direct_reverse_return():
     route = vertical_route()
-    assert route == vertical_route(0.35, width_x_m=3.0, length_y_m=2.0, brush_width_m=0.50)
+    assert route == vertical_route(0.20, width_x_m=3.0, length_y_m=2.0, brush_width_m=0.50)
     assert len(route) == 25
     assert [(p.x_m, p.y_m, p.yaw_deg) for p in route[:3]] == [
-        (-0.35, 0.0, 180),
-        (-0.35, 0.0, 90),
-        (-0.35, 2.0, 90),
+        (-0.20, 0.0, 180),
+        (-0.20, 0.0, 90),
+        (-0.20, 2.0, 90),
     ]
     lanes = [leg for leg in route if leg.action in ("uphill", "downhill")]
     assert len(lanes) == 6
     assert [leg.y_m for leg in lanes] == [2.0, 0.0] * 3
-    assert [leg.x_m for leg in lanes] == pytest.approx([-0.35 - 0.50 * i for i in range(6)])
+    assert [leg.x_m for leg in lanes] == pytest.approx([-0.20 - 0.50 * i for i in range(6)])
     assert lanes[0].x_m - lanes[-1].x_m + 0.50 == pytest.approx(3.0)
     assert [(p.action, p.x_m, p.y_m, p.yaw_deg, p.turn_deg, p.reverse) for p in route[-2:]] == [
-        ("turn_for_reverse", -2.85, 0.0, 180, -90, False),
-        ("reverse_to_dock", pytest.approx(0.77), 0.0, 180, 0, True),
+        ("turn_for_reverse", -2.70, 0.0, 180, -90, False),
+        ("reverse_to_dock", pytest.approx(1.50), 0.0, 180, 0, True),
     ]
+    assert vertical_route(dock_exit_m=0.20)[-1].x_m == pytest.approx(1.50)
 
 
 @pytest.mark.parametrize(
