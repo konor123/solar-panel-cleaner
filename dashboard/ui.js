@@ -2,6 +2,31 @@ const $=id=>document.getElementById(id), txt=(id,t)=>$(id).textContent=t, num=v=
 const companyCi=$('companyCi')
 companyCi.addEventListener('load',()=>{companyCi.hidden=false})
 if(companyCi.naturalWidth>0)companyCi.hidden=false
+const themeQuery=matchMedia('(prefers-color-scheme: dark)')
+const themeBtn=$('theme')
+let themePref=null
+try{
+ const saved=localStorage.getItem('theme')
+ if(saved==='dark'||saved==='light')themePref=saved
+}catch{}
+function activeDark(){return themePref?themePref==='dark':themeQuery.matches}
+function applyTheme(){
+ const dark=activeDark()
+ if(themePref)document.documentElement.dataset.theme=themePref
+ else delete document.documentElement.dataset.theme
+ if(themeBtn){
+  themeBtn.setAttribute('aria-pressed',String(dark))
+  themeBtn.title=dark?'라이트 모드로 전환':'다크 모드로 전환'
+ }
+ if(themePref)for(const m of document.querySelectorAll('meta[name="theme-color"]'))m.content=dark?'#11262f':'#ffffff'
+}
+applyTheme()
+themeQuery.addEventListener('change',()=>{if(!themePref)applyTheme()})
+if(themeBtn)themeBtn.onclick=()=>{
+ themePref=activeDark()?'light':'dark'
+ try{localStorage.setItem('theme',themePref)}catch{}
+ applyTheme()
+}
 if(location.hash){sessionStorage.setItem('key',location.hash.slice(1));history.replaceState(null,'','/')}
 let live={},trail=[],job,plan,planSegments=[],link,busy=false,auth=false,now=0
 async function api(path,data){
