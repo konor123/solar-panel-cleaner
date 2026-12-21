@@ -1929,7 +1929,7 @@ class VerticalTrialRunner:
         """Halt without disabling tracks, pause roller, and actively reverse off the edge."""
         self._send_stop(disable=False, stop_roller=True)
         edge = f"TOF_EDGE:TOF4={first_mm}"
-        cleaning_straight = not leg.reverse and leg.action in ("uphill", "downhill")
+        early_finish_straight = not leg.reverse and leg.action in ("uphill", "downhill", "shift_lane")
         prior_attempts = sum(1 for r in self._recoveries if r["leg_idx"] == idx)
         event: dict[str, Any] = {
             "leg_idx": idx, "action": leg.action, "first_mm": first_mm, "pulses": 0, "cycles": 0,
@@ -1963,7 +1963,7 @@ class VerticalTrialRunner:
         )
         uphill_turn = facing_uphill and leg.action.startswith("turn_")
 
-        if cleaning_straight or prior_attempts >= 1:
+        if early_finish_straight or prior_attempts >= 1:
             cap_m = RETREAT_MAX_M
         elif downhill_turn:
             cap_m = RETREAT_DOWNHILL_TURN_MAX_M
@@ -2015,7 +2015,7 @@ class VerticalTrialRunner:
         cycle = 0
 
         try:
-            if cleaning_straight:
+            if early_finish_straight:
                 event["rear_check"] = "skipped_traversed_path"
             elif downhill_turn:
                 event["rear_check"] = "skipped_downhill_slope"
@@ -2108,7 +2108,7 @@ class VerticalTrialRunner:
                 event["reverse_counts"] = [moved[0], moved[1]]
 
                 tof_doc: dict[str, int | None] = {}
-                if rear is not None or (not cleaning_straight and not downhill_turn and not uphill_turn):
+                if rear is not None or (not early_finish_straight and not downhill_turn and not uphill_turn):
                     tof_doc["tof1"] = rear
                 jf.write(json.dumps({
                     "t_s": round(self._clock() - run_t0, 3), "leg_idx": idx,
@@ -2151,7 +2151,7 @@ class VerticalTrialRunner:
         self._tof_counts.pop("tof4", None)
         self._tof_since.pop("tof4", None)
         event["tof4_ignored"] = True
-        if cleaning_straight:
+        if early_finish_straight:
             event.update(status="EARLY_FINISH", end_s=round(self._clock() - run_t0, 3))
             return positions, None, True
         event.update(status="RESUMED", end_s=round(self._clock() - run_t0, 3))

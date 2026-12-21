@@ -713,3 +713,167 @@ def test_repeated_turn_edge_continues_reversing_up_to_limit(tmp_path):
     assert [e["attempt"] for e in runner._recoveries] == [1, 2, 3]
     assert [e["status"] for e in runner._recoveries] == ["RESUMED", "RESUMED", "RESUMED"]
     assert [e["max_reverse_counts"] for e in runner._recoveries] == [100_000, 200_000, 200_000]
+
+
+def test_shift_lane_edge_reverses_and_immediately_turns_into_vertical_lane(tmp_path):
+    class ShiftEdgePlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, action="shift_lane")
+            self.in_retreat = False
+            self.tof4_during_retreat = 0
+            self.shift_fwd_after_retreat = False
+            self.turn_started = False
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels:
+                raise AssertionError("ToF1 must not be enabled for shift_lane traversed-path recovery")
+            return super().enable_tofs(mode, channels)
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == "tof4" and self.in_retreat:
+                self.tof4_during_retreat += 1
+            if ch_name == "tof4" and self.edge:
+                if self.detected_at is None:
+                    self.detected_at = len(self.motion)
+                return 900
+            return super().query_tof(ch_name, timeout_s)
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                self.in_retreat = True
+                assert not self.rear_on
+                assert self.roller_level == 0
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+                return
+            if self.in_retreat and d1 != d2:
+                self.in_retreat = False
+                self.turn_started = True
+                self.edge = False
+            elif self.in_retreat and d1 == d2 == 1 and not self.turn_started:
+                self.shift_fwd_after_retreat = True
+            elif not self.turn_started and self.pos1 >= 250_000:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = ShiftEdgePlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    route = [
+        vr.Leg("shift_lane", -0.8, 2.5, 180),
+        vr.Leg("turn_into_lane", -0.8, 2.5, -90, turn_deg=90),
+        vr.Leg("downhill", -0.8, 0.0, -90),
+    ]
+    runner._build_route = lambda: route
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    assert summary["legs_completed"] == summary["legs_total"] == 3
+    assert [r["action"] for r in summary["legs"]] == ["shift_lane", "turn_into_lane", "downhill"]
+    assert all(r["status"] == "OK" for r in summary["legs"])
+    event, = summary["front_recoveries"]
+    assert event["action"] == "shift_lane"
+    assert event["status"] == "EARLY_FINISH"
+    assert event["rear_check"] == "skipped_traversed_path"
+    assert event["tof4_ignored"] is True
+    assert event["max_reverse_counts"] == 200_000
+    assert min(event["reverse_counts"]) >= 200_000
+    assert ctrl.tof4_during_retreat == 0
+    assert not ctrl.shift_fwd_after_retreat
+    assert ctrl.turn_started
+    assert ctrl.starts == 1
+    assert runner._shift_coast == 0.0
+    assert ctrl.stopped_cleanly and not ctrl.rear_on
+
+
+def test_shift_lane_edge_clamps_reverse_to_forward_progress_and_keeps_exit_dock_resumed(tmp_path):
+    class ShortShiftPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, action="shift_lane")
+            self.turned = False
+            self.max_fwd = 0
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels:
+                raise AssertionError("ToF1 must not be enabled for shift_lane traversed-path recovery")
+            return super().enable_tofs(mode, channels)
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                if not self.reversals:
+                    self.max_fwd = min(self.pos1, -self.pos2)
+                assert not self.rear_on
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+                return
+            if d1 != d2:
+                self.turned = True
+                self.edge = False
+            elif not self.turned and self.pos1 >= 100_000:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    shift_ctrl = ShortShiftPlant(tmp_path / "stop_shift")
+    shift_runner = vr.VerticalTrialRunner(
+        shift_ctrl, shift_ctrl.imu, out_dir=tmp_path / "shift", stop_file=shift_ctrl.stop,
+        vision_lane_mode="off", counts_per_meter=1_000_000, clock_fn=lambda: shift_ctrl.now,
+        sleep_fn=lambda dt: setattr(shift_ctrl, "now", shift_ctrl.now + dt),
+    )
+    shift_runner._build_route = lambda: [
+        vr.Leg("shift_lane", -0.8, 0.0, 180),
+        vr.Leg("turn_into_lane", -0.8, 0.0, 90, turn_deg=-90),
+        vr.Leg("uphill", -0.8, 2.0, 90),
+    ]
+    shift_summary = shift_runner.run()
+    assert shift_summary["status"] == "COMPLETED"
+    assert shift_summary["legs_completed"] == shift_summary["legs_total"] == 3
+    assert all(r["status"] == "OK" for r in shift_summary["legs"])
+    shift_event, = shift_summary["front_recoveries"]
+    assert shift_event["status"] == "EARLY_FINISH"
+    assert shift_event["rear_check"] == "skipped_traversed_path"
+    assert 100_000 <= shift_event["max_reverse_counts"] < 200_000
+    assert shift_event["max_reverse_counts"] == shift_ctrl.max_fwd
+
+    class ExitDockPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, turn=True, action="exit_dock")
+            self.tof1_enabled = False
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels:
+                self.tof1_enabled = True
+            return super().enable_tofs(mode, channels)
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                assert self.rear_on
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                self.edge = False
+                vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+                return
+            if not self.reversals and self.pos1 >= 80_000:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    exit_ctrl = ExitDockPlant(tmp_path / "stop_exit")
+    exit_runner = vr.VerticalTrialRunner(
+        exit_ctrl, exit_ctrl.imu, out_dir=tmp_path / "exit", stop_file=exit_ctrl.stop,
+        vision_lane_mode="off", counts_per_meter=1_000_000, clock_fn=lambda: exit_ctrl.now,
+        sleep_fn=lambda dt: setattr(exit_ctrl, "now", exit_ctrl.now + dt),
+    )
+    exit_runner._build_route = lambda: [vr.Leg("exit_dock", -0.2, 0.0, 180)]
+    exit_summary = exit_runner.run()
+    assert exit_summary["status"] == "COMPLETED"
+    assert exit_ctrl.tof1_enabled
+    exit_event, = exit_summary["front_recoveries"]
+    assert exit_event["action"] == "exit_dock"
+    assert exit_event["status"] == "RESUMED"
+    assert exit_event["max_reverse_counts"] == 40_000
