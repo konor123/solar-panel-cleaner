@@ -202,6 +202,7 @@ class DockReturnGuide:
         self.exit_distance_m = exit_distance_m
         self.exit_range_mm = exit_range_mm
         self.center_u = center_u
+        self._rejected_stamp = None
         self.reset_tracking()
 
     def reset_tracking(self):
@@ -215,7 +216,10 @@ class DockReturnGuide:
             return DockDecision("stop", fault="DOCK_INVALID_HEADING")
         if frames.error:
             return DockDecision("search", fault=frames.error)
-        if frames.previous is not None and frames.previous.fresh(now) and frames.previous.stamp >= since:
+        if frames.current is not None and frames.current.stamp == self._rejected_stamp:
+            return DockDecision("search")
+        if (frames.previous is not None and frames.previous.stamp != self._rejected_stamp
+                and frames.previous.fresh(now) and frames.previous.stamp >= since):
             self.update(frames.previous, now, remaining_m, since, yaw_deg, rear_mm)
         return self.update(frames.current, now, remaining_m, since, yaw_deg, rear_mm)
 
@@ -241,6 +245,7 @@ class DockReturnGuide:
                           or abs(sample.u - self.last.u) > .10
                           or abs(sample.v - self.last.v) > .08
                           or abs(sample.roll - self.last.roll) > 8.):
+            self._rejected_stamp = sample.stamp
             self.reset_tracking()
             return DockDecision("search")
         self.locked = True

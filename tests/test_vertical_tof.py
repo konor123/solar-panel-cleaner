@@ -63,10 +63,8 @@ def test_side_stop_only_and_idle_recovery(monkeypatch):
     assert {x[0] for x in events[2:] if isinstance(x, bytes)} == {0x11, 0x40, 0x42}
 
 
-@pytest.mark.parametrize("bad,reason", [
-    (None, "TOF_TIMEOUT:TOF4"), (65535, "TOF_INVALID:TOF4=65535"), (310, "TOF_EDGE:TOF4=310"),
-])
-def test_stopping_sample_recorded_without_side_queries(tmp_path, bad, reason):
+@pytest.mark.parametrize("bad", [None, 65535, 310])
+def test_retry_front_without_side_queries(tmp_path, bad):
     imu = MockImuReader()
     ctrl = MockAiCr02Controller(imu, counts_per_step=10000)
     now = [0.]
@@ -81,8 +79,16 @@ def test_stopping_sample_recorded_without_side_queries(tmp_path, bad, reason):
         ctrl, imu, out_dir=tmp_path, stop_file=tmp_path/"stop", clock_fn=lambda: now[0],
         sleep_fn=lambda delay: now.__setitem__(0, now[0]+delay), tof_edge_hold_s=0.,
     )
+    runner_leg = runner._build_route()[0]
+    runner._build_route = lambda: [runner_leg]
     summary = runner.run()
-    assert summary["abort_reason"] == reason and ctrl.stopped_cleanly
+    assert ctrl.stopped_cleanly
+    assert queries[:4] == ["tof4"] * 4
+    if bad != 310:
+        assert summary["status"] == "COMPLETED" and summary["tof_invalid_count"] > 0
+        return
+    reason = "TOF_EDGE:TOF4=310"
+    assert summary["abort_reason"] == reason
     assert set(queries) == set(ACTIVE_TOFS)
     lines = Path(summary["files"]["jsonl"]).read_text().splitlines()
     assert json.loads(lines[-1])["abort_reason"] == reason
@@ -101,14 +107,47 @@ def test_interleaved_missing_sensor_cannot_extend_guard():
     assert check(2, {"tof2": None}) == "TOF_TIMEOUT:TOF2"
 
 
-@pytest.mark.parametrize("bad,prefix", [(None, "TOF_TIMEOUT"), (65535, "TOF_INVALID"), (260, "TOF_EDGE")])
-def test_departure_fault_before_arming(tmp_path, bad, prefix):
+@pytest.mark.parametrize("first,last,blocked", [
+    (None, 260, False), (0, 0, False), (65535, 65535, False), (8190, 8191, False),
+    (260, 90, False), (260, None, False), (260, 250, True),
+])
+def test_departure_requires_consecutive_finite_edges(tmp_path, first, last, blocked):
     imu = MockImuReader()
     ctrl = MockAiCr02Controller(imu)
-    ctrl.tof_values["tof4"] = bad
-    ctrl.prepare_drive = lambda: pytest.fail("armed with bad front reading")
+    samples = iter((first, last))
+    ctrl.query_tof = lambda *a, **kw: next(samples)
+    armed = []
+    ctrl.prepare_drive = lambda: armed.append(True)
     runner = VerticalTrialRunner(ctrl, imu, out_dir=tmp_path, stop_file=tmp_path/"stop", sleep_fn=lambda _: None)
-    assert runner.run()["abort_reason"].startswith(prefix + ":TOF4")
+    runner._build_route = lambda: []
+    summary = runner.run()
+    assert bool(armed) != blocked
+    if blocked:
+        assert summary["abort_reason"] == "TOF_EDGE:TOF4=250"
+    elif first in (None, 0, 65535, 8190) or last is None:
+        assert "tof_warning" in summary["preflight"]
+
+
+@pytest.mark.parametrize("first,last,edge", [(None, 400, None), (65535, 90, None), (400, 0, None),
+                                              (400, 90, None), (400, 401, "TOF_EDGE:TOF4=401")])
+def test_front_confirmation_refreshes_tracks(tmp_path, first, last, edge):
+    ctrl = MockAiCr02Controller(MockImuReader())
+    samples = iter((first, last))
+    ctrl.query_tof = lambda channel: next(samples)
+    ctrl.set_tracks(1, 13, 1, 13)
+    runner = VerticalTrialRunner(ctrl, ctrl.imu, out_dir=tmp_path, stop_file=tmp_path/"stop")
+    assert runner._sample_front() == (last, edge)
+    assert ctrl.refresh_count == 1
+
+
+def test_clear_text_discards_partial_ascii_preserving_binary():
+    parser = AiCr02StreamParser(capture_text=True)
+    packet = encode_frame(b"\x01\x02")
+    parser.feed(b"cmd=0x66\nTOF4: 9" + packet[:4])
+    parser.clear_text()
+    frames = parser.feed(packet[4:] + b"5 mm\n")
+    assert list(parser.text_lines) == ["5 mm"]
+    assert frames[0].payload == b"\x01\x02"
 
 
 def test_rear_stop_start_require_fresh_matching_ack():

@@ -880,12 +880,12 @@ def test_choose_safe_stop_x_yaw_directions():
 @pytest.mark.parametrize(
     "target_leg_idx,mode,expected_prefix",
     [
-        (2, "tof_edge_high", "TOF_INVALID:TOF4=65535"),
+        (2, "tof_edge_high", None),
         (6, "tof_edge_400", "TOF_EDGE:TOF4=400"),
         (6, "stop_file", "STOP_FILE_TRIGGERED"),
     ],
 )
-def test_front_hazard_blocks_pivot_but_operator_stop_still_aligns(tmp_path, target_leg_idx, mode, expected_prefix):
+def test_invalid_front_continues_but_confirmed_turn_edge_and_stop_are_handled(tmp_path, target_leg_idx, mode, expected_prefix):
     imu = MockImuReader()
     stop_file = tmp_path / "stop"
     t = [0.0]
@@ -927,17 +927,19 @@ def test_front_hazard_blocks_pivot_but_operator_stop_still_aligns(tmp_path, targ
         settle_s=0.02,
     )
     summary = runner.run()
+    if mode == "tof_edge_high":
+        assert summary["status"] == "COMPLETED" and summary["tof_invalid_count"] > 0
+        assert not summary["front_recoveries"]
+        return
     assert summary["status"] == "ABORTED"
     assert str(summary["abort_reason"]).startswith(expected_prefix)
-    assert summary["legs_completed"] == target_leg_idx
+    assert summary["legs_completed"] == target_leg_idx + (mode == "tof_edge_400")
     info = summary["safe_stop_align_x"]
     if mode != "stop_file":
         assert not info["attempted"] and not info["performed"]
-        assert ctrl.stopped_cleanly and summary["legs"][-1]["leg_idx"] == target_leg_idx
-        if mode == "tof_edge_400":
-            assert summary["front_recoveries"][0]["pulses"] == 3
-        else:
-            assert not summary["front_recoveries"]
+        assert ctrl.stopped_cleanly and summary["legs"][-1]["leg_idx"] == target_leg_idx + 1
+        assert summary["front_recoveries"][0]["status"] == "EARLY_FINISH"
+        assert summary["front_recoveries"][-1]["action"].startswith("turn")
         return
     assert info["attempted"] is True and info["performed"] is True and info["status"] == "OK"
     assert abs(wrap_deg(0.0 - imu.yaw_deg)) <= 5.0
@@ -1043,3 +1045,112 @@ def test_safe_stop_align_skips_unsafe_faults_and_honors_hard_stop(tmp_path):
     assert s3["safe_stop_align_x"]["performed"] is True
     assert s3["safe_stop_align_x"]["status"] == "HARD_STOP_FILE"
     assert ctrl3.stopped_cleanly is True
+
+
+@pytest.mark.parametrize("yaw", [20., 90.])
+def test_turn_stall_escalates_from_thirteen_to_fifteen(tmp_path, yaw):
+    from io import StringIO
+    codes = []
+    now = [0.]
+
+    class Stall(MockAiCr02Controller):
+        def set_tracks(self, d1, c1, d2, c2):
+            assert c1 == c2
+            codes.append(c1)
+            if c1 == 15:
+                self.imu.yaw_deg = yaw
+
+    ctrl = Stall(MockImuReader())
+    runner = VerticalTrialRunner(ctrl, ctrl.imu, turn_code=13, stop_file=tmp_path / "stop",
+                                 clock_fn=lambda: now[0], sleep_fn=lambda _: now.__setitem__(0, now[0] + .5))
+    _, status, _ = runner._execute_turn_leg(0, Leg("turn_across", 0., 0., 180., turn_deg=yaw),
+                                            yaw, 0., StringIO())
+    assert status == "OK" and codes == [13, 13, 13, 14, 14, 14, 15]
+
+
+def test_second_signal_during_align_immediately_hard_stops(tmp_path, monkeypatch):
+    import signal
+    handlers = {}
+    monkeypatch.setattr(signal, "signal", lambda sig, fn: handlers.__setitem__(sig, fn))
+
+    class Stop(MockAiCr02Controller):
+        align_commands = 0
+
+        def set_tracks(self, *cmd):
+            super().set_tracks(*cmd)
+            if runner._in_safe_stop_align:
+                self.align_commands += 1
+                handlers[signal.SIGTERM](signal.SIGTERM, None)
+            else:
+                self.imu.yaw_deg = -90.
+                handlers[signal.SIGINT](signal.SIGINT, None)
+
+    ctrl = Stop(MockImuReader())
+    runner = VerticalTrialRunner(ctrl, ctrl.imu, out_dir=tmp_path, stop_file=tmp_path / "stop",
+                                 clock_fn=lambda: 0., sleep_fn=lambda _: None, safe_stop_align_x=True)
+    result = runner.run()
+    assert result["safe_stop_align_x"]["status"] == "HARD_STOP_SIGNAL"
+    assert ctrl.align_commands == 1 and ctrl.stopped_cleanly
+
+
+def test_imu_timeout_uses_gyro_even_with_fresh_acceleration(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+    from spc_control import vertical_runner as vr
+
+    port = SimpleNamespace(reset_input_buffer=lambda: None)
+    monkeypatch.setattr(vr, "serial", SimpleNamespace(Serial=lambda *a, **kw: port))
+    monkeypatch.setattr(vr.time, "monotonic", lambda: 10.)
+    imu = vr.Imu760Reader()
+    imu._last_rx_mono = 10.
+    imu._last_gyro_mono = 8.
+    runner = VerticalTrialRunner(MockAiCr02Controller(imu), imu, stop_file=tmp_path / "stop")
+    assert runner._check_stop() is None and runner._check_hard_stop() is None
+    imu._last_gyro_mono = 7.99
+    assert runner._check_stop() == "IMU_TIMEOUT:2.01s"
+    assert runner._check_hard_stop().startswith("IMU_INVALID:")
+
+
+def test_driver_fault_streak_is_per_motor_and_resets_on_zero(tmp_path):
+    from dataclasses import replace
+    ctrl = MockAiCr02Controller(MockImuReader())
+    runner = VerticalTrialRunner(ctrl, ctrl.imu, stop_file=tmp_path / "stop")
+    ok = ctrl.query_driver(CMD_DRIVER_BUS4)
+    bad = replace(ok, fault=5)
+    other = replace(bad, bus_cmd=CMD_DRIVER_BUS5)
+    for sample in (bad, other, bad, ok, bad, bad):
+        assert runner._driver_fault(sample) is None
+    assert runner._driver_fault(bad) == "DRIVER_FAULT:m1=5"
+
+
+@pytest.mark.parametrize("mode", ["late", "stationary", "backwards"])
+def test_exit_dock_motion_grace_and_sign_check(tmp_path, mode):
+    from io import StringIO
+
+    now = [0.]
+    commands = []
+
+    class Probe(MockAiCr02Controller):
+        def set_tracks(self, d1, c1, d2, c2):
+            commands.append((now[0], c1, c2))
+            if mode == "late" and now[0] >= 4.:
+                super().set_tracks(d1, c1, d2, c2)
+            if mode == "backwards":
+                self.pos1, self.pos2 = -11000, 11000
+
+    ctrl = Probe(MockImuReader(), counts_per_step=20000)
+    runner = VerticalTrialRunner(
+        ctrl, ctrl.imu, stop_file=tmp_path / "stop", horizontal_scale=1., counts_per_meter=1_000_000,
+        x_uphill_wheel_ratio=1., exit_dock_uphill_bonus=0., settle_s=0.,
+        clock_fn=lambda: now[0], sleep_fn=lambda dt: now.__setitem__(0, now[0] + (1. if dt else 0.)),
+    )
+    _, status, reason = runner._execute_straight_leg(
+        0, Leg("exit_dock", -.10, 0., 180.), 0., (0., 0.), 0., StringIO(),
+    )
+    if mode == "backwards":
+        assert now[0] == 6. and reason.startswith("ENCODER_SIGN_MISMATCH")
+    else:
+        assert all(c1 == c2 == (13 if stamp < 4. else 14) for stamp, c1, c2 in commands)
+        if mode == "stationary":
+            assert now[0] == 8. and reason.startswith("NO_ENCODER_MOTION")
+        else:
+            assert status == "OK" and reason is None

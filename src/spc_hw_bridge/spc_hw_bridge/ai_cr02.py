@@ -150,6 +150,11 @@ class AiCr02StreamParser:
             start = end + len(FRAME_HEADER)
         return total_len
 
+    def clear_text(self) -> None:
+        """Discard both complete and partial ASCII replies between queries."""
+        self.text_lines.clear()
+        self._text_buf.clear()
+
     def end_of_stream(self) -> int:
         """Discard partial input at EOF/disconnect and return the pending frame byte count."""
         discarded = len(self._buf)

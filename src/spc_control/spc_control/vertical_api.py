@@ -327,7 +327,7 @@ def _systemd_unit_active(unit_name: str) -> bool:
     lines = [line.strip() for line in proc.stdout.splitlines() if line.strip()]
     if not lines:
         return False
-    return lines[0] in ("active", "activating", "deactivating") and (len(lines) < 2 or lines[1] == "running")
+    return lines[0] in ("active", "activating", "deactivating") and (len(lines) < 2 or lines[1] not in ("dead", "failed"))
 
 
 def _systemd_unit_stopper(unit_name: str) -> None:
@@ -519,6 +519,7 @@ class VerticalApiController:
         self._receipts: dict[str, str] = {}
         self._current_job: JobRecord | None = None
         self.preview = CameraPreview()
+        self._starting = False
         self._estop_latched = False
 
         if launcher is not None:
@@ -730,7 +731,7 @@ class VerticalApiController:
                 return 400, {"ok": False, "start_rejected": True, "error": "UNKNOWN_PLAN_ID"}
             if self._estop_latched:
                 return 409, {"ok": False, "start_rejected": True, "error": "ESTOP_LATCHED"}
-            if self._is_active_locked():
+            if self._starting or self._is_active_locked():
                 return 409, {"ok": False, "start_rejected": True, "error": "JOB_ALREADY_ACTIVE"}
 
             job_id = f"vert_{datetime.now(timezone.utc).strftime('%Y%m%dT%H%M%SZ')}_{request_id[:8]}"
@@ -740,8 +741,24 @@ class VerticalApiController:
             if self.stop_file.exists():
                 self.stop_file.unlink()
 
+            self._starting = True
+
+        try:
             if self._tof_keeper is not None:
                 self._tof_keeper.pause_and_wait(timeout_s=8.0)
+        except Exception as exc:
+            with self._lock:
+                self._starting = False
+                self._tof_keeper.resume()
+            return 500, {"ok": False, "start_rejected": True, "error": f"LAUNCH_FAILED:{exc}"}
+
+        with self._lock:
+            self._starting = False
+            if self._estop_latched or self.stop_file.exists():
+                if self._tof_keeper is not None:
+                    self._tof_keeper.resume()
+                error = "ESTOP_LATCHED" if self._estop_latched else "STOP_REQUESTED"
+                return 409, {"ok": False, "start_rejected": True, "error": error}
             try:
                 self.preview.stop()
                 self._launcher(job_id, plan, run_dir, log_path)
@@ -811,7 +828,7 @@ class VerticalApiController:
 
     def reset_estop(self) -> tuple[int, dict[str, Any]]:
         with self._lock:
-            if self._is_active_locked():
+            if self._starting or self._is_active_locked():
                 return 409, {"ok": False, "error": "JOB_ACTIVE"}
             self._estop_latched = False
             if self.stop_file.exists():
@@ -825,7 +842,14 @@ class VerticalApiController:
 
     def _trigger_stop(self, *, hard: bool = False) -> None:
         self.stop_file.parent.mkdir(parents=True, exist_ok=True)
-        self.stop_file.write_text("HARD_STOP\n" if hard else "STOP\n", encoding="utf-8")
+        if hard:
+            self.stop_file.write_text("HARD_STOP\n", encoding="utf-8")
+        else:
+            try:
+                with self.stop_file.open("x", encoding="utf-8") as stream:
+                    stream.write("STOP\n")
+            except FileExistsError:
+                pass
         try:
             self._stopper()
         except Exception:
@@ -856,7 +880,8 @@ class VerticalApiController:
             tof: dict[str, int | None] = {"2": None, "3": None, "4": None}
             tof_ages: dict[str, float | None] = {"2": None, "3": None, "4": None}
             if self._tof_keeper is not None:
-                self._tof_keeper.resume()
+                if not self._starting:
+                    self._tof_keeper.resume()
                 tof, tof_ages = self._tof_keeper.snapshot()
             return {
                 "active": False,
@@ -1037,7 +1062,7 @@ class VerticalApiController:
                     dock_result = summary_data.get("dock_return")
                     if not isinstance(dock_result, dict):
                         dock_result = {}
-                    verified = (
+                    verified = dock_result.get("stop_verified") is not False and (
                         bool(dock_result.get("tof1_confirmed"))
                         or (
                             dock_result.get("completion_basis") == "vision"
@@ -1082,7 +1107,8 @@ class VerticalApiController:
                 job.finished_outcome = outcome
 
         if not active and self._tof_keeper is not None:
-            self._tof_keeper.resume()
+            if not self._starting:
+                self._tof_keeper.resume()
             tof, tof_ages = self._tof_keeper.snapshot()
         else:
             tof_ages = {k: (0.2 if tof[k] is not None else None) for k in ("2", "3", "4")}

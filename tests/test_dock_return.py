@@ -279,8 +279,8 @@ def test_return_stop_waits_for_zero_speed(tmp_path):
 
 def test_return_stop_unverified_while_rolling(tmp_path):
     plant, summary = run_approach(tmp_path, 0., "return_rolling")
-    assert summary["status"] == "ABORTED" and summary["abort_reason"] == "DOCK_STOP_UNVERIFIED"
-    assert not summary["dock_return"]["visual_pose_verified"]
+    assert summary["status"] == "COMPLETED" and plant.return_moving_reports > 2
+    assert summary["dock_return"]["stop_verified"] is False
 
 
 @pytest.mark.parametrize("fault,expected_fault", [
@@ -373,10 +373,12 @@ def test_tracking_loss_continues_route_and_reacquires(tmp_path, fault):
         assert result["completion_basis"] == "encoder"
 
 
-def test_tof_edge_still_aborts_during_fallback(tmp_path):
+def test_reverse_front_telemetry_does_not_abort_fallback(tmp_path):
     plant, summary = run_approach(tmp_path, 0., "edge")
-    assert summary["status"] == "ABORTED" and summary["abort_reason"].startswith("TOF_EDGE")
-    assert plant.stopped_cleanly and len(plant.commands) < 160
+    assert summary["status"] == "COMPLETED"
+    assert plant.stopped_cleanly and len(plant.commands) == 160
+    with open(summary["files"]["jsonl"]) as stream:
+        assert any(s["tof_mm"].get("tof4") == 400 for s in map(json.loads, stream))
 
 
 def test_tof1_activates_only_after_vision_proximity_and_stops_extended_reverse(tmp_path):
@@ -556,15 +558,16 @@ def test_tof1_blind_vision_never_enables_rear_tof_and_reacquires_on_8190_when_ac
         assert plant.restarted and result["tof1_confirmed"] is True
         assert result["completion_basis"] == "tof1"
     elif case == "sentinel_persistent":
-        assert summary["abort_reason"] == "DOCK_REAR_RANGE_UNAVAILABLE"
+        assert summary["status"] == "COMPLETED"
+        assert result["tof1_fallback_reason"] == "DOCK_REAR_RANGE_UNAVAILABLE"
         assert plant.restarted and not result["tof1_confirmed"]
-        assert len(plant.commands) == plant.loss_at
+        assert len(plant.commands) > plant.loss_at
     else:
-        assert summary["abort_reason"] == "DOCK_REAR_UNCONFIRMED"
+        assert summary["status"] == "COMPLETED" and result["rear_unconfirmed"]
         assert not result["tof1_confirmed"]
 
 
-def test_preflight_rear_tof_stop_failure_still_aborts(tmp_path):
+def test_preflight_rear_tof_stop_failure_warns(tmp_path):
     class BadStopPlant(ReturnPlant):
         def stop_rear_tof(self):
             return False
@@ -579,9 +582,9 @@ def test_preflight_rear_tof_stop_failure_still_aborts(tmp_path):
     )
     runner._build_route = lambda: plant.route(runner.dock_exit_m)
     summary = runner.run()
-    assert summary["status"] == "ABORTED"
-    assert summary["abort_reason"] == "DOCK_REAR_STOP_FAILED"
-    assert not plant.commands
+    assert summary["status"] == "COMPLETED" and plant.commands
+    assert not summary["preflight"]["rear_stop_ack"]
+    assert summary["dock_return"]["rear_stop_warn"]
 
 
 def test_dock_vision_warms_up_during_turn_for_reverse_and_guides_immediately(tmp_path, monkeypatch, camera):
@@ -667,8 +670,9 @@ def test_dock_vision_warms_up_during_turn_for_reverse_and_guides_immediately(tmp
     )
     runner._build_route = lambda: plant.route(runner.dock_exit_m)
     result = runner.run(record_video=True)
-    assert result["status"] == "ABORTED"
-    assert result["abort_reason"] == "DOCK_FINAL_HEADING"
+    assert result["status"] == "COMPLETED"
+    assert not result["dock_return"]["final_heading_ok"]
+    assert abs(result["dock_return"]["final_heading_err_deg"]) > 1.
     assert seen_during_exit and not any(seen_during_exit)
     assert seen_during_turn and all(seen_during_turn)
     with open(result["files"]["jsonl"]) as stream:
@@ -723,8 +727,9 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, came
     runner._build_route = lambda: plant.route(runner.dock_exit_m)
     result = runner.run(record_video=True)
     dock_res = result["dock_return"]
-    assert result["status"] == "ABORTED"
-    assert result["abort_reason"] == "DOCK_FINAL_HEADING"
+    assert result["status"] == "COMPLETED"
+    assert not result["dock_return"]["final_heading_ok"]
+    assert abs(result["dock_return"]["final_heading_err_deg"]) > 1.
     assert "reference" not in dock_res and dock_res["reference_stage"] == "return_only"
     assert "DOCK_ALIGNMENT_LIMIT" not in dock_res["vision_faults"]
     assert dock_res["guided_samples"] > 0
@@ -947,22 +952,33 @@ def test_dock_guide_rejects_v_and_roll_jumps_and_supports_center_u():
 @pytest.mark.parametrize(
     "mode,expected_prefix",
     [
-        ("driver_fault", "DRIVER_FAULT:m1=7,m2=0"),
-        ("missing_ack", "DOCK_ENCODER_UNAVAILABLE"),
-        ("front_timeout", "TOF_TIMEOUT:TOF4"),
-        ("front_edge", "TOF_EDGE:TOF4=400"),
+        ("driver_fault", "DRIVER_FAULT:m1=7"),
+        ("missing_pos", "DOCK_ENCODER_UNAVAILABLE"),
+        ("missing_ack", None), ("missing_fault", None), ("transient_fault", None), ("transient_pos", None),
+        ("front_timeout", None), ("front_edge", None),
     ],
 )
-def test_return_pre_motion_interlocks_abort_before_first_command(tmp_path, mode, expected_prefix):
+def test_return_requires_position_and_rechecks_fault_before_first_command(tmp_path, mode, expected_prefix):
     imu = MockImuReader()
 
     class InterlockProbe(MockAiCr02Controller):
         commands: list[tuple[int, int]] = []
+        initial_reads = 0
 
         def query_driver(self, bus_cmd, timeout_s=0.45):
             d = super().query_driver(bus_cmd, timeout_s)
+            if bus_cmd == 0x66 and not self.commands:
+                self.initial_reads += 1
+                if mode == "transient_fault" and self.initial_reads == 1:
+                    return replace(d, fault=7)
+                if mode == "transient_pos" and self.initial_reads <= 2:
+                    return replace(d, pos=None)
             if mode == "driver_fault" and bus_cmd == 0x66:
                 return replace(d, fault=7)
+            if mode == "missing_pos" and bus_cmd == 0x67:
+                return replace(d, pos=None)
+            if mode == "missing_fault" and bus_cmd == 0x67:
+                return replace(d, fault=None)
             if mode == "missing_ack" and bus_cmd == 0x67:
                 return replace(d, ack=False)
             return d
@@ -981,6 +997,7 @@ def test_return_pre_motion_interlocks_abort_before_first_command(tmp_path, mode,
 
     ctrl = InterlockProbe(imu)
     ctrl.commands = []
+    ctrl.now = 0.
     runner = VerticalTrialRunner(
         ctrl,
         imu,
@@ -988,6 +1005,7 @@ def test_return_pre_motion_interlocks_abort_before_first_command(tmp_path, mode,
         horizontal_scale=1.0,
         stop_file=tmp_path / "stop",
         out_dir=tmp_path,
+        clock_fn=lambda: ctrl.now, sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
     )
     runner._dock_stats = {"required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0}
     _row, status, reason = runner._execute_straight_leg(
@@ -998,9 +1016,13 @@ def test_return_pre_motion_interlocks_abort_before_first_command(tmp_path, mode,
         0.0,
         io.StringIO(),
     )
-    assert status == "ABORTED"
+    assert status == ("ABORTED" if expected_prefix else "OK")
     assert reason == expected_prefix
-    assert ctrl.commands == []
+    assert bool(ctrl.commands) == (expected_prefix is None)
+    if mode in ("transient_fault", "transient_pos"):
+        assert ctrl.initial_reads == (2 if mode == "transient_fault" else 3)
+    if mode in ("missing_ack", "missing_fault"):
+        assert runner._dock_stats["missing_driver_fields"] == ["m2." + mode.split("_")[1]]
 
 
 def test_return_watchdog_refresh_keeps_enable_gap_below_500ms(tmp_path):
@@ -1119,14 +1141,8 @@ def test_return_route_fallback_steers_within_final_heading_gate_with_default_x_r
     assert abs(imu.yaw_deg) <= 1.0
 
 
-@pytest.mark.parametrize(
-    "mode,expected_reason",
-    [
-        ("missing_final_ack", "DOCK_STOP_UNVERIFIED"),
-        ("stale_imu", "IMU_TIMEOUT:0.60s"),
-    ],
-)
-def test_return_rejects_missing_final_ack_and_stale_final_imu(tmp_path, mode, expected_reason):
+@pytest.mark.parametrize("mode", ["missing_final_ack", "stale_imu", "late_imu", "persistent_fault", "stop"])
+def test_return_final_diagnostics_preserve_real_faults_and_stop(tmp_path, mode):
     imu = MockImuReader()
 
     class ConfirmProbe(MockAiCr02Controller):
@@ -1139,12 +1155,16 @@ def test_return_rejects_missing_final_ack_and_stale_final_imu(tmp_path, mode, ex
             super().send_stop(disable)
             if disable:
                 self.final = True
-                if mode == "stale_imu":
+                if mode in ("stale_imu", "late_imu"):
                     orig = self.imu.snapshot
-                    self.imu.snapshot = lambda: replace(orig(), age_s=0.60)
+                    self.imu.snapshot = lambda: replace(orig(), age_s=2.1 if mode == "late_imu" else .6)
+                if mode == "stop":
+                    (tmp_path / "stop").touch()
 
         def query_driver(self, bus_cmd, timeout_s=0.45):
             d = super().query_driver(bus_cmd, timeout_s)
+            if self.final and mode == "persistent_fault":
+                return replace(d, fault=7)
             if self.final and mode == "missing_final_ack" and bus_cmd == 0x66:
                 return replace(d, ack=False)
             return d
@@ -1172,6 +1192,115 @@ def test_return_rejects_missing_final_ack_and_stale_final_imu(tmp_path, mode, ex
         0.0,
         io.StringIO(),
     )
-    assert status == "ABORTED"
-    assert reason == expected_reason
+    if mode == "persistent_fault":
+        assert status == "ABORTED" and reason.startswith("DRIVER_FAULT:")
+    elif mode == "stop":
+        assert (status, reason) == ("ABORTED", "STOP_FILE_TRIGGERED")
+    else:
+        assert status == "OK" and reason is None
+        assert runner._dock_stats["stop_verified"] == (mode != "missing_final_ack")
+        assert bool(runner._dock_stats.get("final_imu_stale")) == (mode == "late_imu")
     assert not runner._dock_stats.get("tof1_confirmed")
+
+
+def test_rejected_jump_stays_rejected_after_previous_frame_expires():
+    guide = DockReturnGuide(None, 0., .35)
+    previous = DockView(1., .5, .6, .06, 0.)
+    jumped = replace(previous, stamp=1.15, u=.8)
+    frames = DockFrames(jumped.stamp, previous, jumped)
+    assert guide.update_frames(frames, 1.32, .5, .95, 0.).phase == "search"
+    assert guide.update_frames(frames, 1.38, .5, .95, 0.).phase == "search"
+    fresh = replace(previous, stamp=1.39)
+    assert guide.update_frames(DockFrames(fresh.stamp, jumped, fresh), 1.4, .5, .95, 0.).phase == "guide"
+
+
+@pytest.mark.parametrize("paired", [False, True])
+def test_return_steering_tapers_at_origin_before_extra_reverse(tmp_path, paired):
+    class Camera:
+        def latest(self):
+            return DockView(now[0], .54, .65, .04, 0.)
+
+    source = Camera()
+    now = [0.]
+    if paired:
+        source.snapshot = lambda: DockFrames(now[0], None, source.latest())
+    ctrl = MockAiCr02Controller(MockImuReader(), counts_per_step=20_000)
+    runner = VerticalTrialRunner(
+        ctrl, ctrl.imu, stop_file=tmp_path / "stop", horizontal_scale=1., counts_per_meter=1_000_000,
+        clock_fn=lambda: now[0], sleep_fn=lambda dt: now.__setitem__(0, now[0]+dt),
+    )
+    runner._dock_guide = DockReturnGuide(None, 0., .35)
+    runner._dock_stats = {"guided_samples": 0, "route_samples": 0}
+    log = io.StringIO()
+    _, status, _ = runner._execute_straight_leg(
+        0, Leg("reverse_to_dock", .77, 0., 180., reverse=True), 0., (-.3, 0.), 0., log, dock_source=source,
+    )
+    samples = list(map(json.loads, log.getvalue().splitlines()))
+    assert status == "OK" and samples[0]["dock"]["trim_deg"] < 0
+    past = [s for s in samples if s["fwd_counts"][2] < -300_000]
+    assert past and all(s["dock"]["trim_deg"] == 0 for s in past)
+
+
+@pytest.mark.parametrize("loss,cycles,aborted", [("both", 1, False), ("right", 10, False),
+                                                 ("both", 9, False), ("both", 10, True)])
+def test_return_encoder_loss_requires_ten_consecutive_paired_misses(tmp_path, loss, cycles, aborted):
+    class Probe(MockAiCr02Controller):
+        steps = 0
+
+        def set_tracks(self, *args):
+            self.steps += 1
+            super().set_tracks(*args)
+
+        def query_driver(self, bus_cmd, timeout_s=.45):
+            sample = super().query_driver(bus_cmd, timeout_s)
+            if self.enabled and self.steps <= cycles and (loss == "both" or bus_cmd == 0x66):
+                return replace(sample, pos=None)
+            return sample
+
+    ctrl = Probe(MockImuReader(), counts_per_step=10_000)
+    runner = VerticalTrialRunner(ctrl, ctrl.imu, stop_file=tmp_path / "stop", horizontal_scale=1.,
+                                 counts_per_meter=1_000_000, sleep_fn=lambda _: None)
+    runner._dock_stats = {"guided_samples": 0, "route_samples": 0}
+    _, status, reason = runner._execute_straight_leg(
+        0, Leg("reverse_to_dock", 0., 0., 180., reverse=True), 0., (-.2, 0.), 0., io.StringIO(),
+    )
+    assert runner._dock_stats["encoder_miss_count"] == cycles
+    assert (status, reason) == (("ABORTED", "DOCK_ENCODER_UNAVAILABLE") if aborted else ("OK", None))
+
+
+@pytest.mark.parametrize("mode", ["start_failed", "second_loss", "stop"])
+def test_return_rear_fallback_does_not_loop_or_ignore_stop(tmp_path, mode):
+    class Probe(ReturnPlant):
+        attempts = 0
+        readings = 0
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            self.attempts += 1
+            if scenario == "stop":
+                (tmp_path / "stop").touch()
+            return scenario == "second_loss"
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof1":
+                self.readings += 1
+                if self.readings in (2, 4):
+                    return None
+            return super().query_tof(ch_name, timeout_s)
+
+    scenario = mode
+    plant = Probe(MockImuReader(), 0., None)
+    runner = VerticalTrialRunner(plant, plant.imu, horizontal_scale=1., dock_source=plant,
+                                 vision_lane_mode="off", out_dir=tmp_path, stop_file=tmp_path / "stop",
+                                 counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
+                                 clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    summary = runner.run()
+    assert plant.attempts == 1
+    if scenario == "stop":
+        assert summary["abort_reason"] == "STOP_FILE_TRIGGERED"
+    else:
+        dock = summary["dock_return"]
+        assert summary["status"] == "COMPLETED" and dock["completion_basis"] == "vision"
+        expected = "DOCK_REAR_START_FAILED" if mode == "start_failed" else "DOCK_REAR_RANGE_UNAVAILABLE"
+        assert dock["tof1_fallback_reason"] == expected
+        assert len(plant.commands) == 160 and not dock["tof1_confirmed"]

@@ -475,6 +475,8 @@ def test_serial_tof_keeper_defaults_cover_mcu_fail_latency():
         ({"completion_basis": "vision", "visual_pose_verified": False}, "RETURN_UNVERIFIED"),
         ({"completion_basis": "encoder"}, "RETURN_UNVERIFIED"),
         ({"completion_basis": "tof1", "tof1_confirmed": True}, "RETURNED"),
+        ({"completion_basis": "tof1", "tof1_confirmed": True, "stop_verified": False}, "RETURN_UNVERIFIED"),
+        ({"completion_basis": "vision", "visual_pose_verified": True, "stop_verified": False}, "RETURN_UNVERIFIED"),
         ({"completion_basis": "tof1", "tof1_confirmed": False}, "RETURN_UNVERIFIED"),
         ({}, "RETURN_UNVERIFIED"),
         (None, "RETURN_UNVERIFIED"),
@@ -726,3 +728,61 @@ def test_vertical_api_interruption_progress_and_summary(tmp_path: Path, action):
         "status": "OK",
         "end_yaw_deg": -3.1,
     }
+
+
+def test_stop_does_not_downgrade_hard_stop(tmp_path):
+    controller = VerticalApiController(board_id="test", stop_file=tmp_path / "stop", stopper=lambda: None)
+    controller.trigger_estop()
+    controller.trigger_estop()
+    controller.stop_job()
+    assert controller.stop_file.read_text() == "HARD_STOP\n"
+
+
+@pytest.mark.parametrize("state,substate,expected", [
+    ("activating", "start-pre", True), ("deactivating", "stop-sigterm", True),
+    ("active", "running", True), ("active", "dead", False), ("activating", "failed", False),
+])
+def test_systemd_transitions_count_as_active(monkeypatch, state, substate, expected):
+    from types import SimpleNamespace
+    from spc_control import vertical_api as api
+
+    reply = SimpleNamespace(returncode=0, stdout=f"{state}\n{substate}\n")
+    monkeypatch.setattr(api.subprocess, "run", lambda *a, **kw: reply)
+    assert api._systemd_unit_active("test") is expected
+
+
+@pytest.mark.parametrize("estop", [True, False])
+def test_stop_cancels_start_while_keeper_is_pausing(tmp_path, estop):
+    paused, release = threading.Event(), threading.Event()
+    launched, results = [], []
+
+    class Keeper:
+        def pause_and_wait(self, timeout_s):
+            assert timeout_s == 8.
+            paused.set()
+            assert release.wait(2.)
+
+        def resume(self):
+            pass
+
+    controller = VerticalApiController(
+        board_id="test", runs_dir=tmp_path, stop_file=tmp_path / "stop", tof_keeper=Keeper(),
+        launcher=lambda *args: launched.append(args), stopper=lambda: None,
+    )
+    request = controller.create_plan({"length_m": 2., "width_m": 3.})["plan"]
+    thread = threading.Thread(target=lambda: results.append(controller.start_job(request)))
+    thread.start()
+    try:
+        assert paused.wait(1.)
+        assert controller.start_job(request)[1]["error"] == "JOB_ALREADY_ACTIVE"
+        if estop:
+            assert controller.trigger_estop()["estop"]
+        else:
+            assert controller.stop_job()["stopped"]
+        assert thread.is_alive() and controller.stop_file.exists()
+    finally:
+        release.set()
+        thread.join(2.)
+    assert not launched and not controller._starting
+    assert results[0][0] == 409
+    assert results[0][1]["error"] == ("ESTOP_LATCHED" if estop else "STOP_REQUESTED")

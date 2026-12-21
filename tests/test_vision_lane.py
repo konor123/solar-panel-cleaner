@@ -611,3 +611,19 @@ def test_vertical_runner_closed_loop_with_vision_source(tmp_path: Path):
     exit_samples = [s for s in vis_samples if s["action"] == "exit_dock"]
     assert len(exit_samples) > 0
     assert all(s["vis"]["trim_deg"] == 0.0 for s in exit_samples)
+
+
+@pytest.mark.parametrize("bad", [None, _obs("front", 1.1, valid=False), _obs("front", 0.)])
+def test_invalid_frame_discards_partial_lock_samples(bad):
+    ctrl = VisionLaneController(mode="assist", min_clean_frames=3)
+    ctrl.reset_leg("uphill")
+
+    def update(obs, now):
+        return ctrl.update({"front": obs}, leg_action="uphill", reverse=False, remaining_m=1.8,
+                           dock_exit_m=.5, yaw_deg=-90., target_yaw_deg=-90., now_s=now)
+
+    update(_obs("front", 1., offset_mm=5., angle_deg=2.), 1.)
+    assert ctrl._lock_offsets["front"] and ctrl._lock_mount_ests["front"]
+    update(bad, 1.1)
+    assert ctrl._clean_streak["front"] == 0
+    assert not ctrl._lock_offsets["front"] and not ctrl._lock_mount_ests["front"]

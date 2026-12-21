@@ -22,9 +22,9 @@ class EdgePlant(vr.MockAiCr02Controller):
         self.rear_on = False
 
     def enable_tofs(self, mode=0, channels=("tof4",)):
-        assert self.m1_code == self.m2_code == self.roller_level == 0
+        assert self.m1_code == self.m2_code == 0
         self.rear_on = True
-        return True
+        return self.failure != "start_ack"
 
     def stop_rear_tof(self):
         self.rear_on = False
@@ -39,7 +39,10 @@ class EdgePlant(vr.MockAiCr02Controller):
             assert self.rear_on and self.m1_code == self.m2_code == 0
             if self.failure == "stop":
                 self.stop.touch()
-            return {"blocked": 140, "no_range": 8190}.get(self.failure, 650)
+            return {"blocked": 140, "no_range": 8190, "timeout": None}.get(self.failure, 650)
+        if ch_name == "tof4" and self.edge and self.failure == "surface" and self.m1_code == 0:
+            self.failure = None
+            return None
         if ch_name == "tof4" and self.edge:
             if self.detected_at is None:
                 self.detected_at = len(self.motion)
@@ -48,6 +51,9 @@ class EdgePlant(vr.MockAiCr02Controller):
 
     def query_driver(self, bus_cmd, timeout_s=.45):
         sample = super().query_driver(bus_cmd, timeout_s)
+        if self.edge and self.failure == "ack":
+            self.failure = None
+            return replace(sample, ack=False)
         if self.edge and self.failure == "rolling":
             return replace(sample, speed_erpm=40)
         return sample
@@ -56,9 +62,9 @@ class EdgePlant(vr.MockAiCr02Controller):
         assert not self.stop.exists()
         self.motion.append((d1, d2))
         if d1 == d2 == 0:
-            assert self.roller_level == 0 and self.rear_on and c1 == c2 == vr.MIN_DRIVE_CODE
+            assert self.rear_on and c1 == c2 == vr.MIN_DRIVE_CODE
             self.reversals += 1
-            self.edge = False
+            self.edge = self.failure == "persistent"
             if self.failure == "mid_stop":
                 self.stop.touch()
             if self.failure == "overrun":
@@ -68,7 +74,9 @@ class EdgePlant(vr.MockAiCr02Controller):
                 return
         else:
             assert not self.rear_on
-            if len(self.motion) == 4 or (self.failure == "repeated" and self.reversals):
+            if d1 != d2 and self.roller_level:
+                self.edge = False
+            elif len(self.motion) == 4 or (self.failure == "repeated" and self.reversals):
                 self.edge = True
         super().set_tracks(d1, c1, d2, c2)
 
@@ -100,7 +108,7 @@ def test_edge_stops_retreats_and_finishes_same_leg_once(tmp_path, turn):
     assert ctrl.reversals == 1
     i = ctrl.detected_at
     assert ctrl.motion[i-1] == ctrl.motion[i+1] and ctrl.motion[i] == (0, 0)
-    assert ctrl.starts == (0 if turn else 2)
+    assert ctrl.starts == (0 if turn else 1)
     first = summary["legs"][0]
     if turn:
         assert first["yaw_end_deg"] == pytest.approx(90, abs=2.5)
@@ -109,20 +117,46 @@ def test_edge_stops_retreats_and_finishes_same_leg_once(tmp_path, turn):
         assert 54 <= first["enc_dist_avg_cm"] < 59
     samples = [json.loads(line) for line in Path(summary["files"]["jsonl"]).read_text().splitlines()]
     pulse, = [s for s in samples if s["action"] == "front_retreat"]
-    assert pulse["leg_idx"] == 0 and pulse["roller_level_cmd"] == 0
+    assert pulse["leg_idx"] == 0 and pulse["roller_level_cmd"] == (0 if turn else 10)
 
 
 @pytest.mark.parametrize("failure,pulses", [
-    ("rolling", 0), ("blocked", 0), ("no_range", 0), ("stop", 0),
-    ("stop_ack", 1), ("repeated", 1), ("stalled", 1), ("mid_stop", 1), ("overrun", 1),
+    ("rolling", 0), ("stop", 0), ("stalled", 1), ("mid_stop", 1), ("overrun", 1),
 ])
-def test_unverified_or_repeated_edge_never_pivots_or_retries(tmp_path, failure, pulses):
+def test_unsafe_motion_or_stop_never_pivots_or_retries(tmp_path, failure, pulses):
     ctrl, summary = run_edge(tmp_path, failure=failure)
     assert summary["status"] == "ABORTED" and summary["legs_completed"] == 0
     assert summary["abort_reason"].startswith("RETREAT_")
     assert not summary["safe_stop_align_x"]["attempted"]
     assert ctrl.reversals == pulses and all(a == b for a, b in ctrl.motion)
-    assert len(ctrl.motion) == ctrl.detected_at + pulses + (failure == "repeated")
+    assert len(ctrl.motion) == ctrl.detected_at + pulses
+
+
+@pytest.mark.parametrize("failure,warning", [
+    ("start_ack", "RETREAT_REAR_START_FAILED"), ("no_range", "RETREAT_REAR_OPEN"),
+    ("timeout", "RETREAT_REAR_UNVERIFIED"), ("stop_ack", "RETREAT_REAR_STOP_FAILED"),
+    ("ack", None), ("surface", None),
+])
+def test_recovery_retries_and_warns(tmp_path, failure, warning):
+    ctrl, result = run_edge(tmp_path, failure=failure)
+    assert result["status"] == "COMPLETED" and ctrl.reversals == 1
+    event, = result["front_recoveries"]
+    assert event["status"] == "RESUMED"
+    if warning:
+        assert warning in event["warnings"]
+
+
+@pytest.mark.parametrize("failure,pulses", [("blocked", 0), ("repeated", 1), ("persistent", 3)])
+def test_unresolved_cleaning_edge_finishes_and_turns(tmp_path, failure, pulses):
+    ctrl, result = run_edge(tmp_path, failure=failure)
+    assert result["status"] == "COMPLETED" and result["legs_completed"] == 2
+    assert result["front_recoveries"][-1]["status"] == "EARLY_FINISH"
+    assert ctrl.reversals == pulses and any(a != b for a, b in ctrl.motion)
+
+
+def test_unresolved_turn_edge_cannot_skip_turn(tmp_path):
+    _, result = run_edge(tmp_path, turn=True, failure="blocked")
+    assert result["status"] == "ABORTED" and result["abort_reason"] == "RETREAT_REAR_OBSTACLE"
 
 
 @pytest.mark.parametrize("mm", [None, 0, 8190, 8191, 65535])
@@ -176,6 +210,7 @@ def test_shift_accounts_for_measured_coast_without_changing_target(tmp_path):
     ("stop_ack", "DOCK_REAR_STOP_FAILED"),
     ("start_ack", "DOCK_REAR_START_FAILED"),
     ("rolling", "DOCK_REAR_TRANSITION_UNVERIFIED"),
+    ("fault", "DRIVER_FAULT:m1=7"),
 ])
 def test_rear_sentinel_restart_once_while_stopped(tmp_path, mode, reason):
     events = []
@@ -192,6 +227,8 @@ def test_rear_sentinel_restart_once_while_stopped(tmp_path, mode, reason):
 
         def query_driver(self, bus_cmd, timeout_s=.45):
             sample = super().query_driver(bus_cmd, timeout_s)
+            if mode == "fault":
+                return replace(sample, fault=7)
             return replace(sample, speed_erpm=1) if mode == "rolling" else sample
 
         def query_tof(self, ch_name, timeout_s=.22):
@@ -208,6 +245,6 @@ def test_rear_sentinel_restart_once_while_stopped(tmp_path, mode, reason):
     )
     positions, error = runner._verify_dock_transition()
     assert error == reason and positions == ((0, 0) if reason is None else None)
-    assert events == ([] if mode == "rolling" else ["stop"] if mode == "stop_ack" else ["stop", "start"])
+    assert events == ([] if mode in ("rolling", "fault") else ["stop"] if mode == "stop_ack" else ["stop", "start"])
     assert runner._dock_stats["tof1_sentinel_count"] >= 3
     assert not ctrl.enabled

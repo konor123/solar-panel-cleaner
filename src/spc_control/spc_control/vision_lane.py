@@ -732,6 +732,8 @@ class VisionLaneController:
 
         if obs is None or not is_fresh or not obs.valid or obs.angle_deg is None or obs.offset_mm is None:
             self._clean_streak[cam] = 0
+            self._lock_offsets[cam].clear()
+            self._lock_mount_ests[cam].clear()
             self._smoothed_trim_deg = 0.0
             if self._invalid_since[cam] is None:
                 self._invalid_since[cam] = now_s
