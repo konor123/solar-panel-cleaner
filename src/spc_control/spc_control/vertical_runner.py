@@ -150,6 +150,12 @@ DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
 DOCK_TOF_START_M = 1.0
 DOCK_VISION_LOSS_TOF_CYCLES = 2
+DOCK_VISION_LOSS_MIN_SPAN = 0.03
+DOCK_VISION_LOSS_MIN_FRAMES = 2
+DOCK_VISION_LOSS_MAX_ORIGIN_M = 1.5
+DOCK_TOF_STOP_CONSECUTIVE = 3
+DOCK_TOF_LOSS_CONSECUTIVE = 3
+DOCK_TOF_WARMUP_MISSES = 3
 DOCK_TOF_MAX_EXTRA_M = 1.0
 DOCK_FINAL_SLOW_MM = 350
 DOCK_SENSOR_READY_TIMEOUT_S = 3.0
@@ -2383,6 +2389,26 @@ class VerticalTrialRunner:
             return None
         return reason
 
+    def _confirm_dock_stop_tof1(
+        self, first_mm: int, *, keepalive: Any = None,
+    ) -> tuple[bool, int | None]:
+        """Require consecutive valid <= DOCK_STOP_MM readings before ending dock return."""
+        last_mm: int | None = first_mm
+        for _ in range(DOCK_TOF_STOP_CONSECUTIVE - 1):
+            if self._check_stop():
+                return False, last_mm
+            if keepalive is not None:
+                keepalive()
+            mm = self.ctrl.query_tof("tof1")
+            self._dock_stats["approach_tof1_mm"] = mm
+            last_mm = mm
+            if not (valid_rear_range(mm) and mm <= DOCK_STOP_MM):
+                self._dock_stats["tof1_stop_spike_rejected"] = (
+                    self._dock_stats.get("tof1_stop_spike_rejected", 0) + 1
+                )
+                return False, last_mm
+        return True, last_mm
+
     def _verify_dock_transition(self) -> tuple[tuple[int, int] | None, str | None]:
         """Keep the tracks stopped while ToF1 initializes on the shared serial link."""
         result, reason = self._wait_for_dock_sensors()
@@ -2536,8 +2562,11 @@ class VerticalTrialRunner:
         tracks_driving = False
         encoder_misses = 0
         seen_dock_vision = False
+        vision_seen_streak = 0
         vision_lost_streak = 0
         rear_range_seen = False
+        tof1_invalid_streak = 0
+        tof1_warmup_misses = 0
         tof1_trigger: str | None = None
         max_extended_counts = original_counts + round(DOCK_TOF_MAX_EXTRA_M * self.counts_per_meter * scale)
         imu_snap_samples: list[float] = []
@@ -2601,9 +2630,47 @@ class VerticalTrialRunner:
                     rear_stamp = self._clock()
                     self._dock_stats["approach_tof1_mm"] = rear_mm
                     if valid_rear_range(rear_mm):
-                        rear_range_seen = True
                         if rear_mm <= DOCK_STOP_MM:
-                            break
+                            keepalive = (
+                                (lambda: self._refresh_tracks_if_driving(m_dir, m1_code, m2_code))
+                                if tracks_driving
+                                else None
+                            )
+                            confirmed, rear_mm = self._confirm_dock_stop_tof1(rear_mm, keepalive=keepalive)
+                            if confirmed:
+                                rear_range_seen = True
+                                tof1_invalid_streak = 0
+                                break
+                            if stop_reason := self._check_stop():
+                                status, reason = "ABORTED", stop_reason
+                                break
+                            if valid_rear_range(rear_mm):
+                                rear_range_seen = True
+                                tof1_invalid_streak = 0
+                            elif (
+                                tof1_trigger == "vision_lost"
+                                and not rear_range_seen
+                                and rear_mm in RANGE_SENTINELS
+                            ):
+                                self._dock_stats["tof1_out_of_range_count"] = (
+                                    self._dock_stats.get("tof1_out_of_range_count", 0) + 1
+                                )
+                            elif (
+                                tof1_trigger == "vision_lost"
+                                and not rear_range_seen
+                                and rear_mm is None
+                                and tof1_warmup_misses < DOCK_TOF_WARMUP_MISSES
+                            ):
+                                tof1_warmup_misses += 1
+                                self._dock_stats["tof1_warmup_miss_count"] = tof1_warmup_misses
+                            else:
+                                tof1_invalid_streak += 1
+                                self._dock_stats["tof1_transient_miss_count"] = (
+                                    self._dock_stats.get("tof1_transient_miss_count", 0) + 1
+                                )
+                        else:
+                            rear_range_seen = True
+                            tof1_invalid_streak = 0
                     elif (
                         tof1_trigger == "vision_lost"
                         and not rear_range_seen
@@ -2612,27 +2679,51 @@ class VerticalTrialRunner:
                         self._dock_stats["tof1_out_of_range_count"] = (
                             self._dock_stats.get("tof1_out_of_range_count", 0) + 1
                         )
+                    elif (
+                        tof1_trigger == "vision_lost"
+                        and not rear_range_seen
+                        and rear_mm is None
+                        and tof1_warmup_misses < DOCK_TOF_WARMUP_MISSES
+                    ):
+                        tof1_warmup_misses += 1
+                        self._dock_stats["tof1_warmup_miss_count"] = tof1_warmup_misses
                     else:
-                        self._send_stop()
-                        tracks_driving = False
-                        repeated_loss = self._dock_stats.get("tof1_reacquire_attempted")
-                        self._dock_stats["tof1_reacquire_attempted"] = True
-                        positions, reason = self._dock_transition_or_fallback(
-                            "DOCK_REAR_RANGE_UNAVAILABLE" if repeated_loss else None
-                        )
-                        if reason:
-                            status = "ABORTED"
-                            break
-                        if positions is None:
-                            rear_active = False
-                            continue
-                        pos1, pos2 = positions
-                        ready_rear = self._dock_stats.get("approach_tof1_mm")
-                        if valid_rear_range(ready_rear):
-                            rear_range_seen = True
-                            if ready_rear <= DOCK_STOP_MM:
+                        tof1_invalid_streak += 1
+                        if tof1_invalid_streak < DOCK_TOF_LOSS_CONSECUTIVE:
+                            self._dock_stats["tof1_transient_miss_count"] = (
+                                self._dock_stats.get("tof1_transient_miss_count", 0) + 1
+                            )
+                        else:
+                            tof1_invalid_streak = 0
+                            self._send_stop()
+                            tracks_driving = False
+                            repeated_loss = self._dock_stats.get("tof1_reacquire_attempted")
+                            self._dock_stats["tof1_reacquire_attempted"] = True
+                            positions, reason = self._dock_transition_or_fallback(
+                                "DOCK_REAR_RANGE_UNAVAILABLE" if repeated_loss else None
+                            )
+                            if reason:
+                                status = "ABORTED"
                                 break
-                        continue
+                            if positions is None:
+                                rear_active = False
+                                continue
+                            pos1, pos2 = positions
+                            ready_rear = self._dock_stats.get("approach_tof1_mm")
+                            if valid_rear_range(ready_rear):
+                                if ready_rear <= DOCK_STOP_MM:
+                                    confirmed, ready_rear = self._confirm_dock_stop_tof1(ready_rear)
+                                    if confirmed:
+                                        rear_range_seen = True
+                                        break
+                                    if stop_reason := self._check_stop():
+                                        status, reason = "ABORTED", stop_reason
+                                        break
+                                    if valid_rear_range(ready_rear):
+                                        rear_range_seen = True
+                                else:
+                                    rear_range_seen = True
+                            continue
 
             if remaining <= 0:
                 if (returning and rear_active and valid_rear_range(rear_mm)
@@ -2782,13 +2873,22 @@ class VerticalTrialRunner:
                 self._dock_stats["last_decision"] = asdict(dock_dec)
             guiding = dock_dec is not None and dock_dec.phase == "guide"
             if returning:
-                if guiding:
-                    seen_dock_vision = True
+                if guiding and view is not None and view.span >= DOCK_VISION_LOSS_MIN_SPAN:
+                    vision_seen_streak += 1
+                    if vision_seen_streak >= DOCK_VISION_LOSS_MIN_FRAMES:
+                        seen_dock_vision = True
                     vision_lost_streak = 0
-                elif seen_dock_vision:
-                    vision_lost_streak += 1
+                else:
+                    vision_seen_streak = 0
+                    if seen_dock_vision and not guiding:
+                        vision_lost_streak += 1
             prox_trigger = guiding and view is not None and view.span >= DOCK_PROXIMITY_SPAN
-            lost_trigger = seen_dock_vision and not guiding and vision_lost_streak >= DOCK_VISION_LOSS_TOF_CYCLES
+            lost_trigger = (
+                seen_dock_vision
+                and not guiding
+                and vision_lost_streak >= DOCK_VISION_LOSS_TOF_CYCLES
+                and to_origin <= DOCK_VISION_LOSS_MAX_ORIGIN_M
+            )
             if (returning and not rear_active and "tof1_fallback_reason" not in self._dock_stats
                     and (prox_trigger or lost_trigger)):
                 if tracks_driving:
@@ -2816,9 +2916,19 @@ class VerticalTrialRunner:
                     pos1, pos2 = positions
                     ready_rear = self._dock_stats.get("approach_tof1_mm")
                     if valid_rear_range(ready_rear):
-                        rear_range_seen = True
+                        tof1_invalid_streak = 0
                         if ready_rear <= DOCK_STOP_MM:
-                            break
+                            confirmed, ready_rear = self._confirm_dock_stop_tof1(ready_rear)
+                            if confirmed:
+                                rear_range_seen = True
+                                break
+                            if stop_reason := self._check_stop():
+                                status, reason = "ABORTED", stop_reason
+                                break
+                            if valid_rear_range(ready_rear):
+                                rear_range_seen = True
+                        else:
+                            rear_range_seen = True
                     continue
                 else:
                     if not rear_active:

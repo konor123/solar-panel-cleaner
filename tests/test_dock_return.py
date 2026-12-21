@@ -1284,7 +1284,7 @@ def test_return_rear_fallback_does_not_loop_or_ignore_stop(tmp_path, mode):
         def query_tof(self, ch_name, timeout_s=.22):
             if ch_name == "tof1":
                 self.readings += 1
-                if self.readings in (2, 4):
+                if self.readings in (2, 3, 4, 6, 7, 8):
                     return None
             return super().query_tof(ch_name, timeout_s)
 
@@ -1382,3 +1382,219 @@ def test_vision_lost_enables_tof1_survives_far_sentinel_and_extends_past_shortfa
     lost_rows = [r for r in rev if r["dock"]["steering"] == "route"]
     assert lost_rows and all(r["dock"]["target_yaw_deg"] == 0.0 for r in lost_rows)
     assert any(r["cmd"] == [0, 13, 0, 13] for r in rev if (r.get("tof_mm", {}).get("tof1") or 9999) <= 350)
+
+
+def test_far_single_frame_vision_glare_does_not_trigger_vision_lost_tof1(tmp_path):
+    class GlarePlant(ReturnPlant):
+        travel = 3.40
+
+        def __init__(self, imu, case):
+            super().__init__(imu, 0.0, None)
+            self.depth = 3.60
+            self.case = case
+            self.tof1_enabled_at_depth = None
+
+        def route(self, exit_distance):
+            return [
+                Leg("exit_dock", -exit_distance, 0., 180.),
+                Leg("shift_lane", -self.travel, 0., 180.),
+                Leg("reverse_to_dock", 0.0, 0., 180., reverse=True),
+            ]
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels and self.tof1_enabled_at_depth is None:
+                self.tof1_enabled_at_depth = self.depth
+            return super().enable_tofs(mode, channels)
+
+        def set_tracks(self, d1, c1, d2, c2):
+            if d1 == d2 == 1:
+                super().set_tracks(d1, c1, d2, c2)
+                return
+            self.commands.append((c1, c2))
+            self.depth -= 0.02
+            self.pos1 -= 20_000
+            self.pos2 += 20_000
+            self.enabled = True
+
+        def latest(self):
+            if not self.returning:
+                return None
+            if self.case == "single_glare" and len(self.commands) == 10:
+                return DockView(self.time, 0.56, 0.65, 0.0133, 0.0)
+            if self.case == "multi_far_deferred" and 5 <= len(self.commands) <= 7:
+                return DockView(self.time, 0.50, 0.65, 0.04, 0.0)
+            return None
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof1":
+                dist_mm = round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+                return 8191 if dist_mm > 2000 else dist_mm
+            return super().query_tof(ch_name, timeout_s)
+
+    # (a) Single tiny glare frame at far range never enables ToF1.
+    imu_a = MockImuReader()
+    plant_a = GlarePlant(imu_a, "single_glare")
+    runner_a = VerticalTrialRunner(
+        plant_a, imu_a, horizontal_scale=1.0, dock_source=plant_a, vision_lane_mode="off",
+        out_dir=tmp_path / "a", stop_file=tmp_path / "stop_a",
+        counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+        clock_fn=lambda: plant_a.time, sleep_fn=plant_a.sleep, settle_s=0.05,
+    )
+    runner_a._build_route = lambda: plant_a.route(runner_a.dock_exit_m)
+    res_a = runner_a.run()
+    assert res_a["status"] == "COMPLETED"
+    assert res_a["dock_return"]["rear_tof_enabled"] is False
+    assert plant_a.tof1_enabled_at_depth is None
+
+    # (b) Multi-frame far loss waits until to_origin <= 1.5 m before enabling ToF1.
+    imu_b = MockImuReader()
+    plant_b = GlarePlant(imu_b, "multi_far_deferred")
+    runner_b = VerticalTrialRunner(
+        plant_b, imu_b, horizontal_scale=1.0, dock_source=plant_b, vision_lane_mode="off",
+        out_dir=tmp_path / "b", stop_file=tmp_path / "stop_b",
+        counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+        clock_fn=lambda: plant_b.time, sleep_fn=plant_b.sleep, settle_s=0.05,
+    )
+    runner_b._build_route = lambda: plant_b.route(runner_b.dock_exit_m)
+    res_b = runner_b.run()
+    dock_b = res_b["dock_return"]
+    assert res_b["status"] == "COMPLETED"
+    assert dock_b["rear_tof_enabled"] is True
+    assert dock_b["tof1_trigger"] == "vision_lost"
+    assert dock_b["tof1_started_at_m"] <= 1.5
+
+
+def test_tof1_single_short_spike_rejected_and_requires_three_consecutive_stop_reads(tmp_path):
+    class SpikePlant(ReturnPlant):
+        travel = 1.60
+
+        def __init__(self, imu):
+            super().__init__(imu, 0.0, None)
+            self.depth = 1.00
+            self.tof1_calls = 0
+
+        def route(self, exit_distance):
+            return [
+                Leg("exit_dock", -exit_distance, 0., 180.),
+                Leg("shift_lane", -self.travel, 0., 180.),
+                Leg("reverse_to_dock", 0.0, 0., 180., reverse=True),
+            ]
+
+        def set_tracks(self, d1, c1, d2, c2):
+            if d1 == d2 == 1:
+                super().set_tracks(d1, c1, d2, c2)
+                return
+            self.commands.append((c1, c2))
+            self.depth -= 0.01
+            self.pos1 -= 10_000
+            self.pos2 += 10_000
+            self.enabled = True
+
+        def latest(self):
+            if not self.returning:
+                return None
+            if self.depth > 2.50:
+                return DockView(self.time, 0.50, 0.65, 0.04, 0.0)
+            return None
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof1":
+                self.tof1_calls += 1
+                # Spike #1 while out-of-range (followed by 8191 so rear_range_seen stays False).
+                if self.tof1_calls == 3:
+                    return 62
+                dist_mm = round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+                if dist_mm > 2000:
+                    return 8191
+                # Spike #2 while in valid approach range (followed by true distance > 113 mm).
+                if dist_mm > 500 and not getattr(self, "_in_range_spiked", False):
+                    self._in_range_spiked = True
+                    return 62
+                return dist_mm
+            return super().query_tof(ch_name, timeout_s)
+
+    imu = MockImuReader()
+    plant = SpikePlant(imu)
+    runner = VerticalTrialRunner(
+        plant, imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
+        out_dir=tmp_path, stop_file=tmp_path / "stop",
+        counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+        clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=0.05,
+    )
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    summary = runner.run()
+    dock = summary["dock_return"]
+    assert summary["status"] == "COMPLETED"
+    assert dock["tof1_stop_spike_rejected"] >= 2
+    assert dock["tof1_confirmed"] is True
+    assert dock["completion_basis"] == "tof1"
+    assert "tof1_fallback_reason" not in dock
+    assert plant.depth <= plant.depth_at_dock + 0.02
+
+
+def test_tof1_warmup_none_and_transient_sunlight_dropouts_do_not_trigger_fallback(tmp_path):
+    class DropoutPlant(ReturnPlant):
+        travel = 1.60
+
+        def __init__(self, imu):
+            super().__init__(imu, 0.0, None)
+            self.depth = 1.00
+            self.tof1_calls = 0
+            self.in_range_calls = 0
+
+        def route(self, exit_distance):
+            return [
+                Leg("exit_dock", -exit_distance, 0., 180.),
+                Leg("shift_lane", -self.travel, 0., 180.),
+                Leg("reverse_to_dock", 0.0, 0., 180., reverse=True),
+            ]
+
+        def set_tracks(self, d1, c1, d2, c2):
+            if d1 == d2 == 1:
+                super().set_tracks(d1, c1, d2, c2)
+                return
+            self.commands.append((c1, c2))
+            self.depth -= 0.01
+            self.pos1 -= 10_000
+            self.pos2 += 10_000
+            self.enabled = True
+
+        def latest(self):
+            if not self.returning:
+                return None
+            if self.depth > 2.50:
+                return DockView(self.time, 0.50, 0.65, 0.04, 0.0)
+            return None
+
+        def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name == "tof1":
+                self.tof1_calls += 1
+                if self.tof1_calls in (1, 2):
+                    return None
+                dist_mm = round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+                if dist_mm > 2000:
+                    return 8191
+                self.in_range_calls += 1
+                if self.in_range_calls in (5, 10, 11):
+                    return 8191 if self.in_range_calls == 5 else None
+                return dist_mm
+            return super().query_tof(ch_name, timeout_s)
+
+    imu = MockImuReader()
+    plant = DropoutPlant(imu)
+    runner = VerticalTrialRunner(
+        plant, imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
+        out_dir=tmp_path, stop_file=tmp_path / "stop",
+        counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+        clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=0.05,
+    )
+    runner._build_route = lambda: plant.route(runner.dock_exit_m)
+    summary = runner.run()
+    dock = summary["dock_return"]
+    assert summary["status"] == "COMPLETED"
+    assert dock["tof1_warmup_miss_count"] == 2
+    assert dock["tof1_transient_miss_count"] >= 2
+    assert dock.get("tof1_reacquire_attempted") is not True
+    assert "tof1_fallback_reason" not in dock
+    assert dock["tof1_confirmed"] is True
+    assert dock["completion_basis"] == "tof1"
