@@ -176,7 +176,7 @@ def test_unresolved_or_unsafe_edge_aborts_without_pivot_or_false_ok(tmp_path, fa
     assert not summary["safe_stop_align_x"]["attempted"]
     assert all(a == b for a, b in ctrl.motion)
     if failure == "stalled":
-        assert summary["abort_reason"] == "RETREAT_STALLED"
+        assert summary["abort_reason"] == "RETREAT_TIMEOUT"
     else:
         assert "STOP_FILE" in summary["abort_reason"]
 
@@ -395,3 +395,44 @@ def test_cleaning_straight_retreat_reverses_30cm_ignoring_tof4(tmp_path):
     assert ctrl.tof4_during_retreat == 0
     assert row0["status"] == "OK"
     assert row1["action"] == "turn_across" and row1["status"] == "OK"
+
+
+def test_uphill_inertia_overshoot_completes_without_retreat_stalled(tmp_path):
+    class InertiaUphillPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, action="uphill")
+            self.imu.yaw_deg = -90.0
+            self.rev_calls = 0
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                self.rev_calls += 1
+                self.reversals += 1
+                # Simulate >2.5 s uphill inertia overshoot (-5.6 cm) before climbing back.
+                if self.rev_calls <= 36:
+                    self.pos1 += 1500
+                    self.pos2 -= 1500
+                    return
+                self.pos1 -= 30_000
+                self.pos2 += 30_000
+                return
+            if self.pos1 >= 500_000:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = InertiaUphillPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    row, status, reason = runner._execute_straight_leg(
+        0, vr.Leg("uphill", 0.0, 2.5, 180.0), -90.0, (0.0, 0.0), 0.0, io.StringIO()
+    )
+    assert status == "OK" and reason is None
+    assert row["status"] == "OK"
+    event, = runner._recoveries
+    assert event["status"] == "EARLY_FINISH"
+    assert event["end_s"] - event["start_s"] > 2.5
+    assert min(event["reverse_counts"]) >= 300_000

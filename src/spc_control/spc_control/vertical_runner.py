@@ -139,7 +139,7 @@ STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
 DEFAULT_UPHILL_SCALE = 1.05
-DEFAULT_DOWNHILL_SCALE = 0.30
+DEFAULT_DOWNHILL_SCALE = 0.45
 DEFAULT_HORIZONTAL_SCALE = 0.70
 DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
@@ -153,12 +153,11 @@ INTER_LEG_SETTLE_S = 0.05
 RETREAT_MAX_M = 0.30
 RETREAT_NON_CLEANING_MAX_M = 0.08
 RETREAT_DOWNHILL_TURN_MAX_M = 0.20
-RETREAT_TIMEOUT_S = 15.0
+RETREAT_TIMEOUT_S = 20.0
 RETREAT_HEADING_MAX_DEG = 8.0
 RETREAT_ESCALATE_S = 0.4
 RETREAT_ESCALATE_MAX_S = 1.5
 RETREAT_SLIP_ESCALATE_M = 0.01
-RETREAT_STALL_S = 2.5
 RETREAT_DOWNHILL_ACC_X_THRESHOLD = -1.0
 RETREAT_PULSE_S = 0.12
 RETREAT_REAR_MIN_MM = 250
@@ -2035,9 +2034,6 @@ class VerticalTrialRunner:
                 avg_moved = 0.5 * (moved[0] + moved[1])
                 if (avg_moved >= max_counts and min(moved[0], moved[1]) > 0) or max(moved[0], moved[1]) >= max_counts:
                     failure = None
-                    break
-                if self._clock() - reverse_start_s >= RETREAT_STALL_S and max(max_rev) <= 0:
-                    failure = "RETREAT_STALLED"
                     break
                 cycle += 1
         finally:
