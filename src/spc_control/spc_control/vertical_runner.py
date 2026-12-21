@@ -138,7 +138,8 @@ _FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
-DEFAULT_DOWNHILL_SCALE = 0.40
+DEFAULT_UPHILL_SCALE = 1.05
+DEFAULT_DOWNHILL_SCALE = 0.30
 DEFAULT_HORIZONTAL_SCALE = 0.70
 DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
@@ -148,14 +149,22 @@ DOCK_YAW_LEAD_S = 0.25
 DOCK_YAW_LEAD_CAP_DEG = 2.5
 DOCK_GUIDE_DEADBAND_DEG = 0.50
 DOCK_ROUTE_DEADBAND_DEG = 0.50
-RETREAT_MAX_M = 0.30
+RETREAT_MAX_M = 0.45
 RETREAT_NON_CLEANING_MAX_M = 0.08
-RETREAT_CLEAR_MARGIN_M = 0.08
-RETREAT_TIMEOUT_S = 10.0
+RETREAT_DOWNHILL_TURN_MAX_M = 0.25
+RETREAT_CLEAR_MARGIN_M = 0.25
+RETREAT_NON_CLEANING_MARGIN_M = 0.08
+RETREAT_DOWNHILL_TURN_MARGIN_M = 0.12
+RETREAT_TIMEOUT_S = 15.0
 RETREAT_HEADING_MAX_DEG = 8.0
-RETREAT_ESCALATE_S = 0.8
-RETREAT_ESCALATE_MAX_S = 0.6
-RETREAT_STALL_S = 2.0
+RETREAT_ESCALATE_S = 0.4
+RETREAT_ESCALATE_MAX_S = 1.5
+RETREAT_SLIP_ESCALATE_M = 0.01
+RETREAT_STALL_S = 2.5
+RETREAT_DOWNHILL_ACC_X_THRESHOLD = -1.0
+TURN_SPIN_SETTLE_TIMEOUT_S = 2.5
+TURN_SPIN_SETTLE_ERPM = 250
+TURN_SPIN_SETTLE_GYRO_DPS = 1.5
 RETREAT_PULSE_S = 0.12
 RETREAT_REAR_MIN_MM = 250
 RETREAT_MAX_PULSES = 3
@@ -1084,7 +1093,7 @@ class VerticalTrialRunner:
         length_y_m: float = 2.0,
         brush_width_m: float = 0.50,
         counts_per_meter: float = DEFAULT_COUNTS_PER_METER,
-        uphill_scale: float = 0.90,
+        uphill_scale: float = DEFAULT_UPHILL_SCALE,
         downhill_scale: float = DEFAULT_DOWNHILL_SCALE,
         horizontal_scale: float = DEFAULT_HORIZONTAL_SCALE,
         cruise_code: int = 14,
@@ -1893,7 +1902,24 @@ class VerticalTrialRunner:
         if origin is None:
             return None, self._stopped_fault or "RETREAT_DRIVE_UNVERIFIED", False
 
-        cap_m = RETREAT_MAX_M if cleaning_straight else RETREAT_NON_CLEANING_MAX_M
+        snap_rec = self.imu.snapshot()
+        yaw0 = snap_rec.yaw_deg
+        facing_downhill = (leg.action == "downhill" and not leg.reverse) or (
+            not leg.reverse
+            and math.isfinite(snap_rec.acc_mps2[0])
+            and snap_rec.acc_mps2[0] <= RETREAT_DOWNHILL_ACC_X_THRESHOLD
+        )
+        downhill_turn = facing_downhill and leg.action.startswith("turn_")
+
+        if cleaning_straight:
+            cap_m = RETREAT_MAX_M
+            margin_m = RETREAT_CLEAR_MARGIN_M
+        elif downhill_turn:
+            cap_m = RETREAT_DOWNHILL_TURN_MAX_M
+            margin_m = RETREAT_DOWNHILL_TURN_MARGIN_M
+        else:
+            cap_m = RETREAT_NON_CLEANING_MAX_M
+            margin_m = RETREAT_NON_CLEANING_MARGIN_M
         max_counts = round(cap_m * self.counts_per_meter)
         if start_positions is not None:
             ref = origin
@@ -1906,8 +1932,6 @@ class VerticalTrialRunner:
         event["max_reverse_counts"] = max_counts
         if max_counts <= 0:
             return None, edge, False
-
-        yaw0 = self.imu.snapshot().yaw_deg
 
         def warn(reason: str) -> None:
             warnings = event.setdefault("warnings", [])
@@ -1941,7 +1965,8 @@ class VerticalTrialRunner:
         positions = origin
         rear: int | None = None
         failure: str | None = "RETREAT_TIMEOUT"
-        margin_counts = round(RETREAT_CLEAR_MARGIN_M * self.counts_per_meter)
+        margin_counts = round(margin_m * self.counts_per_meter)
+        slip_counts = round(RETREAT_SLIP_ESCALATE_M * self.counts_per_meter)
         clear_count = 0
         clear_origin: tuple[int, int] | None = None
         first_clear_mm: int | None = None
@@ -1954,6 +1979,8 @@ class VerticalTrialRunner:
         try:
             if cleaning_straight:
                 event["rear_check"] = "skipped_traversed_path"
+            elif downhill_turn:
+                event["rear_check"] = "skipped_downhill_slope"
             else:
                 if not self._rear_tof_requested:
                     self._rear_tof_requested = True
@@ -1974,13 +2001,22 @@ class VerticalTrialRunner:
                     failure = why
                     break
                 now = self._clock()
-                if leg.action == "downhill" and not leg.reverse:
-                    if escalated_at is None and now - reverse_start_s >= RETREAT_ESCALATE_S and max(max_rev) <= 0:
+                snap_loop = self.imu.snapshot()
+                downhill_now = facing_downhill or (
+                    not leg.reverse
+                    and math.isfinite(snap_loop.acc_mps2[0])
+                    and snap_loop.acc_mps2[0] <= RETREAT_DOWNHILL_ACC_X_THRESHOLD
+                )
+                moved_now = (origin[0] - positions[0], positions[1] - origin[1])
+                if downhill_now:
+                    if escalated_at is None and (
+                        (now - reverse_start_s >= RETREAT_ESCALATE_S and max(max_rev) <= 0)
+                        or min(moved_now) <= -slip_counts
+                    ):
                         reverse_code = MIN_DRIVE_CODE + 1
                         escalated_at = now
                         event["escalated_code"] = reverse_code
                     elif escalated_at is not None and reverse_code > MIN_DRIVE_CODE:
-                        moved_now = (origin[0] - positions[0], positions[1] - origin[1])
                         if min(moved_now) > 0 or now - escalated_at >= RETREAT_ESCALATE_MAX_S:
                             reverse_code = MIN_DRIVE_CODE
 
@@ -2012,7 +2048,7 @@ class VerticalTrialRunner:
 
                 front = surface(reverse_code=reverse_code)
                 tof_doc: dict[str, int | None] = {"tof4": front}
-                if rear is not None or not cleaning_straight:
+                if rear is not None or (not cleaning_straight and not downhill_turn):
                     tof_doc["tof1"] = rear
                 jf.write(json.dumps({
                     "t_s": round(self._clock() - run_t0, 3), "leg_idx": idx,
@@ -2219,6 +2255,26 @@ class VerticalTrialRunner:
         if fault_sample is not None:
             jf.write(json.dumps(fault_sample) + "\n")
         self._sleep(self._settle_s)
+        if status == "OK":
+            settle_deadline = self._clock() + TURN_SPIN_SETTLE_TIMEOUT_S
+            while True:
+                d1 = self.ctrl.query_driver(CMD_DRIVER_BUS4)
+                d2 = self.ctrl.query_driver(CMD_DRIVER_BUS5)
+                snap_settle = self.imu.snapshot()
+                erpm_ok = all(
+                    d.speed_erpm is None or abs(d.speed_erpm) <= TURN_SPIN_SETTLE_ERPM
+                    for d in (d1, d2)
+                )
+                gyro_ok = abs(snap_settle.gyro_z_dps) <= TURN_SPIN_SETTLE_GYRO_DPS
+                if erpm_ok and gyro_ok:
+                    break
+                if stop_reason := self._check_stop():
+                    status, reason = "ABORTED", stop_reason
+                    break
+                rem = settle_deadline - self._clock()
+                if rem <= 0:
+                    break
+                self._sleep(min(0.15, rem))
         snap_end = self.imu.snapshot()
         tilt_deg = math.degrees(
             math.atan2(math.hypot(snap_end.acc_mps2[0], snap_end.acc_mps2[1]), max(0.1, snap_end.acc_mps2[2]))
@@ -3247,7 +3303,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--length-y-m", type=float, default=2.0)
     parser.add_argument("--brush-width-m", type=float, default=0.50)
     parser.add_argument("--counts-per-meter", type=float, default=DEFAULT_COUNTS_PER_METER)
-    parser.add_argument("--uphill-scale", type=float, default=0.90)
+    parser.add_argument("--uphill-scale", type=float, default=DEFAULT_UPHILL_SCALE)
     parser.add_argument("--downhill-scale", type=float, default=DEFAULT_DOWNHILL_SCALE)
     parser.add_argument("--horizontal-scale", type=float, default=DEFAULT_HORIZONTAL_SCALE)
     parser.add_argument("--cruise-code", type=int, default=14)

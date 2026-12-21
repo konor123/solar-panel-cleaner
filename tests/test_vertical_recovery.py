@@ -289,3 +289,97 @@ def test_rear_sentinel_restart_once_while_stopped(tmp_path, mode, reason):
     assert events == ([] if mode in ("rolling", "fault") else ["stop"] if mode == "stop_ack" else ["stop", "start"])
     assert runner._dock_stats["tof1_sentinel_count"] >= 3
     assert not ctrl.enabled
+
+
+def test_downhill_turn_recovery_skips_tof1_and_escalates_to_14(tmp_path):
+    class DownhillTurnPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, turn=True, action="turn_across")
+            self.imu.yaw_deg = 85.0
+            self.imu.acc_mps2 = (-4.0, 0.0, 8.9)
+            self.imu.calibrate = lambda _duration_s=0.6: (0.01, 0.02, 120)
+            self.slipped = False
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            raise AssertionError("ToF1 must not be enabled for downhill-facing turn recovery")
+
+        def set_tracks(self, d1, c1, d2, c2):
+            assert not self.stop.exists()
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                assert not self.rear_on
+                assert self.roller_level == 0
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                if c1 == vr.MIN_DRIVE_CODE and not self.slipped:
+                    self.slipped = True
+                    # Simulate 2 cm downhill slip while commanded reverse at code 13.
+                    self.pos1 += 20_000
+                    self.pos2 -= 20_000
+                    return
+                if c1 == vr.MIN_DRIVE_CODE + 1:
+                    self.edge = False
+            else:
+                assert not self.rear_on
+                if len(self.motion) == 4:
+                    self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = DownhillTurnPlant(tmp_path / "stop")
+    assert ctrl.imu.snapshot().acc_mps2[0] <= vr.RETREAT_DOWNHILL_ACC_X_THRESHOLD
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    first = vr.Leg("turn_across", 0.0, 0.0, 0.0, turn_deg=-90)
+    second = vr.Leg("shift_lane", -0.5, 0.0, 0.0)
+    runner._build_route = lambda: [first, second]
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    event, = summary["front_recoveries"]
+    assert event["status"] == "RESUMED"
+    assert event["rear_check"] == "skipped_downhill_slope"
+    assert event["escalated_code"] == 14
+    assert (14, 14) in ctrl.reverse_cmds
+    assert ctrl.reverse_cmds[-1] == (13, 13)
+    assert not ctrl.rear_on
+
+
+def test_cleaning_straight_retreat_uses_25cm_clear_margin(tmp_path):
+    class LongDownhillPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, action="downhill")
+            self.imu.yaw_deg = 90.0
+            self.clear_pos = None
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                assert not self.rear_on
+                assert self.roller_level == 0
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                self.edge = False
+                if self.clear_pos is None and self.reversals == 2:
+                    self.clear_pos = (self.pos1, self.pos2)
+            else:
+                # Reach >= 0.5 m forward before triggering the edge.
+                if self.pos1 >= 500_000:
+                    self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = LongDownhillPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    leg = vr.Leg("downhill", 0.0, 0.0, 90.0)
+    row, status, reason = runner._execute_straight_leg(0, leg, 90.0, (0.0, 2.5), 0.0, io.StringIO())
+    assert status == "OK" and reason is None
+    event, = runner._recoveries
+    assert event["status"] == "EARLY_FINISH"
+    assert event["max_reverse_counts"] == 450_000
+    assert min(event["reverse_counts"]) >= 250_000
+    assert row["status"] == "OK"

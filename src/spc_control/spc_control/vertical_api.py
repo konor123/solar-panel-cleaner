@@ -39,6 +39,7 @@ from spc_control.vertical_runner import (
     DEFAULT_HORIZONTAL_SCALE,
     DEFAULT_SERIAL_LOCK_PATH,
     DEFAULT_TOF_EDGE_HOLD_S,
+    DEFAULT_UPHILL_SCALE,
 )
 
 DEFAULT_RUNNER_PATH = Path("/userdata/solar_panel_cleaner_ws/trial_routes/vertical_runner.py")
@@ -133,7 +134,7 @@ class VerticalDefaults:
     dock_exit_m: float = DEFAULT_DOCK_EXIT_M
     brush_width_m: float = 0.50
     counts_per_meter: float = 9_000_000.0
-    uphill_scale: float = 0.90
+    uphill_scale: float = DEFAULT_UPHILL_SCALE
     downhill_scale: float = DEFAULT_DOWNHILL_SCALE
     horizontal_scale: float = DEFAULT_HORIZONTAL_SCALE
     x_uphill_wheel_ratio: float = 0.988

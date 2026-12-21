@@ -168,7 +168,8 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
             assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-            assert st["vertical_config"]["downhill_scale"] == 0.40
+            assert st["vertical_config"]["uphill_scale"] == 1.05
+            assert st["vertical_config"]["downhill_scale"] == 0.30
             assert st["vertical_config"]["horizontal_scale"] == 0.70
             assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
@@ -194,8 +195,8 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert plan["width_m"] == 3.0
         vp = plan["vertical_params"]
         assert vp["dock_exit_m"] == 0.35
-        assert vp["uphill_scale"] == 0.9
-        assert vp["downhill_scale"] == 0.40
+        assert vp["uphill_scale"] == 1.05
+        assert vp["downhill_scale"] == 0.30
         assert vp["horizontal_scale"] == 0.70
         assert vp["x_uphill_wheel_ratio"] == 0.988
         assert vp["exit_dock_uphill_bonus"] == 0.05
@@ -281,7 +282,8 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200
         assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
         assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-        assert live_st["vertical_config"]["downhill_scale"] == 0.40
+        assert live_st["vertical_config"]["uphill_scale"] == 1.05
+        assert live_st["vertical_config"]["downhill_scale"] == 0.30
         assert live_st["vertical_config"]["horizontal_scale"] == 0.70
         assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"
