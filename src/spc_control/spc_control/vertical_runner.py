@@ -154,7 +154,7 @@ RETREAT_MAX_M = 0.30
 RETREAT_NON_CLEANING_MAX_M = 0.08
 RETREAT_DOWNHILL_TURN_MAX_M = 0.20
 RETREAT_TIMEOUT_S = 20.0
-RETREAT_HEADING_MAX_DEG = 8.0
+RETREAT_HEADING_MAX_DEG = 15.0
 RETREAT_ESCALATE_S = 0.4
 RETREAT_ESCALATE_MAX_S = 1.5
 RETREAT_SLIP_ESCALATE_M = 0.01
@@ -1225,7 +1225,12 @@ class VerticalTrialRunner:
     def _initial_driver(self, bus: int, *, preflight: bool = False) -> DriverStatus:
         pos = None
         for attempt in range(3):
-            drv = self.ctrl.query_driver(bus)
+            if preflight:
+                drv = self.ctrl.query_driver(bus)
+            else:
+                if attempt > 0 and not self._check_stop():
+                    self._send_stop(disable=False)
+                drv = self._query_driver_in_motion(bus)
             if drv.pos is not None:
                 pos = drv.pos
             if self._driver_fault(drv) or (drv.ack and drv.pos is not None and drv.fault == 0):
@@ -1947,7 +1952,11 @@ class VerticalTrialRunner:
         reverse_code = MIN_DRIVE_CODE
         reverse_start_s = self._clock()
         escalated_at: float | None = None
-        max_rev = (0, 0)
+        escalations = 0
+        hold_escalated = False
+        progress_since_s = reverse_start_s
+        progress_ref_max = 0
+        slip_ref_min = 0
         cycle = 0
 
         try:
@@ -1970,6 +1979,7 @@ class VerticalTrialRunner:
                     warn("RETREAT_REAR_OPEN" if rear in RANGE_SENTINELS else "RETREAT_REAR_UNVERIFIED")
 
             reverse_start_s = self._clock()
+            progress_since_s = reverse_start_s
             for _ in range(256):
                 if why := blocked():
                     failure = why
@@ -1982,17 +1992,35 @@ class VerticalTrialRunner:
                     and snap_loop.acc_mps2[0] <= RETREAT_DOWNHILL_ACC_X_THRESHOLD
                 )
                 moved_now = (origin[0] - positions[0], positions[1] - origin[1])
+                cur_max = max(moved_now)
+                cur_min = min(moved_now)
+                if cur_max > progress_ref_max:
+                    progress_ref_max = cur_max
+                    progress_since_s = now
+                if cur_min > slip_ref_min:
+                    slip_ref_min = cur_min
                 if downhill_now:
-                    if escalated_at is None and (
-                        (now - reverse_start_s >= RETREAT_ESCALATE_S and max(max_rev) <= 0)
-                        or min(moved_now) <= -slip_counts
+                    if reverse_code == MIN_DRIVE_CODE and (
+                        now - progress_since_s >= RETREAT_ESCALATE_S
+                        or cur_min <= slip_ref_min - slip_counts
                     ):
                         reverse_code = MIN_DRIVE_CODE + 1
                         escalated_at = now
+                        escalations += 1
+                        if escalations >= 2:
+                            hold_escalated = True
                         event["escalated_code"] = reverse_code
-                    elif escalated_at is not None and reverse_code > MIN_DRIVE_CODE:
-                        if min(moved_now) > 0 or now - escalated_at >= RETREAT_ESCALATE_MAX_S:
-                            reverse_code = MIN_DRIVE_CODE
+                        event["escalations"] = escalations
+                    elif (
+                        not hold_escalated
+                        and escalated_at is not None
+                        and reverse_code > MIN_DRIVE_CODE
+                        and (cur_min > 0 or now - escalated_at >= RETREAT_ESCALATE_MAX_S)
+                    ):
+                        reverse_code = MIN_DRIVE_CODE
+                        progress_since_s = now
+                        progress_ref_max = cur_max
+                        slip_ref_min = cur_min
 
                 self.ctrl.set_tracks(0, reverse_code, 0, reverse_code)
                 if event["pulses"] == 0:
@@ -2017,7 +2045,6 @@ class VerticalTrialRunner:
                     d2.pos if d2.pos is not None else positions[1],
                 )
                 moved = (origin[0] - positions[0], positions[1] - origin[1])
-                max_rev = (max(max_rev[0], moved[0]), max(max_rev[1], moved[1]))
                 event["reverse_counts"] = [moved[0], moved[1]]
 
                 tof_doc: dict[str, int | None] = {}
@@ -2355,6 +2382,8 @@ class VerticalTrialRunner:
         yaw_start = snap0.yaw_deg
 
         drv1_0 = self._initial_driver(CMD_DRIVER_BUS4)
+        if not self._check_stop():
+            self._send_stop(disable=False)
         drv2_0 = self._initial_driver(CMD_DRIVER_BUS5)
         pos1_0, pos2_0 = drv1_0.pos or 0, drv2_0.pos or 0
         pos1, pos2 = pos1_0, pos2_0

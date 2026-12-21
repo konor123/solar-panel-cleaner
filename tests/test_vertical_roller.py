@@ -130,7 +130,18 @@ def test_roller_runs_from_first_lane_through_turn_shift_and_reverse(tmp_path):
     assert summary["status"] == "COMPLETED"
     assert ctrl.starts == 1
     first = next(i for i, leg in enumerate(summary["legs"]) if leg["action"] == "uphill")
-    assert levels == [0] * first + [10] * (len(summary["legs"]) - first) + [0]
+    expected_levels = []
+    roller_on = False
+    for i, leg in enumerate(summary["legs"]):
+        if not leg["action"].startswith("turn_"):
+            expected_levels.append(10 if roller_on else 0)
+        if i == first:
+            roller_on = True
+        expected_levels.append(10 if roller_on else 0)
+        if leg["action"] == "reverse_to_dock":
+            roller_on = False
+    expected_levels.append(0)
+    assert levels == expected_levels
     active = set()
     with open(summary["files"]["jsonl"], encoding="utf-8") as f:
         for sample in map(json.loads, f):

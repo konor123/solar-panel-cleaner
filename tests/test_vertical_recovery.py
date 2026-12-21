@@ -208,8 +208,15 @@ def test_bad_front_feedback_never_authorizes_retreat(mm):
 @pytest.mark.parametrize("yaw,rate,expected", [(3., 0., (13, 14)), (-3., 0., (14, 13)),
                                                (0., 9., (13, 14)), (0., -9., (14, 13))])
 def test_shift_corrects_heading_and_rate_before_ratio(tmp_path, yaw, rate, expected):
+    class HoldGyroCtrl(vr.MockAiCr02Controller):
+        def send_stop(self, disable=False, *, stop_roller=None):
+            saved_rate = self.imu.gyro_z_dps
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+            if not disable:
+                self.imu.gyro_z_dps = saved_rate
+
     imu = vr.MockImuReader()
-    ctrl = vr.MockAiCr02Controller(imu, counts_per_step=20_000)
+    ctrl = HoldGyroCtrl(imu, counts_per_step=20_000)
     runner = vr.VerticalTrialRunner(ctrl, imu, counts_per_meter=1_000_000, stop_file=tmp_path / "stop",
                                     sleep_fn=lambda _: None, vision_lane_mode="off")
     imu.yaw_deg, imu.gyro_z_dps = yaw, rate
@@ -436,3 +443,90 @@ def test_uphill_inertia_overshoot_completes_without_retreat_stalled(tmp_path):
     assert event["status"] == "EARLY_FINISH"
     assert event["end_s"] - event["start_s"] > 2.5
     assert min(event["reverse_counts"]) >= 300_000
+
+
+def test_downhill_retreat_re_escalates_and_holds_code_14_if_code_13_stalls_after_dropback(tmp_path):
+    class ReEscalateDownhillPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, action="downhill")
+            self.imu.yaw_deg = 90.0
+            self.imu.acc_mps2 = (-3.35, 0.0, 9.20)
+            self.slipped = False
+
+        def set_tracks(self, d1, c1, d2, c2):
+            assert not self.stop.exists()
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                assert not self.rear_on
+                assert self.roller_level == 0
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                if c1 == vr.MIN_DRIVE_CODE and not self.slipped:
+                    self.slipped = True
+                    # Initial -1.5 cm downhill slip at code 13 triggers first escalation to 14.
+                    self.pos1 += 15_000
+                    self.pos2 -= 15_000
+                    return
+                if c1 >= vr.MIN_DRIVE_CODE + 1:
+                    self.edge = False
+                    self.pos1 -= 30_000
+                    self.pos2 += 30_000
+                # After dropback to code 13, simulate zero progress until re-escalation.
+                return
+            if self.pos1 >= 600_000:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = ReEscalateDownhillPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    first = vr.Leg("downhill", 0.0, -2.0, 180)
+    second = vr.Leg("turn_across", 0.0, -2.0, 90, turn_deg=-90)
+    runner._build_route = lambda: [first, second]
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    event, = summary["front_recoveries"]
+    assert event["status"] == "EARLY_FINISH"
+    assert event["escalated_code"] == 14
+    assert event["escalations"] == 2
+    assert ctrl.reverse_cmds[-1] == (14, 14)
+    assert min(event["reverse_counts"]) >= 300_000
+
+
+@pytest.mark.parametrize("drift_deg,expect_ok", [(9.0, True), (16.0, False)])
+def test_retreat_heading_allows_9deg_slope_wobble_and_aborts_above_15deg(tmp_path, drift_deg, expect_ok):
+    class DriftPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, action="uphill")
+            self.imu.yaw_deg = -90.0
+            self.imu.acc_mps2 = (3.35, 0.0, 9.20)
+
+        def set_tracks(self, d1, c1, d2, c2):
+            if d1 == d2 == 0:
+                self.imu.yaw_deg = vr.wrap_deg(-90.0 + drift_deg)
+                self.pos1 -= 30_000
+                self.pos2 += 30_000
+                return
+            if self.pos1 >= 500_000:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = DriftPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    _, status, reason = runner._execute_straight_leg(
+        0, vr.Leg("uphill", 0.0, 2.5, 90), -90.0, (0.0, 0.0), 0.0, io.StringIO()
+    )
+    event, = runner._recoveries
+    if expect_ok:
+        assert status == "OK" and reason is None
+        assert event["status"] == "EARLY_FINISH"
+    else:
+        assert status == "ABORTED" and reason == "RETREAT_HEADING"
+        assert event["status"] == "BLOCKED"

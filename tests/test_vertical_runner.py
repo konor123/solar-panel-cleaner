@@ -1198,3 +1198,60 @@ def test_turn_leg_exits_without_long_motor_free_wait(tmp_path):
     assert driver_polls["count"] == 0
     assert stop_calls == [False]
     assert sleeps and sleeps[-1] <= INTER_LEG_SETTLE_S
+
+
+def test_turn_to_straight_transition_holds_watchdog_between_initial_driver_queries(tmp_path):
+    from io import StringIO
+
+    now = [0.0]
+    tx_events: list[tuple[float, str, Any]] = []
+    init_query_log: list[tuple[int, float | None]] = []
+    in_straight_init = [False]
+
+    class LatencyCtrl(MockAiCr02Controller):
+        def send_stop(self, disable=False, *, stop_roller=None):
+            now[0] += 0.04
+            tx_events.append((now[0], "send_stop", disable))
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+
+        def set_tracks(self, m1_dir, m1_code, m2_dir, m2_code):
+            in_straight_init[0] = False
+            now[0] += 0.04
+            tx_events.append((now[0], "set_tracks", (m1_dir, m1_code, m2_dir, m2_code)))
+            super().set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+
+        def query_driver(self, bus_cmd, timeout_s=None):
+            now[0] += 0.18
+            if in_straight_init[0]:
+                init_query_log.append((bus_cmd, timeout_s))
+            return super().query_driver(bus_cmd, timeout_s=0.45 if timeout_s is None else timeout_s)
+
+    imu = MockImuReader()
+    imu.yaw_deg = -85.0
+    ctrl = LatencyCtrl(imu, counts_per_step=400_000)
+    runner = VerticalTrialRunner(
+        ctrl, imu, out_dir=tmp_path, stop_file=tmp_path / "stop",
+        settle_s=0.5, clock_fn=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt),
+    )
+    jf = StringIO()
+    t_status = runner._execute_turn_leg(
+        1, Leg("turn_uphill", 0.35, 0.0, 90, turn_deg=-90), -90.0, 0.0, jf
+    )[1]
+    assert t_status == "OK"
+    transition_start_idx = len(tx_events) - 1
+    in_straight_init[0] = True
+    s_status = runner._execute_straight_leg(
+        2, Leg("uphill", 0.35, 2.5, 90), -90.0, (0.35, 0.0), 0.0, jf
+    )[1]
+    assert s_status == "OK"
+
+    assert init_query_log == [(CMD_DRIVER_BUS4, 0.18), (CMD_DRIVER_BUS5, 0.18)]
+    transition_tx = tx_events[transition_start_idx:]
+    assert all(not val for _, kind, val in transition_tx if kind == "send_stop")
+    assert any(kind == "send_stop" for _, kind, _ in transition_tx[1:])
+    gaps = [
+        transition_tx[i][0] - transition_tx[i - 1][0]
+        for i in range(1, len(transition_tx))
+    ]
+    assert max(gaps) < 0.30
