@@ -125,7 +125,7 @@ function buttons(){
  $('arm').hidden=!live.local
  txt('arm',live.enabled?'제어 잠금':'제어 허용')
  txt('notice',!ok?'실시간 연결 필요':!live.enabled?'관제 PC에서 10분간 제어를 허용할 수 있습니다.':live.active?'진행 중인 작업을 확인하세요.':'청소 계획만 확인해도 로봇은 움직이지 않습니다.')
- for(const id of ['length','width','uphillScale','downhillScale','xRatio','dockExit'])if($(id))$(id).disabled=busy||!!live.active
+ for(const id of ['length','width','xRatio','dockExit'])if($(id))$(id).disabled=busy||!!live.active
 }
 const lastTilt={}
 let attitudeTimer
@@ -191,7 +191,7 @@ async function poll(){
 }
 $('pair').onclick=async()=>{const p=await api('pair');link=p.url;$('qr').src='data:image/png;base64,'+p.qr;txt('cert','자체 인증서 SHA-256　'+p.sha);$('modal').showModal()}
 $('copy').onclick=async()=>{await navigator.clipboard.writeText(link);txt('copy','복사 완료')}
-for(const id of ['length','width','uphillScale','downhillScale','xRatio','dockExit'])if($(id))$(id).oninput=()=>{plan=null;planSegments=[];expired=false;txt('msg','');buttons()}
+for(const id of ['length','width','xRatio','dockExit'])if($(id))$(id).oninput=()=>{plan=null;planSegments=[];expired=false;txt('msg','');buttons()}
 async function command(act,body){
  if(act!=='stop')busy=true
  buttons();txt('msg','요청 확인 중…')
@@ -207,8 +207,6 @@ async function command(act,body){
 $('arm').onclick=()=>{if(live.enabled||confirm('연결 키를 가진 기기에 10분간 작업 제어를 허용합니까?'))command('enable',{on:!live.enabled})}
 $('plan').onclick=()=>{
  const p={length_m:+$('length').value,width_m:+$('width').value}
- if($('uphillScale'))p.uphill_scale=+$('uphillScale').value
- if($('downhillScale'))p.downhill_scale=+$('downhillScale').value
  if($('xRatio'))p.x_uphill_wheel_ratio=+$('xRatio').value
  if($('dockExit'))p.dock_exit_m=+$('dockExit').value
  return command('plan',p)
