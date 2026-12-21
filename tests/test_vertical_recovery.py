@@ -530,3 +530,92 @@ def test_retreat_heading_allows_9deg_slope_wobble_and_aborts_above_15deg(tmp_pat
     else:
         assert status == "ABORTED" and reason == "RETREAT_HEADING"
         assert event["status"] == "BLOCKED"
+
+
+def test_uphill_turn_recovery_skips_tof1_and_holds_watchdog_and_logs_raw_driver(tmp_path):
+    class TrackingStringIO(io.StringIO):
+        def __init__(self):
+            super().__init__()
+            self.flush_count = 0
+
+        def flush(self):
+            self.flush_count += 1
+            super().flush()
+
+    class UphillTurnPlant(EdgePlant):
+        def __init__(self, stop):
+            super().__init__(stop, turn=True, action="turn_across")
+            self.imu.yaw_deg = -89.0
+            self.imu.acc_mps2 = (3.35, 0.0, 9.20)
+            self.events = []
+            self.in_recovery_poll = False
+            self.tof1_called = False
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels:
+                self.tof1_called = True
+            return super().enable_tofs(mode, channels=channels)
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == "tof1":
+                self.tof1_called = True
+            return super().query_tof(ch_name, timeout_s=timeout_s)
+
+        def send_stop(self, disable=False, *, stop_roller=None):
+            if not disable and stop_roller is True:
+                self.in_recovery_poll = True
+            if self.in_recovery_poll:
+                self.events.append(("send_stop", disable))
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+
+        def query_driver(self, bus_cmd, timeout_s=0.45):
+            if self.in_recovery_poll:
+                self.events.append(("query_driver", bus_cmd, timeout_s))
+            return super().query_driver(bus_cmd, timeout_s=timeout_s)
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.motion.append((d1, d2))
+            if d1 == d2 == 0:
+                self.in_recovery_poll = False
+                assert not self.rear_on
+                self.reverse_cmds.append((c1, c2))
+                self.reversals += 1
+                self.edge = False
+                self.pos1 -= 30_000
+                self.pos2 += 30_000
+                return
+            if len(self.motion) == 2:
+                self.edge = True
+            vr.MockAiCr02Controller.set_tracks(self, d1, c1, d2, c2)
+
+    ctrl = UphillTurnPlant(tmp_path / "stop")
+    runner = vr.VerticalTrialRunner(
+        ctrl, ctrl.imu, out_dir=tmp_path, stop_file=ctrl.stop, vision_lane_mode="off",
+        counts_per_meter=1_000_000, clock_fn=lambda: ctrl.now,
+        sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
+    )
+    log = TrackingStringIO()
+    leg = vr.Leg("turn_across", -0.35, 2.5, 180, turn_deg=90)
+    _, status, reason = runner._execute_turn_leg(3, leg, 0.0, 0.0, log)
+    assert status == "OK" and reason is None
+    assert not ctrl.tof1_called
+    event, = runner._recoveries
+    assert event["status"] == "RESUMED"
+    assert event["rear_check"] == "skipped_uphill_slope"
+    assert event["max_reverse_counts"] == 80_000
+    assert ctrl.events[:4] == [
+        ("send_stop", False),
+        ("query_driver", vr.CMD_DRIVER_BUS4, 0.18),
+        ("send_stop", False),
+        ("query_driver", vr.CMD_DRIVER_BUS5, 0.18),
+    ]
+    assert log.flush_count >= 1
+    retreat_samples = [
+        json.loads(line) for line in log.getvalue().splitlines()
+        if json.loads(line).get("action") == "front_retreat"
+    ]
+    assert retreat_samples
+    first_ret = retreat_samples[0]
+    assert "origin" in first_ret and "pos" in first_ret
+    assert set(first_ret["drv"].keys()) == {"m1", "m2"}
+    assert len(first_ret["drv"]["m1"]) == 4 and first_ret["drv"]["m1"][0] is True

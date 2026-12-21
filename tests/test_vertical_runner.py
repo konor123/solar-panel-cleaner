@@ -213,8 +213,8 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
         clock_fn=fake_clock,
         settle_s=0.05,
     )
-    assert runner.uphill_scale == pytest.approx(1.05)
-    assert runner.downhill_scale == pytest.approx(0.45)
+    assert runner.uphill_scale == pytest.approx(0.98)
+    assert runner.downhill_scale == pytest.approx(0.52)
     assert runner.horizontal_scale == 0.70
     assert runner.cruise_code == 14
     assert runner.slow_code == 13
@@ -240,10 +240,10 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert 0.85 <= float(rows[0]["x_wheel_ratio"]) <= 1.02
     assert rows[1]["action"] == "turn_uphill"
     assert rows[2]["action"] == "uphill"
-    assert float(rows[2]["scale_used"]) == pytest.approx(1.05)
+    assert float(rows[2]["scale_used"]) == pytest.approx(0.98)
     assert float(rows[2]["acc_x_end"]) > 2.5
     assert rows[6]["action"] == "downhill"
-    assert float(rows[6]["scale_used"]) == pytest.approx(0.45)
+    assert float(rows[6]["scale_used"]) == pytest.approx(0.52)
     assert float(rows[6]["acc_x_end"]) < -2.5
     assert rows[-2]["action"] == "turn_for_reverse"
     rev_row = rows[-1]
@@ -251,7 +251,7 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     assert float(rev_row["cmd_dist_cm"]) == 362.0
     assert summary["dock_return"]["extra_reverse_m"] == pytest.approx(0.77)
     assert [int(rows[i]["target_counts"]) for i in (0, 2, 4, 6, 24)] == [
-        2_205_000, 18_900_000, 3_150_000, 8_100_000, 22_806_000,
+        2_205_000, 17_640_000, 3_150_000, 9_360_000, 22_806_000,
     ]
     with open(summary["files"]["jsonl"], encoding="utf-8") as stream:
         turns = [s for s in map(json.loads, stream) if s["action"] == "turn_for_reverse"]
@@ -757,8 +757,8 @@ def test_return_pivot_stops_on_driver_fault(tmp_path):
 
 def test_vertical_cli_defaults_and_no_arc_override():
     args = build_arg_parser().parse_args([])
-    assert args.uphill_scale == 1.05
-    assert args.downhill_scale == 0.45
+    assert args.uphill_scale == 0.98
+    assert args.downhill_scale == 0.52
     assert args.horizontal_scale == 0.70
     imu = MockImuReader()
     with pytest.raises(ValueError, match="reverse_arc_turn"):

@@ -138,8 +138,8 @@ _FLUSH_EINTR_ERRORS: tuple[type[BaseException], ...] = (
 STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
-DEFAULT_UPHILL_SCALE = 1.05
-DEFAULT_DOWNHILL_SCALE = 0.45
+DEFAULT_UPHILL_SCALE = 0.98
+DEFAULT_DOWNHILL_SCALE = 0.52
 DEFAULT_HORIZONTAL_SCALE = 0.70
 DEFAULT_TOF_EDGE_HOLD_S = 2.0
 ACTIVE_TOFS = ("tof4",)
@@ -1064,6 +1064,8 @@ class AiCr02Controller:
                     "framing_errors": self._parser.framing_errors - framing0,
                     "result": result, "value_mm": value,
                 }) + "\n")
+                if hasattr(self.tof_log, "flush"):
+                    self.tof_log.flush()
 
 
 
@@ -1841,10 +1843,17 @@ class VerticalTrialRunner:
         self._stopped_fault = None
         pos1 = fallback[0] if fallback is not None else None
         pos2 = fallback[1] if fallback is not None else None
-        for _ in range(2):
+        for attempt in range(2):
             if self._check_stop() or self._check_hard_stop():
                 break
-            pair = (self.ctrl.query_driver(CMD_DRIVER_BUS4), self.ctrl.query_driver(CMD_DRIVER_BUS5))
+            if attempt > 0:
+                self._send_stop(disable=False)
+            d1 = self._query_driver_in_motion(CMD_DRIVER_BUS4)
+            if self._check_stop() or self._check_hard_stop():
+                break
+            self._send_stop(disable=False)
+            d2 = self._query_driver_in_motion(CMD_DRIVER_BUS5)
+            pair = (d1, d2)
             self._stopped_fault = self._driver_fault(*pair)
             if self._stopped_fault:
                 return None
@@ -1909,6 +1918,12 @@ class VerticalTrialRunner:
             and snap_rec.acc_mps2[0] <= RETREAT_DOWNHILL_ACC_X_THRESHOLD
         )
         downhill_turn = facing_downhill and leg.action.startswith("turn_")
+        facing_uphill = (leg.action == "uphill" and not leg.reverse) or (
+            not leg.reverse
+            and math.isfinite(snap_rec.acc_mps2[0])
+            and snap_rec.acc_mps2[0] >= abs(RETREAT_DOWNHILL_ACC_X_THRESHOLD)
+        )
+        uphill_turn = facing_uphill and leg.action.startswith("turn_")
 
         if cleaning_straight:
             cap_m = RETREAT_MAX_M
@@ -1964,13 +1979,18 @@ class VerticalTrialRunner:
                 event["rear_check"] = "skipped_traversed_path"
             elif downhill_turn:
                 event["rear_check"] = "skipped_downhill_slope"
+            elif uphill_turn:
+                event["rear_check"] = "skipped_uphill_slope"
             else:
                 if not self._rear_tof_requested:
                     self._rear_tof_requested = True
+                    if not self._check_stop():
+                        self._send_stop(disable=False)
                     if not self.ctrl.enable_tofs(mode=0, channels=("tof1",)):
                         warn("RETREAT_REAR_START_FAILED")
                 if why := blocked():
                     return None, why, False
+                self._send_stop(disable=False)
                 rear = self.ctrl.query_tof("tof1", timeout_s=0.35)
                 event["rear_mm"] = rear
                 if valid_rear_range(rear) and rear <= RETREAT_REAR_MIN_MM:
@@ -2048,15 +2068,24 @@ class VerticalTrialRunner:
                 event["reverse_counts"] = [moved[0], moved[1]]
 
                 tof_doc: dict[str, int | None] = {}
-                if rear is not None or (not cleaning_straight and not downhill_turn):
+                if rear is not None or (not cleaning_straight and not downhill_turn and not uphill_turn):
                     tof_doc["tof1"] = rear
                 jf.write(json.dumps({
                     "t_s": round(self._clock() - run_t0, 3), "leg_idx": idx,
                     "action": "front_retreat", "yaw_deg": self.imu.snapshot().yaw_deg,
                     "cmd": [0, reverse_code, 0, reverse_code],
                     "roller_level_cmd": 0,
-                    "tof_mm": tof_doc, "tof4_ignored": True, "reverse_counts": list(moved),
+                    "tof_mm": tof_doc, "tof4_ignored": True,
+                    "origin": list(origin), "pos": list(positions),
+                    "drv": {
+                        "m1": [d1.ack, d1.pos, d1.speed_erpm, d1.voltage_v],
+                        "m2": [d2.ack, d2.pos, d2.speed_erpm, d2.voltage_v],
+                    },
+                    "escalations": escalations,
+                    "reverse_counts": list(moved),
                 }) + "\n")
+                if hasattr(jf, "flush"):
+                    jf.flush()
 
                 avg_moved = 0.5 * (moved[0] + moved[1])
                 if (avg_moved >= max_counts and min(moved[0], moved[1]) > 0) or max(moved[0], moved[1]) >= max_counts:
