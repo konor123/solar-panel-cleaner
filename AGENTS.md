@@ -23,6 +23,7 @@
   - 다수의 문서·모듈·데이터시트 분석은 여러 개의 `omp-run.sh --model ergo` 호출을 백그라운드(`&` + `wait`)로 동시 실행하거나, 독립 Orca 워커를 동시 기동해 처리한다.
   - 병렬 실행 시 OpenGateway 모델별 동시성 한도(과도한 동시 몰림 방지, `429` 시 `Retry-After` 준수 또는 다른 UltraFast 모델 분산), 입력 `256K` 토큰 이하 유지(필요 파일만 전달), 1회 `--max-cost` 상한을 지키며 `402`(잔액 부족) 발생 시 즉시 중단하고 보고한다.
 - **역할 분리 및 검증**: 아키텍처·안전(P0)·제어 설계, 하드웨어·로봇 접근, 최종 통합 검수 및 `git commit`/`push`는 Coordinator와 최상위 자문 모델(예: Codex `gpt-6.3-astra`)이 담당한다. OMP 및 워커 산출물의 핵심 수치·경로·변경 범위는 Coordinator가 원본 및 `git diff`로 검증한다.
+- **Codex `astra` 워커 `fast` 모드 필수 사용**: Codex `astra` 계열 모델(예: `gpt-6.3-astra`)로 워커를 호출할 때는 항상 `fast` 모드(`service_tier = "fast"`, 지원 모델의 `priority` 티어)를 사용한다. Orca CLI(`orca orchestration worker-start`)에 별도 `--fast` 플래그가 없으므로, 기동 전 활성 Codex 프로필의 `config.toml`에 `service_tier = "fast"`가 설정되어 있는지 확인하고 기동 후 워커 상태의 `fast` 표시로 적용 여부를 검증한다.
 
 ## 3. 실물 로봇·하드웨어 안전 및 배포 경계
 
