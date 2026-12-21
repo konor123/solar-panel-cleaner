@@ -546,7 +546,7 @@ class LocalDashboardServer(
                     expiryNs = if (turnOn) nanoClock() + 600_000_000_000L else 0L
                     sendJson(socket, 200, JSONObject().put("msg", "권한 변경 완료"))
                 }
-                "/plan", "/start", "/return", "/stop" -> {
+                "/plan", "/start", "/stop" -> {
                     val act = req.path.substring(1)
                     if (act != "stop" && nanoClock() >= expiryNs) {
                         sendJson(socket, 403, JSONObject().put("msg", "상단에서 제어를 허용하세요"))
@@ -558,7 +558,7 @@ class LocalDashboardServer(
                         return
                     }
                     val current = endpoint
-                    if ((act == "start" || act == "return") && params.optString("confirm") != act) {
+                    if (act == "start" && params.optString("confirm") != act) {
                         sendJson(socket, 400, JSONObject())
                         return
                     }

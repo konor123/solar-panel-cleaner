@@ -397,7 +397,7 @@ input:disabled {opacity: 1; background: var(--input-dis-bg); color: var(--input-
   header > div {height: 48px}
   #safetybar {display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); gap: 4px; padding: 5px; top: env(safe-area-inset-top, 0px)}
   #safetybar #estop, #safetybar #reset {grid-column: span 2; min-width: 0}
-  #driveActions {grid-column: 1 / -1; display: grid; grid-template-columns: repeat(4,minmax(0,1fr)); border: 0; padding: 0; gap: 4px}
+  #driveActions {grid-column: 1 / -1; display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); border: 0; padding: 0; gap: 4px}
   #safetybar button {padding: 4px 2px; font-size: 13px}
   .safety-state {grid-column: 1 / -1; display: block; padding: 2px 5px}
   #safeState {font-size: 12px}

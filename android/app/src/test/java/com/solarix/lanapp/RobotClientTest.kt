@@ -202,6 +202,14 @@ class RobotClientTest {
         val client = RobotClient(transport)
         val ctrl = RobotControl(client) { nowMs }
 
+        // Removed return command is rejected
+        try {
+            ctrl.run("10.0.0.5", 8091, "return", JSONObject().put("job", "job-1"))
+            fail("Expected unsupported command error")
+        } catch (e: IllegalArgumentException) {
+            assertEquals("지원하지 않는 명령", e.message)
+        }
+
         // Plan TTL expiry after >90s
         val p1 = ctrl.run("10.0.0.5", 8091, "plan", JSONObject().put("length_m", 2.5).put("width_m", 4.5))
         nowMs += 91_000L

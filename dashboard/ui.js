@@ -146,7 +146,6 @@ function buttons(){
  }
  if(plan)add(reason,'','계획 유효시간 '+Math.ceil((deadline-Date.now())/1000)+'초')
  reason.className=why.length||faults.length?'blocked':'clear'
- $('home').disabled=!enable||!live.active||!live.own
  $('stop').disabled=!ok||!(live.active&&live.own||live.pending)
  $('arm').hidden=!live.local
  txt('arm',live.enabled?'제어 잠금':'제어 허용')
@@ -330,7 +329,6 @@ $('start').onclick=async()=>{
  if(confirm(warning+'실제 로봇이 움직일 수 있습니다. 현장 안전을 확인하고 세로 N자 제어기에 시작 요청을 보낼까요?')&&Date.now()<deadline)
    command('start',{key:plan,confirm:'start',ack})
 }
-$('home').onclick=()=>{if(confirm('실제 로봇을 정지·복귀시키겠습니까?'))command('return',{job:live.job,confirm:'return'})}
 $('stop').onclick=()=>command('stop',{})
 let sendingStop=false,resetBusy=false
 const issues={EDGE_OR_FALL_RISK:'경계 또는 추락 위험',BATTERY_OR_BMS_UNAVAILABLE:'배터리 또는 BMS 데이터 미수신',TOPIC_TIMEOUT_loc:'위치 정보 시간 초과',TOPIC_TIMEOUT_base:'구동부 정보 시간 초과',TOPIC_TIMEOUT_edge:'경계 정보 시간 초과',TOPIC_TIMEOUT_act:'구동 장치 정보 시간 초과',TOPIC_TIMEOUT_vbase:'가상 구동부 정보 시간 초과',TOPIC_TIMEOUT_safety:'안전 정보 시간 초과',ESTOP_LATCHED:'비상정지 잠금됨'}

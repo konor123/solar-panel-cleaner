@@ -365,7 +365,7 @@ class RobotControl(
     }
 
     fun run(host: String, port: Int, action: String, params: JSONObject): JSONObject {
-        if (action !in setOf("stop", "return", "plan", "start")) {
+        if (action !in setOf("stop", "plan", "start")) {
             throw IllegalArgumentException("지원하지 않는 명령")
         }
         val targetKey = "$host:$port"
@@ -384,18 +384,6 @@ class RobotControl(
             if (blocked) throw IllegalArgumentException("제어 권한 재확인 필요")
             val d = client.status(host, port)
             val j = d.optJSONObject("square_job") ?: JSONObject()
-            if (action == "return") {
-                val isOwn = RobotClient.strictBool(d.opt("is_this_version")) == true
-                val active = RobotClient.strictBool(j.opt("active")) == true
-                val jobId = RobotClient.nullableString(j.opt("job_id"))
-                val requestedJob = RobotClient.nullableString(params.opt("job"))
-                if (!isOwn || !active || jobId.isNullOrEmpty() || jobId != requestedJob) {
-                    throw IllegalArgumentException("작업 재확인 필요")
-                }
-                if (blocked) throw IllegalArgumentException("비상정지 요청 중")
-                client.call(host, port, "return", JSONObject())
-                return JSONObject().put("msg", "복귀 요청 전달")
-            }
             if (RobotClient.strictBool(j.opt("active")) != false) {
                 throw IllegalArgumentException("대기 상태 확인 필요")
             }

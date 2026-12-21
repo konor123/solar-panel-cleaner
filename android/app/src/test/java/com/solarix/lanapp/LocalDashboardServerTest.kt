@@ -206,8 +206,9 @@ class LocalDashboardServerTest {
         val planDenied = open("/plan", method = "POST", origin = origin, body = """{"width_m":4.5,"length_m":2.5}""")
         assertEquals(403, planDenied.code)
 
-        // Enable then plan succeeds
+        // Enable then plan succeeds; removed /return route returns 404
         assertEquals(200, open("/enable", method = "POST", origin = origin, body = """{"on":true}""").code)
+        assertEquals(404, open("/return", method = "POST", origin = origin, body = """{"job":"j1","confirm":"return"}""").code)
         val planOk = open("/plan", method = "POST", origin = origin, body = """{"width_m":4.5,"length_m":2.5}""")
         assertEquals(200, planOk.code)
         assertEquals(10, JSONObject(planOk.text()).getInt("rows"))
