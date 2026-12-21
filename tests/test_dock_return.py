@@ -272,9 +272,10 @@ def test_exit_dock_never_queries_dock_camera_even_if_blind(tmp_path):
     assert summary["status"] == "COMPLETED", summary["abort_reason"]
     assert plant.pre_return_observations == 0
     assert result["reference_stage"] == "return_only"
-    assert result["rear_tof_enabled"] is False
-    assert result["tof1_confirmed"] is False
-    assert result["completion_basis"] == "encoder"
+    assert result["rear_tof_enabled"] is True
+    assert result["tof1_trigger"] == "encoder_proximity"
+    assert result["tof1_confirmed"] is True
+    assert result["completion_basis"] == "tof1"
     assert not result["visual_pose_verified"]
     assert result["guided_samples"] == 0
     assert result["final_vision_fault"] == "DOCK_FINAL_VIEW_MISSING"
@@ -309,9 +310,10 @@ def test_dock_vision_errors_never_stop_driving(tmp_path, fault, expected_fault):
     assert not result["visual_pose_verified"]
     assert expected_fault in result["vision_faults"]
     if fault == "vision_crash":
-        assert result["rear_tof_enabled"] is False
-        assert result["tof1_confirmed"] is False
-        assert result["completion_basis"] == "encoder"
+        assert result["rear_tof_enabled"] is True
+        assert result["tof1_trigger"] == "encoder_proximity"
+        assert result["tof1_confirmed"] is True
+        assert result["completion_basis"] == "tof1"
         assert result["guided_samples"] == 0
     else:
         assert result["tof1_confirmed"] is True
@@ -348,8 +350,10 @@ def test_missing_dock_camera_still_completes_route(tmp_path, monkeypatch):
     assert summary["status"] == "COMPLETED", summary["abort_reason"]
     assert "DOCK_CAMERA_REQUIRED" in result["vision_faults"]
     assert result["reference_stage"] == "vision_unavailable"
-    assert not result["tof1_confirmed"] and not result["visual_pose_verified"]
-    assert result["completion_basis"] == "encoder"
+    assert result["rear_tof_enabled"] is True
+    assert result["tof1_trigger"] == "encoder_proximity"
+    assert result["tof1_confirmed"] is True and not result["visual_pose_verified"]
+    assert result["completion_basis"] == "tof1"
 
 
 @pytest.mark.parametrize("fault", ["occluded", "stale", "temporary"])
@@ -499,11 +503,11 @@ def test_tof1_accepts_close_range_and_jumps_without_obstacle_rejection(tmp_path,
     assert result["stopped_tof1_mm"] == [expected_mm, expected_mm, expected_mm]
 
 
-@pytest.mark.parametrize("case", ["blind_no_tof1", "far_span_no_tof1", "sentinel_restored", "sentinel_persistent", "stop_unconfirmed"])
-def test_tof1_blind_vision_never_enables_rear_tof_and_reacquires_on_8190_when_active(tmp_path, case):
+@pytest.mark.parametrize("case", ["blind_encoder_proximity", "low_span_encoder_proximity", "sentinel_restored", "sentinel_persistent", "stop_unconfirmed"])
+def test_tof1_encoder_proximity_fallback_and_reacquires_on_8190_when_active(tmp_path, case):
     class SentinelPlant(ReturnPlant):
         def __init__(self, imu):
-            super().__init__(imu, 0., "no_reference" if case == "blind_no_tof1" else None)
+            super().__init__(imu, 0., "no_reference" if case == "blind_encoder_proximity" else None)
             self.tof1_queries = 0
             self.loss_at = None
             self.waiting = False
@@ -511,8 +515,6 @@ def test_tof1_blind_vision_never_enables_rear_tof_and_reacquires_on_8190_when_ac
 
         def enable_tofs(self, mode=0, channels=("tof4",)):
             if "tof1" in channels:
-                if case in ("blind_no_tof1", "far_span_no_tof1"):
-                    raise AssertionError("tof1 must stay disabled until vision confirms proximity")
                 if self.waiting:
                     assert self.m1_code == self.m2_code == 0 and not self.restarted
                     self.restarted = True
@@ -521,8 +523,6 @@ def test_tof1_blind_vision_never_enables_rear_tof_and_reacquires_on_8190_when_ac
         def query_tof(self, ch_name, timeout_s=.22):
             if ch_name == "tof1":
                 self.tof1_queries += 1
-                if case in ("blind_no_tof1", "far_span_no_tof1"):
-                    return 44
                 if case == "stop_unconfirmed" and self.final_stop:
                     return None
                 if case in ("sentinel_restored", "sentinel_persistent") and self.commands:
@@ -537,7 +537,7 @@ def test_tof1_blind_vision_never_enables_rear_tof_and_reacquires_on_8190_when_ac
             return super().query_tof(ch_name, timeout_s)
 
         def latest(self):
-            if case == "far_span_no_tof1" and self.returning:
+            if case == "low_span_encoder_proximity" and self.returning:
                 return DockView(self.time, 0.5, 0.65, 0.04, 0.0)
             return super().latest()
 
@@ -560,12 +560,14 @@ def test_tof1_blind_vision_never_enables_rear_tof_and_reacquires_on_8190_when_ac
     )
     summary = runner.run()
     result = summary["dock_return"]
-    if case in ("blind_no_tof1", "far_span_no_tof1"):
+    if case in ("blind_encoder_proximity", "low_span_encoder_proximity"):
         assert summary["status"] == "COMPLETED", summary["abort_reason"]
-        assert plant.tof1_queries == 0
-        assert result["rear_tof_enabled"] is False
-        assert result["tof1_confirmed"] is False
-        assert result["completion_basis"] == "encoder"
+        assert plant.tof1_queries > 0
+        assert result["rear_tof_enabled"] is True
+        assert result["tof1_trigger"] == "encoder_proximity"
+        assert result["tof1_started_at_m"] <= (0.60 if case == "blind_encoder_proximity" else 0.15)
+        assert result["tof1_confirmed"] is True
+        assert result["completion_basis"] == "tof1"
     elif case == "sentinel_restored":
         assert summary["status"] == "COMPLETED", summary["abort_reason"]
         assert plant.restarted and result["tof1_confirmed"] is True
@@ -697,7 +699,7 @@ def test_dock_vision_warms_up_during_turn_for_reverse_and_guides_immediately(tmp
     assert dock_res["guided_samples"] == len(rev_rows)
     assert "DOCK_ALIGNMENT_LIMIT" not in dock_res["vision_faults"]
     assert dock_res["rear_tof_enabled"] is True
-    assert dock_res["tof1_confirmed"] is False
+    assert dock_res["tof1_confirmed"] is True
 
 
 def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, camera):
@@ -747,7 +749,7 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, came
     assert "DOCK_ALIGNMENT_LIMIT" not in dock_res["vision_faults"]
     assert dock_res["guided_samples"] > 0
     assert dock_res["rear_tof_enabled"] is True
-    assert dock_res["tof1_confirmed"] is False
+    assert dock_res["tof1_confirmed"] is True
     with open(result["files"]["jsonl"]) as stream:
         rev_rows = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
     first_guide = next(r for r in rev_rows if r["dock"]["phase"] == "guide")
@@ -1149,8 +1151,8 @@ def test_return_route_fallback_steers_within_final_heading_gate_with_default_x_r
     runner._build_route = lambda: plant.route(runner.dock_exit_m)
     summary = runner.run()
     assert summary["status"] == "COMPLETED", summary["abort_reason"]
-    assert summary["dock_return"]["completion_basis"] == "encoder"
-    assert summary["dock_return"]["tof1_confirmed"] is False
+    assert summary["dock_return"]["completion_basis"] == "tof1"
+    assert summary["dock_return"]["tof1_confirmed"] is True
     assert any(c1 != c2 for c1, c2 in plant.commands)
     assert abs(imu.yaw_deg) <= 1.0
 
@@ -1197,7 +1199,7 @@ def test_return_final_diagnostics_preserve_real_faults_and_stop(tmp_path, mode):
         clock_fn=lambda: ctrl.now,
         sleep_fn=lambda dt: setattr(ctrl, "now", ctrl.now + dt),
     )
-    runner._dock_stats = {"required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0}
+    runner._dock_stats = {"required": False, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0}
     _row, status, reason = runner._execute_straight_leg(
         0,
         Leg("reverse_to_dock", 0.0, 0.0, 180.0, reverse=True),
@@ -1320,7 +1322,7 @@ def test_return_rear_fallback_does_not_loop_or_ignore_stop(tmp_path, mode):
         assert len(plant.commands) == 160 and not dock["tof1_confirmed"]
 
 
-def test_vision_lost_enables_tof1_survives_far_sentinel_without_encoder_extension(tmp_path):
+def test_vision_lost_enables_tof1_survives_far_sentinel_and_completes_close_range(tmp_path):
     class ShortfallPlant(ReturnPlant):
         travel = 1.60
 
@@ -1385,8 +1387,9 @@ def test_vision_lost_enables_tof1_survives_far_sentinel_without_encoder_extensio
     assert dock["tof1_trigger"] == "vision_lost"
     assert dock["tof1_out_of_range_count"] > 0
     assert "tof1_fallback_reason" not in dock
-    assert "tof1_extended_counts" not in dock
-    assert len(plant.commands) == 160
+    assert dock["tof1_extended_counts"] > 0
+    assert dock["tof1_confirmed"] is True
+    assert dock["completion_basis"] == "tof1"
     with open(summary["files"]["jsonl"]) as stream:
         rev = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
     assert rev
@@ -1454,8 +1457,9 @@ def test_far_single_frame_vision_glare_does_not_trigger_vision_lost_tof1(tmp_pat
     runner_a._build_route = lambda: plant_a.route(runner_a.dock_exit_m)
     res_a = runner_a.run()
     assert res_a["status"] == "COMPLETED"
-    assert res_a["dock_return"]["rear_tof_enabled"] is False
-    assert plant_a.tof1_enabled_at_depth is None
+    assert res_a["dock_return"]["tof1_trigger"] == "encoder_proximity"
+    assert res_a["dock_return"]["tof1_started_at_m"] <= 0.60
+    assert plant_a.tof1_enabled_at_depth is not None and plant_a.tof1_enabled_at_depth < 6.50
 
     # (b) Multi-frame far loss waits until to_origin <= 1.5 m before enabling ToF1.
     imu_b = MockImuReader()
@@ -1685,3 +1689,133 @@ def test_tof1_120mm_overrides_extra_reverse_and_stops_immediately_without_seatin
     assert runner_c._dock_stats["extra_reverse_m"] == pytest.approx(0.54)
     assert runner_c._dock_stats["tof1_confirmed"] is True
     assert runner_c._dock_stats["completion_basis"] == "tof1"
+
+
+def test_problem1_heavy_slip_and_problem3_blind_and_double_blind_safety(tmp_path):
+    class DockScenarioPlant(MockAiCr02Controller):
+        def __init__(
+            self,
+            imu,
+            *,
+            start_dist_m: float,
+            slip: float = 0.0,
+            blind: bool = False,
+            low_span: bool = False,
+            tof1_fail_start: bool = False,
+            tof1_fixed_mm: int | None = None,
+            dropout_at_mm: int | None = None,
+            step_m: float = 0.02,
+        ):
+            super().__init__(imu, counts_per_step=20_000)
+            self.depth_at_dock = 0.30
+            self.depth = self.depth_at_dock + start_dist_m
+            self.slip = slip
+            self.blind = blind
+            self.low_span = low_span
+            self.tof1_fail_start = tof1_fail_start
+            self.tof1_fixed_mm = tof1_fixed_mm
+            self.dropout_at_mm = dropout_at_mm
+            self.dropout_active = False
+            self.step_m = step_m
+            self.now = 0.0
+            self.cmds = 0
+            self.stop_read_cmd = None
+            self.stopped_m = False
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels and self.tof1_fail_start:
+                return False
+            return super().enable_tofs(mode, channels)
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.cmds += 1
+            enc_counts = round(self.step_m * (1.0 + self.slip) * 1_000_000)
+            self.depth -= self.step_m
+            self.pos1 -= enc_counts
+            self.pos2 += enc_counts
+            self.enabled = True
+            self.now += 0.02
+
+        def send_stop(self, disable=False, *, stop_roller=None):
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+            if disable:
+                self.stopped_m = True
+
+        def _mm(self):
+            if self.tof1_fixed_mm is not None:
+                return self.tof1_fixed_mm
+            return round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+
+        def query_tof(self, ch, timeout_s=0.22):
+            self.now += 0.01
+            if ch == "tof1":
+                mm = self._mm()
+                if self.stopped_m:
+                    return mm
+                if self.dropout_at_mm is not None and mm <= self.dropout_at_mm:
+                    self.dropout_active = True
+                if self.dropout_active:
+                    return None
+                if mm > 2000:
+                    return 8191
+                if mm <= DOCK_STOP_MM and self.stop_read_cmd is None:
+                    self.stop_read_cmd = self.cmds
+                return mm
+            return 90
+
+        def latest(self):
+            if self.blind:
+                return None
+            span = 0.06 if self.low_span else min(0.20, 0.12 * self.depth_at_dock / max(0.25, self.depth))
+            return DockView(self.now, 0.5, 0.68, span, 0.0)
+
+    def _run_case(name, plant, extra_m, origin_m):
+        runner = VerticalTrialRunner(
+            plant, plant.imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
+            out_dir=tmp_path / name, stop_file=tmp_path / f"stop_{name}",
+            counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+            clock_fn=lambda: plant.now, sleep_fn=lambda dt: setattr(plant, "now", plant.now + dt), settle_s=0.0,
+        )
+        runner._dock_stats = {
+            "required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0,
+            "rear_tof_enabled": False, "tof1_confirmed": False, "visual_pose_verified": False,
+            "stop_threshold_mm": DOCK_STOP_MM,
+        }
+        runner._dock_guide = DockReturnGuide(None, 0.0, 0.35, None)
+        row, status, reason = runner._execute_straight_leg(
+            0, Leg("reverse_to_dock", extra_m, 0.0, 180.0, reverse=True),
+            0.0, (-origin_m, 0.0), 0.0, io.StringIO(), dock_source=plant,
+        )
+        return runner._dock_stats, row, status, reason
+
+    # (a) Heavy slip (+28% on 4.2m panel, low span < 0.075): encoder_proximity + laser close finish.
+    pa = DockScenarioPlant(MockImuReader(), start_dist_m=4.20, slip=0.28, low_span=True)
+    da, _ra, sa, _ = _run_case("a_slip28", pa, 0.84, 4.20)
+    assert sa == "OK" and da["tof1_trigger"] == "encoder_proximity"
+    assert da["tof1_extended_counts"] > 0
+    assert da["tof1_confirmed"] is True and da["completion_basis"] == "tof1"
+    assert pa.stop_read_cmd == pa.cmds
+
+    # (b) No extension beyond +20% when ToF1 > 1000 mm at target limit.
+    pb = DockScenarioPlant(MockImuReader(), start_dist_m=2.0, tof1_fixed_mm=1200)
+    db, _rb, sb, _ = _run_case("b_far_no_ext", pb, 0.20, 0.80)
+    assert sb == "OK" and "tof1_extended_counts" not in db
+
+    # (c) Blind camera with healthy ToF1 stops near x=0.0 instead of driving +20% extra reverse.
+    pc = DockScenarioPlant(MockImuReader(), start_dist_m=1.00, blind=True)
+    dc, rc, sc, _ = _run_case("c_blind_tof1", pc, 0.20, 1.00)
+    assert sc == "OK" and dc["tof1_trigger"] == "encoder_proximity"
+    assert dc["tof1_confirmed"] is True and dc["completion_basis"] == "tof1"
+    assert abs(rc["enc_dist_avg_cm"]) < 105.0
+
+    # (d) Double-blind (blind camera + ToF1 start fails) clamps back to nominal origin x=0.0.
+    pd = DockScenarioPlant(MockImuReader(), start_dist_m=1.00, blind=True, tof1_fail_start=True)
+    dd, rd, sd, _ = _run_case("d_double_blind", pd, 0.20, 1.00)
+    assert sd == "OK" and dd["extra_reverse_clamped_blind"] is True
+    assert abs(rd["enc_dist_avg_cm"]) <= 102.0
+
+    # (e) Close ToF1 dropout (131 mm -> None x3) clamps remaining extra reverse to ~5 cm.
+    pe = DockScenarioPlant(MockImuReader(), start_dist_m=1.00, dropout_at_mm=131)
+    de, re_row, se, _ = _run_case("e_close_dropout", pe, 0.50, 1.00)
+    assert se == "OK" and de["close_tof1_fallback_clamped"] is True
+    assert abs(re_row["enc_dist_avg_cm"]) < 116.0

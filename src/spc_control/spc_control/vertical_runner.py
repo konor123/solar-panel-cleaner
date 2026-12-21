@@ -162,6 +162,11 @@ TURN_STOP_LEAD_CAP_DEG = 4.0
 TURN_FINAL_FAST_DEG = 25.0
 TURN_WRONG_SPIN_CONSECUTIVE = 2
 DOCK_TOF_START_M = 1.0
+DOCK_BLIND_TOF_START_M = 0.60
+DOCK_LOW_SPAN_TOF_START_M = 0.15
+DOCK_TOF_CLOSE_EXTEND_MAX_MM = 1000
+DOCK_TOF_CLOSE_EXTEND_MAX_M = 0.80
+DOCK_TOF_CLOSE_FALLBACK_MM = 200
 DOCK_VISION_LOSS_TOF_CYCLES = 2
 DOCK_VISION_LOSS_MIN_SPAN = 0.03
 DOCK_VISION_LOSS_MIN_FRAMES = 2
@@ -3001,6 +3006,26 @@ class VerticalTrialRunner:
         tof1_invalid_streak = 0
         tof1_warmup_misses = 0
         tof1_trigger: str | None = None
+        guiding = False
+        min_valid_tof1_mm: int | None = None
+        nominal_origin_counts = round(abs(prev_xy[0]) * self.counts_per_meter * scale) if returning else original_counts
+        max_tof_extended_counts = original_counts + round(DOCK_TOF_CLOSE_EXTEND_MAX_M * self.counts_per_meter * scale)
+
+        def _apply_tof1_fallback_clamp(cur_progress: float) -> None:
+            nonlocal target_counts
+            if not returning:
+                return
+            if not seen_dock_vision and not guiding:
+                if target_counts > nominal_origin_counts:
+                    target_counts = nominal_origin_counts
+                    self._dock_stats["extra_reverse_clamped_blind"] = True
+            elif min_valid_tof1_mm is not None and min_valid_tof1_mm <= DOCK_TOF_CLOSE_FALLBACK_MM:
+                allow_m = max(0.0, (min_valid_tof1_mm - DOCK_STOP_MM) / 1000.0) + 0.03
+                close_cap = round(cur_progress + allow_m * self.counts_per_meter * scale)
+                if target_counts > close_cap:
+                    target_counts = close_cap
+                    self._dock_stats["close_tof1_fallback_clamped"] = True
+
         imu_snap_samples: list[float] = []
         last_imu_snap_obs_ts: float | None = None
         last_imu_snap_s: float = -1e9
@@ -3073,12 +3098,13 @@ class VerticalTrialRunner:
                     self._dock_stats["approach_tof1_mm"] = rear_mm
                     if valid_rear_range(rear_mm):
                         rear_range_seen = True
+                        min_valid_tof1_mm = rear_mm if min_valid_tof1_mm is None else min(min_valid_tof1_mm, rear_mm)
                         tof1_invalid_streak = 0
                         if rear_mm <= DOCK_STOP_MM:
                             stop_cmd_avg = fwd_avg
                             break
                     elif (
-                        tof1_trigger == "vision_lost"
+                        tof1_trigger in ("vision_lost", "encoder_proximity")
                         and not rear_range_seen
                         and rear_mm in RANGE_SENTINELS
                     ):
@@ -3086,7 +3112,7 @@ class VerticalTrialRunner:
                             self._dock_stats.get("tof1_out_of_range_count", 0) + 1
                         )
                     elif (
-                        tof1_trigger == "vision_lost"
+                        tof1_trigger in ("vision_lost", "encoder_proximity")
                         and not rear_range_seen
                         and rear_mm is None
                         and tof1_warmup_misses < DOCK_TOF_WARMUP_MISSES
@@ -3113,19 +3139,38 @@ class VerticalTrialRunner:
                                 break
                             if positions is None:
                                 rear_active = False
+                                _apply_tof1_fallback_clamp(progress)
                                 continue
                             pos1, pos2 = positions
                             ready_rear = self._dock_stats.get("approach_tof1_mm")
                             if valid_rear_range(ready_rear):
                                 rear_range_seen = True
+                                min_valid_tof1_mm = (
+                                    ready_rear
+                                    if min_valid_tof1_mm is None
+                                    else min(min_valid_tof1_mm, ready_rear)
+                                )
                                 if ready_rear <= DOCK_STOP_MM:
                                     stop_cmd_avg = fwd_avg
                                     break
                             continue
 
             if remaining <= 0:
-                stop_cmd_avg = fwd_avg
-                break
+                if (
+                    returning
+                    and rear_active
+                    and valid_rear_range(rear_mm)
+                    and DOCK_STOP_MM < rear_mm <= DOCK_TOF_CLOSE_EXTEND_MAX_MM
+                    and target_counts < max_tof_extended_counts
+                ):
+                    ext_m = max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0)
+                    needed = round(progress + ext_m * self.counts_per_meter * scale)
+                    target_counts = min(max_tof_extended_counts, max(target_counts, needed))
+                    self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
+                    remaining = target_counts - progress
+                else:
+                    stop_cmd_avg = fwd_avg
+                    break
 
             if leg.action == "downhill":
                 base_code = MIN_DRIVE_CODE if remaining <= downhill_slow_counts else self.downhill_code
@@ -3278,14 +3323,24 @@ class VerticalTrialRunner:
                 and vision_lost_streak >= DOCK_VISION_LOSS_TOF_CYCLES
                 and to_origin <= DOCK_VISION_LOSS_MAX_ORIGIN_M
             )
+            encoder_prox_trigger = (
+                bool(self._dock_stats.get("required"))
+                and (
+                    (not guiding and to_origin <= DOCK_BLIND_TOF_START_M)
+                    or (guiding and to_origin <= DOCK_LOW_SPAN_TOF_START_M)
+                )
+            )
             if (returning and not rear_active and "tof1_fallback_reason" not in self._dock_stats
-                    and (prox_trigger or lost_trigger)):
+                    and (prox_trigger or lost_trigger or encoder_prox_trigger)):
                 if tracks_driving:
                     self._send_stop()
                     tracks_driving = False
                 self._rear_tof_requested = True
                 self._dock_stats["rear_tof_enabled"] = True
-                tof1_trigger = "vision_proximity" if prox_trigger else "vision_lost"
+                tof1_trigger = (
+                    "vision_proximity" if prox_trigger
+                    else ("vision_lost" if lost_trigger else "encoder_proximity")
+                )
                 self._dock_stats["tof1_trigger"] = tof1_trigger
                 if prox_trigger and view is not None:
                     self._dock_stats["tof1_started_span"] = round(view.span, 4)
@@ -3301,11 +3356,15 @@ class VerticalTrialRunner:
                         break
                     if positions is None:
                         rear_active = False
+                        _apply_tof1_fallback_clamp(progress)
                         continue
                     pos1, pos2 = positions
                     ready_rear = self._dock_stats.get("approach_tof1_mm")
                     if valid_rear_range(ready_rear):
                         rear_range_seen = True
+                        min_valid_tof1_mm = (
+                            ready_rear if min_valid_tof1_mm is None else min(min_valid_tof1_mm, ready_rear)
+                        )
                         tof1_invalid_streak = 0
                         if ready_rear <= DOCK_STOP_MM:
                             stop_cmd_avg = fwd_avg
@@ -3317,6 +3376,7 @@ class VerticalTrialRunner:
                         if reason:
                             status = "ABORTED"
                             break
+                        _apply_tof1_fallback_clamp(progress)
                         continue
                     if stop_reason := self._check_stop():
                         status, reason = "ABORTED", stop_reason
@@ -3652,8 +3712,20 @@ class VerticalTrialRunner:
             jf.write(json.dumps(sample_doc) + "\n")
             cycle += 1
             if sign_dir * fwd_avg >= target_counts - shift_allowance:
-                stop_cmd_avg = fwd_avg
-                break
+                if (
+                    returning
+                    and rear_active
+                    and valid_rear_range(rear_mm)
+                    and DOCK_STOP_MM < rear_mm <= DOCK_TOF_CLOSE_EXTEND_MAX_MM
+                    and target_counts < max_tof_extended_counts
+                ):
+                    ext_m = max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0)
+                    needed = round(sign_dir * fwd_avg + ext_m * self.counts_per_meter * scale)
+                    target_counts = min(max_tof_extended_counts, max(target_counts, needed))
+                    self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
+                else:
+                    stop_cmd_avg = fwd_avg
+                    break
             self._sleep(0.02)
 
         side_state.close_if_active(self._clock(), run_t0, status="LEG_END")
