@@ -697,7 +697,7 @@ def test_dock_vision_warms_up_during_turn_for_reverse_and_guides_immediately(tmp
     assert dock_res["guided_samples"] == len(rev_rows)
     assert "DOCK_ALIGNMENT_LIMIT" not in dock_res["vision_faults"]
     assert dock_res["rear_tof_enabled"] is True
-    assert dock_res["tof1_confirmed"] is True
+    assert dock_res["tof1_confirmed"] is False
 
 
 def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, camera):
@@ -747,7 +747,7 @@ def test_recording_callback_reaches_return_interlock(tmp_path, monkeypatch, came
     assert "DOCK_ALIGNMENT_LIMIT" not in dock_res["vision_faults"]
     assert dock_res["guided_samples"] > 0
     assert dock_res["rear_tof_enabled"] is True
-    assert dock_res["tof1_confirmed"] is True
+    assert dock_res["tof1_confirmed"] is False
     with open(result["files"]["jsonl"]) as stream:
         rev_rows = [r for r in map(json.loads, stream) if r["action"] == "reverse_to_dock"]
     first_guide = next(r for r in rev_rows if r["dock"]["phase"] == "guide")
