@@ -56,3 +56,14 @@ Thumbs.db
 references/*_HANDOVER_*.md
 
 /dashboard/company-ci.png
+
+# Android build artifacts & signing secrets
+android/.gradle/
+android/local.properties
+android/build/
+android/app/build/
+*.apk
+*.jks
+*.keystore
+*.p12
+*.pass

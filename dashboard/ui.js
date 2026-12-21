@@ -19,6 +19,7 @@ function applyTheme(){
   themeBtn.title=dark?'라이트 모드로 전환':'다크 모드로 전환'
  }
  if(themePref)for(const m of document.querySelectorAll('meta[name="theme-color"]'))m.content=dark?'#11262f':'#ffffff'
+ try{window.SolarixNative?.onThemeChanged?.(dark)}catch{}
 }
 applyTheme()
 themeQuery.addEventListener('change',()=>{if(!themePref)applyTheme()})
@@ -29,17 +30,42 @@ if(themeBtn)themeBtn.onclick=()=>{
 }
 if(location.hash){sessionStorage.setItem('key',location.hash.slice(1));history.replaceState(null,'','/')}
 let live={},trail=[],job,plan,planSegments=[],link,busy=false,auth=false,now=0
-async function api(path,data){
- const requestedAt=performance.now()
- const res=await fetch('/'+path,{method:data?'POST':'GET',headers:{'X-Solar':'1','Authorization':'Bearer '+(sessionStorage.getItem('key')||''),'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal:AbortSignal.timeout(data?13000:8500)})
- auth=res.status===401
- const obj=await res.json()
- if(!res.ok)throw Error(obj.msg||'관제 PC의 기기 연결 QR을 이용하세요.')
- if(path==='status'&&obj.attitude){
-  const age=obj.attitude.age_s
-  obj.attitudeExpires=Number.isFinite(age)&&age>=0?requestedAt+2500-age*1000:0
+function makeTimeout(ms){
+ if(typeof AbortSignal!=='undefined'&&typeof AbortSignal.timeout==='function'){
+  return {signal:AbortSignal.timeout(ms),done(){}}
  }
- return obj
+ const controller=new AbortController()
+ const timer=setTimeout(()=>controller.abort(),ms)
+ return {signal:controller.signal,done(){clearTimeout(timer)}}
+}
+async function frameHash(blob){
+ const buf=await blob.arrayBuffer()
+ if(typeof crypto!=='undefined'&&crypto.subtle&&typeof crypto.subtle.digest==='function'){
+  return Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',buf))).join(',')
+ }
+ const bytes=new Uint8Array(buf)
+ let h1=0x811c9dc5,h2=0x01000193
+ for(let i=0;i<bytes.length;i++){
+  const b=bytes[i]
+  h1=Math.imul(h1^b,0x01000193)>>>0
+  h2=Math.imul(h2^((b+i)&255),0x85ebca6b)>>>0
+ }
+ return bytes.length+':'+h1.toString(16)+':'+h2.toString(16)
+}
+async function api(path,data,timeoutMs){
+ const requestedAt=performance.now()
+ const timeout=makeTimeout(timeoutMs||(data?13000:8500))
+ try{
+  const res=await fetch('/'+path,{method:data?'POST':'GET',headers:{'X-Solar':'1','Authorization':'Bearer '+(sessionStorage.getItem('key')||''),'Content-Type':'application/json'},body:data?JSON.stringify(data):undefined,signal:timeout.signal})
+  auth=res.status===401
+  const obj=await res.json()
+  if(!res.ok)throw Error(obj.msg||(live.app_mode?'앱 연결 상태를 다시 확인하세요.':'관제 PC의 기기 연결 QR을 이용하세요.'))
+  if(path==='status'&&obj.attitude){
+   const age=obj.attitude.age_s
+   obj.attitudeExpires=Number.isFinite(age)&&age>=0?requestedAt+2500-age*1000:0
+  }
+  return obj
+ }finally{timeout.done()}
 }
 function add(el,cls,content,tag='div'){
  let v=document.createElement(tag);el.append(v);v.className=cls;v.textContent=content;return v
@@ -104,7 +130,7 @@ function buttons(){
   if(!live.encoder)why.push('엔코더 준비 미확인')
   if(!live.ros)why.push('ROS 통신 확인 필요')
   if(!live.ready&&!why.length)why.push('구동 잠금·안전 상태 또는 최신 진단 확인 필요')
-  if(!live.enabled)why.push('관제 PC에서 제어 허용 필요')
+  if(!live.enabled)why.push(live.app_mode?'상단에서 제어 허용 필요':'관제 PC에서 제어 허용 필요')
  }
  $('start').disabled=!enable||!live.ready||live.active||why.length>0
  const reason=$('startWhy')
@@ -124,7 +150,7 @@ function buttons(){
  $('stop').disabled=!ok||!(live.active&&live.own||live.pending)
  $('arm').hidden=!live.local
  txt('arm',live.enabled?'제어 잠금':'제어 허용')
- txt('notice',!ok?'실시간 연결 필요':!live.enabled?'관제 PC에서 10분간 제어를 허용할 수 있습니다.':live.active?'진행 중인 작업을 확인하세요.':'청소 계획만 확인해도 로봇은 움직이지 않습니다.')
+ txt('notice',!ok?'실시간 연결 필요':!live.enabled?(live.app_mode?'상단에서 10분간 작업 제어를 허용할 수 있습니다.':'관제 PC에서 10분간 제어를 허용할 수 있습니다.'):live.active?'진행 중인 작업을 확인하세요.':'청소 계획만 확인해도 로봇은 움직이지 않습니다.')
  for(const id of ['length','width','xRatio','dockExit'])if($(id))$(id).disabled=busy||!!live.active
 }
 const lastTilt={}
@@ -159,10 +185,16 @@ function renderInstruments(d){
 function render(){
  renderSafety()
  const d=live
- txt('conn',auth?'접속 키 필요':live.online?'● 연결됨 · '+(live.via==='USB'?'USB':'Wi-Fi'):'○ 연결 끊김')
- $('pair').hidden=!live.local||!live.lan
- txt('dest',live.online?'SC-01　·　'+live.via+':8091　/　'+(live.lan||'로컬 전용'):'SC-01')
- const alert=auth?'관제 PC에서 모바일 연결을 누른 뒤 QR을 스캔하세요.':!live.online?'실시간 통신 끊김 · 네트워크와 로봇 전원을 확인하세요.':[live.active?'실제 작업 진행 중 · '+(phases[live.kind]||live.state):'',warnings().length?'진단 경고 · 상세 내용 확인 필요':'',!live.encoder?'엔코더 준비 미확인':'',live.error].filter(Boolean).join('　/　')||'실시간 상태 수신 중'
+ const appMode=Boolean(live.app_mode)
+ txt('conn',auth?'접속 키 필요':live.online?'● 연결됨 · '+(live.via==='USB'?'USB':'Wi-Fi'):appMode&&!live.robot_host?(live.discovering?'○ 검색 중':'○ IP 미설정'):'○ 연결 끊김')
+ $('conn').classList.toggle('interactive',appMode)
+ if(appMode){$('conn').setAttribute('role','button');$('conn').tabIndex=0}
+ else{$('conn').removeAttribute('role');$('conn').removeAttribute('tabindex')}
+ $('pair').hidden=!live.local||!live.lan||appMode
+ if($('connect'))$('connect').hidden=!appMode
+ txt('dest',appMode?(live.online?'SC-01　·　'+live.via+':'+(live.robot_port||8091)+'　/　SOLARIX LAN':'SC-01　·　'+(live.robot_host?live.robot_host+':'+(live.robot_port||8091):'IP 미설정')):(live.online?'SC-01　·　'+live.via+':8091　/　'+(live.lan||'로컬 전용'):'SC-01'))
+ const offlineMsg=appMode&&!live.robot_host?(live.discovering?'Wi-Fi에서 로봇을 자동 검색하고 있습니다…':'로봇 IP 미설정 · 상단 로봇 연결에서 IP를 입력하거나 자동 검색을 실행하세요.'):'실시간 통신 끊김 · 네트워크와 로봇 전원을 확인하세요.'
+ const alert=auth?(appMode?'앱 연결 토큰 오류 · 앱을 다시 실행하세요.':'관제 PC에서 모바일 연결을 누른 뒤 QR을 스캔하세요.'):!live.online?offlineMsg:[live.active?'실제 작업 진행 중 · '+(phases[live.kind]||live.state):'',warnings().length?'진단 경고 · 상세 내용 확인 필요':'',!live.encoder?'엔코더 준비 미확인':'',live.error].filter(Boolean).join('　/　')||'실시간 상태 수신 중'
  txt('alert',alert);$('alert').className=(live.ready&&!warnings().length)?'good':''
  txt('mode',live.online?'실시간':'오프라인')
  txt('legend',planSegments.length||live.plan_segments?.length?'● 현재 위치　┄ N자 경로　━ R 후진복귀':'● 장치 추정 위치')
@@ -191,6 +223,82 @@ async function poll(){
 }
 $('pair').onclick=async()=>{const p=await api('pair');link=p.url;$('qr').src='data:image/png;base64,'+p.qr;txt('cert','자체 인증서 SHA-256　'+p.sha);$('modal').showModal()}
 $('copy').onclick=async()=>{await navigator.clipboard.writeText(link);txt('copy','복사 완료')}
+function setConnectStatus(message,cls=''){
+ if(!$('connectStatus'))return
+ txt('connectStatus',message)
+ $('connectStatus').className=cls
+}
+function openConnectModal(){
+ if(!$('connectModal'))return
+ $('robotHost').value=live.robot_host||''
+ $('robotPort').value=String(live.robot_port||8091)
+ $('foundRobots').replaceChildren()
+ const locked=Boolean(live.active||live.pending)
+ $('saveRobot').disabled=locked
+ $('scanRobot').disabled=locked
+ setConnectStatus(locked?'작업 진행 또는 시작 확인 중에는 로봇 주소를 변경할 수 없습니다.':live.online?'현재 연결됨 · '+live.via+':'+(live.robot_port||8091):(live.robot_host?'저장된 주소 · '+live.robot_host+':'+(live.robot_port||8091):'로봇과 같은 Wi-Fi에서 IP를 입력하거나 자동 검색하세요.'),locked?'error':live.online?'ok':'')
+ if(!$('connectModal').open)$('connectModal').showModal()
+}
+async function saveRobotConfig(host,port){
+ const saveBtn=$('saveRobot'),scanBtn=$('scanRobot')
+ if(!saveBtn||!scanBtn)return
+ if(live.active||live.pending){
+  setConnectStatus('작업 진행 또는 시작 확인 중에는 로봇 주소를 변경할 수 없습니다.','error')
+  return
+ }
+ saveBtn.disabled=true;scanBtn.disabled=true
+ setConnectStatus('로봇 연결 확인 중…')
+ try{
+  const r=await api('app/config',{host:host.trim(),port:Number(port)},10000)
+  try{live=await api('status');now=Date.now()}catch{live={...live,online:false,active:false,ready:false}}
+  render()
+  setConnectStatus(r.msg||'저장 완료',live.online?'ok':'error')
+  if(live.online&&$('connectModal').open)$('connectModal').close()
+ }catch(e){
+  setConnectStatus(e.message||'연결 설정 저장 실패','error')
+ }finally{
+  const locked=Boolean(live.active||live.pending)
+  saveBtn.disabled=locked;scanBtn.disabled=locked
+ }
+}
+if($('connect'))$('connect').onclick=openConnectModal
+$('conn').onclick=()=>{if(live.app_mode)openConnectModal()}
+$('conn').onkeydown=event=>{if(live.app_mode&&(event.key==='Enter'||event.key===' ')){event.preventDefault();openConnectModal()}}
+if($('saveRobot'))$('saveRobot').onclick=()=>saveRobotConfig($('robotHost').value,$('robotPort').value)
+if($('scanRobot'))$('scanRobot').onclick=async()=>{
+ const saveBtn=$('saveRobot'),scanBtn=$('scanRobot'),list=$('foundRobots')
+ if(live.active||live.pending){
+  setConnectStatus('작업 진행 또는 시작 확인 중에는 로봇 주소를 변경할 수 없습니다.','error')
+  return
+ }
+ saveBtn.disabled=true;scanBtn.disabled=true
+ list.replaceChildren()
+ setConnectStatus('Wi-Fi 내부망에서 로봇을 검색하고 있습니다…')
+ try{
+  const port=Number($('robotPort').value)||8091
+  const r=await api('app/discover',{port},15000)
+  const items=Array.isArray(r.robots)?r.robots:[]
+  if(items.length){
+   for(const item of items){
+    const btn=document.createElement('button')
+    btn.type='button'
+    btn.textContent=item.host+':'+item.port+' · 연결 가능'
+    btn.onclick=()=>{$('robotHost').value=item.host;$('robotPort').value=String(item.port);saveRobotConfig(item.host,item.port)}
+    list.append(btn)
+   }
+   $('robotHost').value=items[0].host
+   $('robotPort').value=String(items[0].port)
+  }
+  try{live=await api('status');now=Date.now()}catch{live={...live,online:false,active:false,ready:false}}
+  render()
+  setConnectStatus(r.msg||(items.length?items.length+'대 발견':'로봇을 찾지 못했습니다.'),items.length?'ok':'error')
+ }catch(e){
+  setConnectStatus(e.message||'자동 검색 실패','error')
+ }finally{
+  const locked=Boolean(live.active||live.pending)
+  saveBtn.disabled=locked;scanBtn.disabled=locked
+ }
+}
 for(const id of ['length','width','xRatio','dockExit'])if($(id))$(id).oninput=()=>{plan=null;planSegments=[];expired=false;txt('msg','');buttons()}
 async function command(act,body){
  if(act!=='stop')busy=true
@@ -204,7 +312,7 @@ async function command(act,body){
  catch(e){plan=null;txt('msg',e.message);try{live=await api('status');render()}catch{}}
  finally{busy=false;buttons()}
 }
-$('arm').onclick=()=>{if(live.enabled||confirm('연결 키를 가진 기기에 10분간 작업 제어를 허용합니까?'))command('enable',{on:!live.enabled})}
+$('arm').onclick=()=>{if(live.enabled||confirm(live.app_mode?'10분간 작업 제어를 허용합니까?':'연결 키를 가진 기기에 10분간 작업 제어를 허용합니까?'))command('enable',{on:!live.enabled})}
 $('plan').onclick=()=>{
  const p={length_m:+$('length').value,width_m:+$('width').value}
  if($('xRatio'))p.x_uphill_wheel_ratio=+$('xRatio').value
@@ -291,8 +399,8 @@ function cameraChannel(side){
    if(r.status===404){
     if(current()){
      setEnabled(false)
-     info('카메라 연결에는 관제 서버 업데이트가 필요합니다.')
-     if(live.local)info('기존 서버 사용 중 · dashboard 폴더의 Camera.cmd를 실행하세요.')
+     info(live.app_mode?'카메라 미리보기 연결을 사용할 수 없습니다.':'카메라 연결에는 관제 서버 업데이트가 필요합니다.')
+     if(live.local&&!live.app_mode)info('기존 서버 사용 중 · dashboard 폴더의 Camera.cmd를 실행하세요.')
     }
     return
    }
@@ -305,7 +413,7 @@ function cameraChannel(side){
    const path=r.headers.get('X-Video-Path')||'LAN'
    const upstream=Number(r.headers.get('X-Video-Age-Ms')||0)
    const blob=await r.blob()
-   const hash=Array.from(new Uint8Array(await crypto.subtle.digest('SHA-256',await blob.arrayBuffer()))).join(',')
+   const hash=await frameHash(blob)
    if(!current())return
    for(const [key,when] of recentFrames)if(performance.now()-when>20000)recentFrames.delete(key)
    const id=side+':'+hash
@@ -349,7 +457,7 @@ function cameraChannel(side){
  return ()=>setEnabled(false)
 }
 const cameraStops=['front','rear'].map(cameraChannel)
-function stopCameras(){for(const stop of cameraStops)stop()}
+function stopCameras(){for(const stop of cameraStops)stop();if(document.fullscreenElement)document.exitFullscreen?.().catch(()=>{})}
 const mobileLayout=matchMedia('(max-width: 760px), (max-width: 950px) and (max-height: 480px)')
 const mobileTabs=[...$('mobileTabs').querySelectorAll('[role="tab"]')]
 let selectedTab=$('overviewTab')
