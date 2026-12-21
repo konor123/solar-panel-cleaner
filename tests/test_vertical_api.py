@@ -306,7 +306,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             "raw_trim_deg": 0.58,
             "age_ms": 18.0,
         }
-        assert live_st["tof"]["distances_mm"] == {"2": None, "3": None, "4": 95}
+        assert live_st["tof"]["distances_mm"] == {"2": 80, "3": 120, "4": 95}
 
         code, ls = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r2/live-state")
         assert code == 200
@@ -318,7 +318,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200 and scan["state"] == "DISABLED"
         code, lidar = _http_json(port, "GET", "/api/v1/lidar-c1/status")
         assert code == 200 and lidar["enabled"] is False
-        assert live_st["fusion"]["states"]["left"] == live_st["fusion"]["states"]["right"] == "DISABLED"
+        assert live_st["fusion"]["states"]["left"] == live_st["fusion"]["states"]["right"] == "OK"
 
         # 7. Return endpoint includes return_requested=True and stops cleanly
         code, ret = _http_json(port, "POST", "/api/v1/multisensor/area-coverage-v63r2/return", {})
@@ -423,8 +423,8 @@ def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
         assert code == 200
         assert st["rear_tof"] == {"range_mm": None, "valid": False, "age_sec": None, "clearance_m": None}
         assert st["fusion"]["states"]["rear"] == "DISABLED"
-        assert st["tof"]["distances_mm"] == {"2": None, "3": None, "4": 85}
-        assert st["tof"]["channel_ages_sec"] == {"2": None, "3": None, "4": 0.4}
+        assert st["tof"]["distances_mm"] == {"2": 72, "3": 126, "4": 85}
+        assert st["tof"]["channel_ages_sec"] == {"2": 0.4, "3": 0.4, "4": 0.4}
 
         # 2. coverage-start pauses keeper BEFORE launching job
         code, pl = _http_json(port, "POST", "/api/v1/multisensor/area-coverage-v63r2/coverage-plan", {"length_m": 2.0, "width_m": 3.0})
@@ -449,7 +449,7 @@ def test_vertical_api_always_on_tof_keeper_lifecycle_and_fault_reset(tmp_path):
         assert code == 200
         assert aborted_st["square_job"]["state"] == "STOPPED_FAULT"
         assert keeper.paused is False
-        assert aborted_st["tof"]["distances_mm"] == {"2": None, "3": None, "4": 85}
+        assert aborted_st["tof"]["distances_mm"] == {"2": 72, "3": 126, "4": 85}
 
         code, rst = _http_json(port, "POST", "/api/v1/safety/reset", {})
         assert code == 200 and rst["ok"] is True
@@ -467,6 +467,76 @@ def test_serial_tof_keeper_defaults_cover_mcu_fail_latency():
     assert keeper.tof_query_timeout_s >= 1.2
     assert keeper.fail_backoff_s == 10.0
     assert keeper.poll_interval_s == 2.0
+
+
+def test_vertical_api_side_tof_state_and_opt_out_launcher(tmp_path, monkeypatch):
+    from spc_control import vertical_api as va
+
+    runs_dir = tmp_path / "runs"
+    running = {"flag": True}
+    job_runs: dict[str, Path] = {}
+
+    def launcher(_job_id: str, _plan, run_dir: Path, _log_path: Path) -> None:
+        job_runs["dir"] = run_dir
+        (run_dir / "vertical_20261221T000000Z.jsonl").write_text(
+            json.dumps({
+                "leg_idx": 2,
+                "yaw_deg": -90.0,
+                "target_yaw_deg": -90.0,
+                "fwd_counts": [1000, 1000, 1000.0],
+                "target_counts": 4500000,
+                "tof_mm": {"tof2": 320, "tof3": 115, "tof4": 95},
+                "side_steer": {"channel": "tof2", "wheel": "m2", "edge_mm": 320, "clear_count": 0},
+            }) + "\n",
+            encoding="utf-8",
+        )
+
+    controller = VerticalApiController(
+        board_id="aio3576q-test",
+        runs_dir=runs_dir,
+        stop_file=tmp_path / "stop_flag",
+        launcher=launcher,
+        is_unit_active=lambda: running["flag"],
+        stopper=lambda: running.__setitem__("flag", False),
+    )
+    pl = controller.create_plan({"length_m": 2.0, "width_m": 3.0})
+    assert pl["plan"]["vertical_params"]["side_tof_guard"] is True
+    code, _ = controller.start_job({"plan_id": pl["plan"]["plan_id"], "request_id": "12345678123456781234567812345678"})
+    assert code == 200
+    st = controller.coverage_status()
+    assert st["vertical_config"]["side_tof_guard"] is True
+    assert st["tof"]["distances_mm"] == {"2": 320, "3": 115, "4": 95}
+    assert st["fusion"]["states"]["left"] == "EDGE"
+    assert st["fusion"]["states"]["right"] == "OK"
+    assert st["square_job"]["progress"]["side_steer"]["channel"] == "tof2"
+
+    # Opt-out plan masks side channels as DISABLED and passes --no-side-tof-guard
+    controller.stop_job()
+    running["flag"] = False
+    pl_off = controller.create_plan({"length_m": 2.0, "width_m": 3.0, "side_tof_guard": False})
+    assert pl_off["plan"]["vertical_params"]["side_tof_guard"] is False
+    stored_off = controller._plans[pl_off["plan"]["plan_id"]]
+    captured_cmds: list[list[str]] = []
+
+    class FakeProc:
+        returncode = 0
+        stderr = ""
+        stdout = ""
+
+    monkeypatch.setattr(va.subprocess, "run", lambda cmd, **kw: captured_cmds.append(cmd) or FakeProc())
+    va._systemd_run_launcher("j1", stored_off, tmp_path, tmp_path / "l.log", tmp_path / "r.py", "u")
+    launch_cmd = captured_cmds[-1]
+    assert "--no-side-tof-guard" in launch_cmd
+
+    captured_cmds.clear()
+    stored_on = controller._plans[pl["plan"]["plan_id"]]
+    va._systemd_run_launcher("j2", stored_on, tmp_path, tmp_path / "l.log", tmp_path / "r.py", "u")
+    assert "--no-side-tof-guard" not in captured_cmds[-1]
+
+    controller.start_job({"plan_id": pl_off["plan"]["plan_id"], "request_id": "87654321876543218765432187654321"})
+    st_off = controller.coverage_status()
+    assert st_off["tof"]["distances_mm"] == {"2": None, "3": None, "4": 95}
+    assert st_off["fusion"]["states"]["left"] == st_off["fusion"]["states"]["right"] == "DISABLED"
 
 
 @pytest.mark.parametrize(

@@ -453,7 +453,7 @@ def test_preflight_reinitializes_tofs_only_when_unavailable(tmp_path):
     pre_ok = runner_ok.preflight()
     assert pre_ok["tof_reinitialized"] is False
     assert ctrl_ok.enable_tof_calls == []
-    assert pre_ok["tof_mm"] == {"tof4": 98}
+    assert pre_ok["tof_mm"] == {"tof2": 80, "tof3": 120, "tof4": 98}
 
     class RecoveringTofController(MockAiCr02Controller):
         def __init__(self, imu_ref):
@@ -475,8 +475,8 @@ def test_preflight_reinitializes_tofs_only_when_unavailable(tmp_path):
     )
     pre_rec = runner_rec.preflight()
     assert pre_rec["tof_reinitialized"] is True
-    assert ctrl_rec.enable_tof_calls == [(0, ("tof4",))]
-    assert pre_rec["tof_mm"] == {"tof4": 85}
+    assert ctrl_rec.enable_tof_calls == [(0, ("tof2", "tof3", "tof4"))]
+    assert pre_rec["tof_mm"] == {"tof2": 72, "tof3": 126, "tof4": 85}
 
 
 def test_preflight_retries_driver_query_after_drain(tmp_path):
@@ -682,6 +682,10 @@ def test_controller_hard_guard_periodic_resend_eintr_and_watchdog_refresh(tmp_pa
             self.events.append(("set_tracks", (m1_dir, m1_code, m2_dir, m2_code)))
             super().set_tracks(m1_dir, m1_code, m2_dir, m2_code)
 
+        def refresh_tracks(self) -> None:
+            self.events.append(("refresh_tracks", None))
+            super().refresh_tracks()
+
         def query_driver(self, bus_cmd: int, timeout_s: float = 0.45) -> DriverStatus:
             self.events.append(("query_driver", bus_cmd))
             self.timeouts_seen.append(timeout_s)
@@ -705,21 +709,26 @@ def test_controller_hard_guard_periodic_resend_eintr_and_watchdog_refresh(tmp_pa
     summary = runner.run()
     assert summary["status"] == "COMPLETED"
     # Verify every in-motion query_driver (excluding preflight & post-leg send_stop settle) is immediately
-    # preceded by set_tracks, and tof2 -> tof3 pairs always have set_tracks in between.
+    # preceded by set_tracks, consecutive ToF queries always have set_tracks/refresh_tracks in between,
+    # and tof2, tof3, tof4 are all queried.
     evs = trace.events
     start_idx = next(i for i, e in enumerate(evs) if e[0] == "prepare_drive")
     assert 0.18 in trace.timeouts_seen
     in_motion = False
+    tofs_seen = set()
     for i in range(start_idx, len(evs)):
         kind, val = evs[i]
         if kind == "set_tracks":
             in_motion = True
         elif kind == "send_stop":
             in_motion = False
-        elif kind == "query_tof" and val == "tof3" and in_motion and evs[i - 1][0] == "query_tof":
-            pytest.fail(f"Missing set_tracks between consecutive ToF queries at {i}: {evs[i-2:i+2]}")
+        elif kind == "query_tof":
+            tofs_seen.add(val)
+            if in_motion and evs[i - 1][0] == "query_tof":
+                pytest.fail(f"Missing track refresh between consecutive ToF queries at {i}: {evs[i-2:i+2]}")
         elif kind == "query_driver" and in_motion and evs[i - 1][0] != "set_tracks":
             pytest.fail(f"Missing set_tracks immediately before in-motion query_driver at {i}: {evs[i-2:i+2]}")
+    assert {"tof2", "tof3", "tof4"}.issubset(tofs_seen)
 
 
 def test_in_place_turn_commands_are_symmetric():

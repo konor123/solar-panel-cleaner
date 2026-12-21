@@ -35,6 +35,8 @@ class DownhillReplay(vr.MockAiCr02Controller):
         self.ack = True
 
     def query_tof(self, ch_name, timeout_s=.22):
+        if ch_name in ("tof2", "tof3"):
+            return self.tof_values[ch_name]
         assert ch_name == "tof4"
         right, left, mm, self.ack = next(self.samples)
         self.pos1, self.pos2 = right, -left

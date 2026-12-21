@@ -72,6 +72,8 @@ def test_straight_leg_applies_once_in_scaled_counts(tmp_path, action, scale, mod
 
     class Replay(vr.MockAiCr02Controller):
         def query_tof(self, ch_name, timeout_s=.22):
+            if ch_name in ("tof2", "tof3"):
+                return self.tof_values[ch_name]
             now[0] = round(now[0] + .2, 2)
             self.pos1 = round(now[0] * 60 * scale * 10)
             self.pos2 = -self.pos1

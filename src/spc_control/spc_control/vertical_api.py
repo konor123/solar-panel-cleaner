@@ -34,6 +34,7 @@ from spc_control.dock_return import valid_rear_range
 from spc_control.run_video import CameraPreview
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, compute_even_lane_count, vertical_route
 from spc_control.vertical_runner import (
+    ACTIVE_TOFS,
     AiCr02Controller,
     DEFAULT_DOWNHILL_SCALE,
     DEFAULT_HORIZONTAL_SCALE,
@@ -148,6 +149,7 @@ class VerticalDefaults:
     tof_edge_mm: int = 175
     tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S
     safe_stop_align_x: bool = True
+    side_tof_guard: bool = True
     vision_lane_mode: str = "assist"
     vision_ref_csv: str = "/userdata/solar_panel_cleaner_ws/trial_routes/vision_ref/grid-points.csv"
     vision_max_trim_deg: float = 2.5
@@ -185,6 +187,7 @@ class StoredPlan:
     created_at: float
     tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S
     safe_stop_align_x: bool = True
+    side_tof_guard: bool = True
 
 
 @dataclass
@@ -292,7 +295,6 @@ def _systemd_run_launcher(
         str(plan.exit_dock_uphill_bonus),
         "--x-uphill-yaw-bias-deg",
         str(plan.x_uphill_yaw_bias_deg),
-        "--no-side-tof-guard",
         "--tof-edge-mm",
         str(plan.tof_edge_mm),
         "--tof-edge-hold-s",
@@ -311,6 +313,8 @@ def _systemd_run_launcher(
     cmd.append("--no-reverse-arc-turn")
     if not plan.safe_stop_align_x:
         cmd.append("--no-safe-stop-align-x")
+    if not plan.side_tof_guard:
+        cmd.append("--no-side-tof-guard")
     proc = subprocess.run(cmd, capture_output=True, text=True, check=False)
     if proc.returncode != 0:
         raise RuntimeError(f"systemd-run failed ({proc.returncode}): {proc.stderr.strip() or proc.stdout.strip()}")
@@ -336,7 +340,7 @@ def _systemd_unit_stopper(unit_name: str) -> None:
 
 
 class SerialTofKeeper:
-    """Keep only the front ToF ranging while idle."""
+    """Keep downward ToF2, ToF3, and ToF4 ranging while idle (rear ToF1 stopped)."""
 
     def __init__(
         self,
@@ -453,24 +457,32 @@ class SerialTofKeeper:
             all_ok = False
             try:
                 ctrl = AiCr02Controller(port=self.serial_port, baud=self.baud, lock_path=None)
-                if force_enable:
-                    replies = ctrl.stop_side_tofs()
-                    print(f"ToF side stop ACK: {replies}", flush=True)
                 if self._rear_stop_pending:
                     self._rear_stop_pending = not ctrl.stop_rear_tof()
+                readings: dict[str, int | None] = {}
                 for attempt in range(2):
                     if force_enable or attempt:
-                        ctrl.enable_tofs(mode=self.tof_mode)
+                        ctrl.enable_tofs(mode=self.tof_mode, channels=ACTIVE_TOFS)
                         self._stop.wait(0.25)
                         with self._state_lock:
                             self._enabled_count += 1
-                    front = ctrl.query_tof("tof4", timeout_s=self.tof_query_timeout_s)
-                    all_ok = isinstance(front, int) and 0 < front < 0xFFFF
+                    readings = {
+                        ch: ctrl.query_tof(ch, timeout_s=self.tof_query_timeout_s)
+                        for ch in ACTIVE_TOFS
+                    }
+                    all_ok = all(
+                        isinstance(val, int) and 0 < val < 0xFFFF
+                        for val in readings.values()
+                    )
                     if all_ok or force_enable:
                         break
+                now = self._clock()
                 with self._state_lock:
-                    self._distances["4"] = front if all_ok else None
-                    self._updated_at["4"] = self._clock()
+                    for ch, key in (("tof2", "2"), ("tof3", "3"), ("tof4", "4")):
+                        val = readings.get(ch)
+                        valid = isinstance(val, int) and 0 < val < 0xFFFF
+                        self._distances[key] = val if valid else None
+                        self._updated_at[key] = now
             except Exception:
                 all_ok = False
             finally:
@@ -571,6 +583,9 @@ class VerticalApiController:
         safe_stop_align_x = _strict_bool(
             body.get("safe_stop_align_x", d.safe_stop_align_x), "safe_stop_align_x"
         )
+        side_tof_guard = _strict_bool(
+            body.get("side_tof_guard", d.side_tof_guard), "side_tof_guard"
+        )
         vision_lane_mode = body.get("vision_lane_mode", d.vision_lane_mode)
         if not isinstance(vision_lane_mode, str) or vision_lane_mode not in ("off", "shadow", "assist"):
             raise ValueError("vision_lane_mode must be off, shadow, or assist")
@@ -617,6 +632,7 @@ class VerticalApiController:
                 "tof_edge_mm": tof_edge_mm,
                 "tof_edge_hold_s": tof_edge_hold_s,
                 "safe_stop_align_x": safe_stop_align_x,
+                "side_tof_guard": side_tof_guard,
                 "vision_lane_mode": vision_lane_mode,
                 "vision_ref_csv": vision_ref_csv,
                 "vision_max_trim_deg": vision_max_trim_deg,
@@ -648,6 +664,7 @@ class VerticalApiController:
             tof_edge_mm=tof_edge_mm,
             tof_edge_hold_s=tof_edge_hold_s,
             safe_stop_align_x=safe_stop_align_x,
+            side_tof_guard=side_tof_guard,
             vision_lane_mode=vision_lane_mode,
             vision_ref_csv=vision_ref_csv,
             vision_max_trim_deg=vision_max_trim_deg,
@@ -692,6 +709,7 @@ class VerticalApiController:
                     "tof_edge_mm": tof_edge_mm,
                     "tof_edge_hold_s": tof_edge_hold_s,
                     "safe_stop_align_x": safe_stop_align_x,
+                    "side_tof_guard": side_tof_guard,
                     "vision_lane_mode": vision_lane_mode,
                     "vision_max_trim_deg": vision_max_trim_deg,
                     "vision_seam_cooldown_s": vision_seam_cooldown_s,
@@ -1009,12 +1027,19 @@ class VerticalApiController:
                 else:
                     x_m, y_m = round(px, 4), round(py, 4)
 
+            seen_tof_keys: set[str] = set()
             for sample in reversed(samples[-16:]):
                 tmm = sample.get("tof_mm")
-                if isinstance(tmm, dict) and "tof4" in tmm:
-                    front = tmm["tof4"]
-                    if isinstance(front, int) and 0 < front < 0xFFFF:
-                        tof["4"] = front
+                if not isinstance(tmm, dict):
+                    continue
+                for ch, key in (("tof2", "2"), ("tof3", "3"), ("tof4", "4")):
+                    if key in seen_tof_keys or ch not in tmm:
+                        continue
+                    seen_tof_keys.add(key)
+                    val = tmm[ch]
+                    if isinstance(val, int) and 0 < val < 0xFFFF:
+                        tof[key] = val
+                if len(seen_tof_keys) == 3:
                     break
 
         trace_points: list[dict[str, Any]] = []
@@ -1154,6 +1179,8 @@ class VerticalApiController:
             "vision": last_vis,
             "dock_return": summary_data.get("dock_return") if summary_data else None,
             "front_recoveries": summary_data.get("front_recoveries", []) if summary_data else [],
+            "side_recoveries": summary_data.get("side_recoveries", []) if summary_data else [],
+            "side_steer": samples[-1].get("side_steer") if active and samples else None,
             "safe_stop_align_x": summary_data.get("safe_stop_align_x") if summary_data else None,
             "dock_observation": samples[-1].get("dock") if active and samples else None,
         }
@@ -1169,6 +1196,27 @@ class VerticalApiController:
             rear = tof.get("1") if rear_active else None
             rear_valid = valid_rear_range(rear) and rear_age is not None and 0 <= rear_age <= 5
             error = str(snap["error"] or "")
+            side_enabled = plan.side_tof_guard if plan is not None else self.defaults.side_tof_guard
+            edge_mm = plan.tof_edge_mm if plan is not None else self.defaults.tof_edge_mm
+            side_steer = snap.get("side_steer")
+            active_side_ch = side_steer.get("channel") if isinstance(side_steer, dict) else None
+
+            def _side_state(ch: str, key: str) -> str:
+                if not side_enabled:
+                    return "DISABLED"
+                val = tof.get(key)
+                if (
+                    active_side_ch == ch
+                    or (isinstance(val, int) and 0 < val < 0xFFFF and val > edge_mm)
+                    or error.startswith(f"TOF_EDGE:{ch.upper()}")
+                ):
+                    return "EDGE"
+                if val is not None:
+                    return "OK"
+                return "UNKNOWN"
+
+            left_edge = _side_state("tof2", "2")
+            right_edge = _side_state("tof3", "3")
             front_edge = "OK" if tof.get("4") is not None else "UNKNOWN"
             if error.startswith("TOF_EDGE:TOF4"):
                 front_edge = "EDGE"
@@ -1203,6 +1251,7 @@ class VerticalApiController:
                     "tof_edge_mm": plan.tof_edge_mm,
                     "tof_edge_hold_s": plan.tof_edge_hold_s,
                     "safe_stop_align_x": plan.safe_stop_align_x,
+                    "side_tof_guard": plan.side_tof_guard,
                     "vision_lane_mode": plan.vision_lane_mode,
                     "vision_max_trim_deg": plan.vision_max_trim_deg,
                     "vision_seam_cooldown_s": plan.vision_seam_cooldown_s,
@@ -1226,6 +1275,7 @@ class VerticalApiController:
                     "tof_edge_mm": d.tof_edge_mm,
                     "tof_edge_hold_s": d.tof_edge_hold_s,
                     "safe_stop_align_x": d.safe_stop_align_x,
+                    "side_tof_guard": d.side_tof_guard,
                     "vision_lane_mode": d.vision_lane_mode,
                     "vision_max_trim_deg": d.vision_max_trim_deg,
                     "vision_seam_cooldown_s": d.vision_seam_cooldown_s,
@@ -1248,8 +1298,16 @@ class VerticalApiController:
                     "encoder_reasons": [],
                 },
                 "tof": {
-                    "distances_mm": {"2": None, "3": None, "4": tof.get("4")},
-                    "channel_ages_sec": {"2": None, "3": None, "4": ages.get("4")},
+                    "distances_mm": {
+                        "2": tof.get("2") if side_enabled else None,
+                        "3": tof.get("3") if side_enabled else None,
+                        "4": tof.get("4"),
+                    },
+                    "channel_ages_sec": {
+                        "2": ages.get("2") if side_enabled else None,
+                        "3": ages.get("3") if side_enabled else None,
+                        "4": ages.get("4"),
+                    },
                 },
                 "rear_tof": {
                     "range_mm": rear if rear_valid else None,
@@ -1258,7 +1316,7 @@ class VerticalApiController:
                     "clearance_m": None,
                 },
                 "fusion": {
-                    "states": {"left": "DISABLED", "right": "DISABLED", "front": front_edge,
+                    "states": {"left": left_edge, "right": right_edge, "front": front_edge,
                                "rear": ("OK" if rear_valid else "UNKNOWN") if rear_active else "DISABLED"},
                 },
                 "vertical_config": vertical_cfg,
@@ -1282,12 +1340,14 @@ class VerticalApiController:
                         "vertical_pos": snap["pos"],
                         "vision": snap.get("vision"),
                         "dock_observation": snap.get("dock_observation"),
+                        "side_steer": side_steer,
                     },
                     "result": {
                         "completed_scan_rows": snap["completed_rows"],
                         "scanned_m": snap["scanned_m"],
                         "dock_return": snap.get("dock_return"),
                         "front_recoveries": snap.get("front_recoveries", []),
+                        "side_recoveries": snap.get("side_recoveries", []),
                         "safe_stop_align_x": snap.get("safe_stop_align_x"),
                         "coverage_status": snap["coverage_status"],
                         "outcome": snap["outcome"],

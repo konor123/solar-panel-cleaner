@@ -5,9 +5,11 @@ from pathlib import Path
 import pytest
 
 from spc_control.vertical_api import SerialTofKeeper
+from spc_control.vertical_route import Leg
 from spc_control.vertical_runner import (
     ACTIVE_TOFS, AiCr02Controller, AiCr02StreamParser, MockAiCr02Controller,
-    MockImuReader, VerticalTrialRunner, encode_frame, tof_edge_triggered,
+    MockImuReader, VerticalTrialRunner, apply_turn_side_tof_bias, build_arg_parser,
+    compute_side_tof_steer_codes, encode_frame, tof_edge_triggered,
 )
 
 
@@ -45,22 +47,42 @@ def test_tof_wire_diagnostics(raw, expected, result):
     assert row["tx_hex"] == encode_frame(b"\x72").hex()
 
 
-def test_side_stop_only_and_idle_recovery(monkeypatch):
+def test_side_tofs_enabled_and_idle_recovery(monkeypatch):
     events = []
     ctrl = object.__new__(AiCr02Controller)
     ctrl._parser = AiCr02StreamParser()
     ctrl._drain_into_parser = lambda wait: []
     ctrl._send = lambda payload, **kw: events.append(payload)
     ctrl.close = lambda: None
-    ctrl.query_tof = lambda channel, **kw: events.append(channel) or (115 if channel == "tof1" else None)
+    attempt = [0]
+
+    def query(channel, **kw):
+        events.append(channel)
+        attempt[0] += 1
+        if channel == "tof4":
+            return 95
+        if channel == "tof2":
+            return 80
+        # Force one retry on tof3 during non-forced poll
+        return None if attempt[0] <= 6 else 120
+
+    ctrl.query_tof = query
     monkeypatch.setattr("spc_control.vertical_api.AiCr02Controller", lambda **kw: ctrl)
     keeper = SerialTofKeeper(lock_path=None)
     monkeypatch.setattr(keeper._stop, "wait", lambda dt: False)
     assert not keeper._probe_once(force_enable=True)
-    assert not keeper._probe_once(force_enable=False)
-    assert events[:2] == [b"\x21", b"\x31"]
-    assert [x for x in events if isinstance(x, str)] == ["tof4", "tof4", "tof4"]
-    assert {x[0] for x in events[2:] if isinstance(x, bytes)} == {0x11, 0x40, 0x42}
+    assert keeper._probe_once(force_enable=False)
+    sent_opcodes = [x[0] for x in events if isinstance(x, bytes)]
+    assert 0x21 not in sent_opcodes and 0x31 not in sent_opcodes
+    assert 0x11 in sent_opcodes
+    assert {0x20, 0x22, 0x30, 0x32, 0x40, 0x42}.issubset(set(sent_opcodes))
+    assert [x for x in events if isinstance(x, str)] == [
+        "tof2", "tof3", "tof4",
+        "tof2", "tof3", "tof4",
+        "tof2", "tof3", "tof4",
+    ]
+    distances, _ = keeper.snapshot()
+    assert distances == {"1": None, "2": 80, "3": 120, "4": 95}
 
 
 @pytest.mark.parametrize("bad", [None, 65535, 310])
@@ -78,6 +100,7 @@ def test_retry_front_without_side_queries(tmp_path, bad):
     runner = VerticalTrialRunner(
         ctrl, imu, out_dir=tmp_path, stop_file=tmp_path/"stop", clock_fn=lambda: now[0],
         sleep_fn=lambda delay: now.__setitem__(0, now[0]+delay), tof_edge_hold_s=0.,
+        side_tof_guard=False,
     )
     runner_leg = runner._build_route()[0]
     runner._build_route = lambda: [runner_leg]
@@ -89,7 +112,7 @@ def test_retry_front_without_side_queries(tmp_path, bad):
         return
     reason = "TOF_EDGE:TOF4=310"
     assert summary["abort_reason"] == reason
-    assert set(queries) == set(ACTIVE_TOFS)
+    assert set(queries) == {"tof4"}
     lines = Path(summary["files"]["jsonl"]).read_text().splitlines()
     assert json.loads(lines[-1])["abort_reason"] == reason
     assert json.loads(lines[-1])["tof_mm"] == {"tof4": bad}
@@ -115,7 +138,7 @@ def test_departure_requires_consecutive_finite_edges(tmp_path, first, last, bloc
     imu = MockImuReader()
     ctrl = MockAiCr02Controller(imu)
     samples = iter((first, last))
-    ctrl.query_tof = lambda *a, **kw: next(samples)
+    ctrl.query_tof = lambda ch, *a, **kw: next(samples) if ch == "tof4" else ctrl.tof_values[ch]
     armed = []
     ctrl.prepare_drive = lambda: armed.append(True)
     runner = VerticalTrialRunner(ctrl, imu, out_dir=tmp_path, stop_file=tmp_path/"stop", sleep_fn=lambda _: None)
@@ -174,3 +197,288 @@ def test_rear_stop_start_require_fresh_matching_ack():
     ctrl._send = lambda *a, **kw: ctrl._parser.feed(b"cmd=0x42\r\n")
     assert not ctrl.stop_rear_tof()
     assert not ctrl.enable_tofs(channels=("tof1",))
+
+
+@pytest.mark.parametrize("side,base,max_code,expected", [
+    ("tof2", 13, 16, (13, 14)),
+    ("tof2", 14, 16, (14, 15)),
+    ("tof2", 15, 16, (15, 16)),
+    ("tof2", 16, 16, (15, 16)),
+    ("tof3", 13, 16, (14, 13)),
+    ("tof3", 14, 16, (15, 14)),
+    ("tof3", 15, 16, (16, 15)),
+    ("tof3", 16, 16, (16, 15)),
+    ("tof2", 14, 14, (13, 14)),
+    ("tof3", 14, 14, (14, 13)),
+])
+def test_compute_side_tof_steer_codes_and_cap(side, base, max_code, expected):
+    assert compute_side_tof_steer_codes(
+        side, base, yaw_deg=0.0, target_yaw_deg=0.0, reverse=False, max_code=max_code
+    ) == expected
+    assert compute_side_tof_steer_codes(
+        side, base, yaw_deg=0.0, target_yaw_deg=0.0, reverse=True, max_code=max_code
+    ) == expected
+
+
+@pytest.mark.parametrize("side,reverse,at_cap_yaw,over_cap_yaw,expect_back_m1_gt_m2", [
+    ("tof2", False, -15.0, -18.0, True),
+    ("tof2", True, 15.0, 18.0, True),
+    ("tof3", False, 15.0, 18.0, False),
+    ("tof3", True, -15.0, -18.0, False),
+])
+def test_compute_side_tof_steer_codes_yaw_cap(side, reverse, at_cap_yaw, over_cap_yaw, expect_back_m1_gt_m2):
+    # At 15 deg inward deflection, hold heading (deadband => equal codes)
+    assert compute_side_tof_steer_codes(
+        side, 14, yaw_deg=at_cap_yaw, target_yaw_deg=0.0, reverse=reverse
+    ) == (14, 14)
+    # Beyond 15 deg inward deflection, trim back toward capped heading
+    m1, m2 = compute_side_tof_steer_codes(
+        side, 14, yaw_deg=over_cap_yaw, target_yaw_deg=0.0, reverse=reverse
+    )
+    assert (m1 > m2) is expect_back_m1_gt_m2
+
+
+@pytest.mark.parametrize("side,turn_in,expected", [
+    ("tof2", (0, 14, 1, 14), (0, 14, 1, 15)),  # CW away from left edge -> boost M2
+    ("tof2", (1, 14, 0, 14), (1, 13, 0, 14)),  # CCW toward left edge -> reduce M1
+    ("tof3", (1, 14, 0, 14), (1, 15, 0, 14)),  # CCW away from right edge -> boost M1
+    ("tof3", (0, 14, 1, 14), (0, 14, 1, 13)),  # CW toward right edge -> reduce M2
+    ("tof2", (0, 16, 1, 16), (0, 15, 1, 16)),
+    ("tof2", (1, 13, 0, 13), (1, 13, 0, 14)),
+    ("tof3", (1, 16, 0, 16), (1, 16, 0, 15)),
+    ("tof3", (0, 13, 1, 13), (0, 14, 1, 13)),
+])
+def test_apply_turn_side_tof_bias(side, turn_in, expected):
+    assert apply_turn_side_tof_bias(side, *turn_in) == expected
+
+
+@pytest.mark.parametrize("action,reverse,target_yaw,prev_xy,end_xy", [
+    ("uphill", False, -90.0, (-0.35, 0.0), (-0.35, 0.6)),
+    ("downhill", False, 90.0, (-0.85, 0.6), (-0.85, 0.0)),
+    ("shift_lane", False, 0.0, (-0.35, 0.6), (-0.85, 0.6)),
+    ("reverse_to_dock", True, 0.0, (-0.35, 0.0), (0.35, 0.0)),
+])
+@pytest.mark.parametrize("side", ["tof2", "tof3"])
+def test_straight_leg_side_tof_steers_inward_and_releases(tmp_path, action, reverse, target_yaw, prev_xy, end_xy, side):
+    imu = MockImuReader()
+    imu.yaw_deg = target_yaw
+    now = [0.0]
+
+    class SidePlant(MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(imu, counts_per_step=30_000)
+            self.side_calls = 0
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == side:
+                self.side_calls += 1
+                # Trigger for reads 2..5 (confirmed at 2+3), then release with 2 safe reads
+                return 350 if 2 <= self.side_calls <= 5 else 80
+            return super().query_tof(ch_name, timeout_s)
+
+    ctrl = SidePlant()
+    runner = VerticalTrialRunner(
+        ctrl, imu, counts_per_meter=1_000_000, out_dir=tmp_path,
+        stop_file=tmp_path / "stop", clock_fn=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
+    )
+    if action == "reverse_to_dock":
+        runner._dock_stats = {"guided_samples": 0, "route_samples": 0}
+    leg = Leg(action, end_xy[0], end_xy[1], int(target_yaw + 180.0), reverse=reverse)
+    log = io.StringIO()
+    row, status, reason = runner._execute_straight_leg(2, leg, target_yaw, prev_xy, 0.0, log)
+    assert status == "OK" and reason is None
+    samples = [json.loads(line) for line in log.getvalue().splitlines()]
+    active = [s for s in samples if s.get("side_steer", {}).get("channel") == side]
+    assert active, f"expected active side_steer for {action}/{side}"
+    expected_wheel = "m2" if side == "tof2" else "m1"
+    assert active[0]["side_steer"]["wheel"] == expected_wheel
+    if side == "tof2":
+        assert active[0]["cmd"][3] > active[0]["cmd"][1]
+    else:
+        assert active[0]["cmd"][1] > active[0]["cmd"][3]
+    assert runner._side_recoveries
+    assert runner._side_recoveries[0]["status"] in ("RETURNED", "LEG_END")
+    assert row[f"{side}_max_mm"] == 350
+
+
+@pytest.mark.parametrize("bad_val", [None, 0, 8190, 8191, 65535])
+def test_side_tof_ignores_spike_and_invalid_values(tmp_path, bad_val):
+    imu = MockImuReader()
+    now = [0.0]
+
+    class SpikePlant(MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(imu, counts_per_step=150_000)
+            self.n = 0
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == "tof2":
+                self.n += 1
+                if self.n == 1:
+                    return 400  # single spike
+                if self.n == 2:
+                    return 80   # clears immediately
+                return bad_val
+            return super().query_tof(ch_name, timeout_s)
+
+    ctrl = SpikePlant()
+    runner = VerticalTrialRunner(
+        ctrl, imu, counts_per_meter=1_000_000, out_dir=tmp_path,
+        stop_file=tmp_path / "stop", clock_fn=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
+    )
+    log = io.StringIO()
+    leg = Leg("uphill", -0.35, 0.5, 90)
+    imu.yaw_deg = -90.0
+    _, status, reason = runner._execute_straight_leg(2, leg, -90.0, (-0.35, 0.0), 0.0, log)
+    assert status == "OK" and reason is None
+    assert not runner._side_recoveries
+    assert ctrl.tof_values["tof4"] == 98
+
+
+def test_side_tof_releases_on_persistent_invalid_and_both_sides(tmp_path):
+    imu = MockImuReader()
+    now = [0.0]
+
+    class InvalidReleasePlant(MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(imu, counts_per_step=60_000)
+            self.n = 0
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == "tof2":
+                self.n += 1
+                return 350 if self.n <= 2 else 65535
+            return super().query_tof(ch_name, timeout_s)
+
+    ctrl = InvalidReleasePlant()
+    imu.yaw_deg = -90.0
+    runner = VerticalTrialRunner(
+        ctrl, imu, counts_per_meter=1_000_000, out_dir=tmp_path,
+        stop_file=tmp_path / "stop", clock_fn=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
+    )
+    _, status, _ = runner._execute_straight_leg(2, Leg("uphill", -0.35, 1.0, 90), -90.0, (-0.35, 0.0), 0.0, io.StringIO())
+    assert status == "OK"
+    assert any(r["status"] == "INVALID_RELEASED" for r in runner._side_recoveries)
+
+    # Both sides simultaneously edge -> BOTH_SIDES_RELEASED
+    now2 = [0.0]
+    imu2 = MockImuReader()
+    imu2.yaw_deg = -90.0
+
+    class BothSidesPlant(MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(imu2, counts_per_step=30_000)
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name in ("tof2", "tof3"):
+                return 400
+            return super().query_tof(ch_name, timeout_s)
+
+    ctrl2 = BothSidesPlant()
+    runner2 = VerticalTrialRunner(
+        ctrl2, imu2, counts_per_meter=1_000_000, out_dir=tmp_path,
+        stop_file=tmp_path / "stop", clock_fn=lambda: now2[0],
+        sleep_fn=lambda dt: now2.__setitem__(0, now2[0] + dt), settle_s=0.01,
+    )
+    _, status2, _ = runner2._execute_straight_leg(2, Leg("uphill", -0.35, 1.0, 90), -90.0, (-0.35, 0.0), 0.0, io.StringIO())
+    assert status2 == "OK"
+    assert any(r["status"] == "BOTH_SIDES_RELEASED" for r in runner2._side_recoveries)
+
+
+def test_simultaneous_side_and_front_edge_still_enters_front_recovery(tmp_path):
+    imu = MockImuReader()
+    imu.yaw_deg = -90.0
+    now = [0.0]
+
+    class FrontAndSidePlant(MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(imu, counts_per_step=100_000)
+            self.ticks = 0
+
+        def set_tracks(self, m1_dir, m1_code, m2_dir, m2_code):
+            super().set_tracks(m1_dir, m1_code, m2_dir, m2_code)
+            if m1_dir == 1 and m2_dir == 1:
+                self.ticks += 1
+                if self.ticks >= 2:
+                    self.tof_values["tof4"] = 400
+                    self.tof_values["tof2"] = 400
+
+    ctrl = FrontAndSidePlant()
+    runner = VerticalTrialRunner(
+        ctrl, imu, counts_per_meter=1_000_000, out_dir=tmp_path,
+        stop_file=tmp_path / "stop", clock_fn=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
+    )
+    runner._tof_counts["tof2"] = 2
+    row, status, reason = runner._execute_straight_leg(
+        2, Leg("uphill", -0.35, 1.0, 90), -90.0, (-0.35, 0.0), 0.0, io.StringIO(),
+    )
+    assert status == "OK" and reason is None
+    assert runner._recoveries and runner._recoveries[0]["status"] == "EARLY_FINISH"
+    assert row["status"] == "OK"
+
+
+@pytest.mark.parametrize("action,start_yaw,target_yaw,turn_deg,side", [
+    ("turn_uphill", 0.0, -90.0, -90, "tof2"),
+    ("turn_across", -90.0, 0.0, 90, "tof3"),
+])
+def test_turn_leg_side_tof_biases_detected_wheel_without_abort(tmp_path, action, start_yaw, target_yaw, turn_deg, side):
+    imu = MockImuReader()
+    imu.yaw_deg = start_yaw
+    now = [0.0]
+
+    class TurnSidePlant(MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(imu)
+            self.n = 0
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == side:
+                self.n += 1
+                return 350 if self.n <= 4 else 90
+            return super().query_tof(ch_name, timeout_s)
+
+    ctrl = TurnSidePlant()
+    runner = VerticalTrialRunner(
+        ctrl, imu, out_dir=tmp_path, stop_file=tmp_path / "stop",
+        clock_fn=lambda: now[0], sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
+    )
+    log = io.StringIO()
+    leg = Leg(action, -0.35, 0.0, int(target_yaw + 180.0), turn_deg=turn_deg)
+    row, status, reason = runner._execute_turn_leg(1, leg, target_yaw, 0.0, log)
+    assert status == "OK" and reason is None
+    samples = [json.loads(line) for line in log.getvalue().splitlines()]
+    active = [s for s in samples if s.get("side_steer", {}).get("channel") == side]
+    assert active
+    if side == "tof2":
+        assert active[0]["cmd"][3] > active[0]["cmd"][1]
+    else:
+        assert active[0]["cmd"][1] > active[0]["cmd"][3]
+    assert row[f"{side}_max_mm"] == 350
+
+
+@pytest.mark.parametrize("side_val", [65535, 450])
+def test_preflight_side_tof_warning_does_not_block_departure(tmp_path, side_val):
+    imu = MockImuReader()
+    ctrl = MockAiCr02Controller(imu)
+    ctrl.tof_values["tof2"] = side_val
+    ctrl.tof_values["tof3"] = side_val
+    armed = []
+    ctrl.prepare_drive = lambda: armed.append(True)
+    runner = VerticalTrialRunner(ctrl, imu, out_dir=tmp_path, stop_file=tmp_path / "stop", sleep_fn=lambda _: None)
+    runner._build_route = lambda: []
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED"
+    assert armed == [True]
+    if side_val == 65535:
+        assert summary["preflight"]["side_tof_warning"] == {"tof2": 65535, "tof3": 65535}
+
+
+def test_cli_no_side_tof_guard_flag():
+    default_args = build_arg_parser().parse_args([])
+    off_args = build_arg_parser().parse_args(["--no-side-tof-guard"])
+    assert default_args.no_side_tof_guard is False
+    assert off_args.no_side_tof_guard is True
