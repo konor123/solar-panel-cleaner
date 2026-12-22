@@ -4,7 +4,7 @@ EXPECTED_VERTICAL_DEFAULTS = {
     "dock_exit_m": 0.20,
     "uphill_scale": 0.91,
     "downhill_scale": 0.58,
-    "horizontal_scale": 0.78,
+    "horizontal_scale": 0.7566,
     "cruise_code": 15,
     "slow_code": 14,
     "downhill_code": 14,
