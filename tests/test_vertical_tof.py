@@ -131,8 +131,8 @@ def test_interleaved_missing_sensor_cannot_extend_guard():
 
 
 @pytest.mark.parametrize("first,last,blocked", [
-    (None, 260, False), (0, 0, False), (65535, 65535, False), (8190, 8191, False),
-    (260, 90, False), (260, None, False), (260, 250, True),
+    (None, 260, False), (0, 0, False), (65535, 65535, False), (8190, 8191, True),
+    (8190, 90, False), (260, 90, False), (260, None, False), (260, 250, True),
 ])
 def test_departure_requires_consecutive_finite_edges(tmp_path, first, last, blocked):
     imu = MockImuReader()
@@ -146,8 +146,8 @@ def test_departure_requires_consecutive_finite_edges(tmp_path, first, last, bloc
     summary = runner.run()
     assert bool(armed) != blocked
     if blocked:
-        assert summary["abort_reason"] == "TOF_EDGE:TOF4=250"
-    elif first in (None, 0, 65535, 8190) or last is None:
+        assert summary["abort_reason"] == f"TOF_EDGE:TOF4={last}"
+    elif first in (None, 0, 65535) or last is None:
         assert "tof_warning" in summary["preflight"]
 
 
@@ -157,6 +157,9 @@ def test_departure_requires_consecutive_finite_edges(tmp_path, first, last, bloc
     (400, 0, None, 0, True),
     (400, 90, None, 0, True),
     (400, 401, "TOF_EDGE:TOF4=401", 0, True),
+    (8190, 8191, "TOF_EDGE:TOF4=8191", 0, True),
+    (8190, 90, None, 0, True),
+    (8190, 260, "TOF_EDGE:TOF4=260", 0, True),
 ])
 def test_front_confirmation_refreshes_tracks(tmp_path, first, last, edge, refreshed, stopped):
     ctrl = MockAiCr02Controller(MockImuReader())
@@ -343,7 +346,7 @@ def test_reverse_to_dock_skips_tof3_and_keeps_tof2(tmp_path):
     assert row["tof2_max_mm"] == 350
 
 
-@pytest.mark.parametrize("bad_val", [None, 0, 8190, 8191, 65535])
+@pytest.mark.parametrize("bad_val", [None, 0, 65535])
 def test_side_tof_ignores_spike_and_invalid_values(tmp_path, bad_val):
     imu = MockImuReader()
     now = [0.0]
@@ -649,3 +652,41 @@ def test_serial_tof_keeper_backs_off_persistent_dead_side_tof(monkeypatch):
     assert queries == ["tof3", "tof4"]
     distances, _ = keeper.snapshot()
     assert distances == {"1": None, "2": None, "3": 125, "4": 92}
+
+
+@pytest.mark.parametrize("channel", ["tof2", "tof3"])
+def test_side_tof_treats_oor_sentinels_as_edge_without_fault(tmp_path, channel):
+    imu = MockImuReader()
+    now = [0.0]
+
+    class OorSidePlant(MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(imu, counts_per_step=120_000)
+            self.seq = iter((8190, 90, 8190, 8191, 8190))
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == channel:
+                return next(self.seq, 8191)
+            return super().query_tof(ch_name, timeout_s)
+
+    ctrl = OorSidePlant()
+    runner = VerticalTrialRunner(
+        ctrl, imu, counts_per_meter=1_000_000, out_dir=tmp_path,
+        stop_file=tmp_path / "stop", clock_fn=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
+    )
+    leg = Leg("uphill", -0.35, 0.8, 90)
+    imu.yaw_deg = -90.0
+    log = io.StringIO()
+    _, status, reason = runner._execute_straight_leg(2, leg, -90.0, (-0.35, 0.0), 0.0, log)
+    assert status == "OK" and reason is None
+    assert not runner._side_tof_faults
+    samples = [json.loads(line) for line in log.getvalue().splitlines()]
+    active = [s for s in samples if s.get("side_steer", {}).get("channel") == channel]
+    assert active
+    assert active[0]["side_steer"]["edge_mm"] == 8191
+    # First poll returned (8190, 90), which must not activate side steering.
+    assert samples[0].get("side_steer") is None
+    assert len(runner._side_recoveries) == 1
+    assert runner._side_recoveries[0]["channel"] == channel
+    assert runner._side_recoveries[0]["first_mm"] == 8191

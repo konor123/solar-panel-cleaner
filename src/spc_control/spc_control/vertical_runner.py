@@ -140,7 +140,7 @@ STOP_FILE_PATH = Path("/tmp/spc_vertical_stop")
 DEFAULT_SERIAL_LOCK_PATH = Path("/tmp/spc_ttys5.lock")
 DEFAULT_COUNTS_PER_METER = 9_000_000.0
 DEFAULT_UPHILL_SCALE = 0.91
-DEFAULT_DOWNHILL_SCALE = 0.58
+DEFAULT_DOWNHILL_SCALE = 0.5974
 DEFAULT_HORIZONTAL_SCALE = 0.7566
 DEFAULT_CRUISE_CODE = 15
 DEFAULT_SLOW_CODE = 14
@@ -220,6 +220,16 @@ RETREAT_PULSE_S = 0.12
 RETREAT_REAR_MIN_MM = 250
 RETREAT_MAX_PULSES = 3
 RANGE_SENTINELS = (8190, 8191)
+
+
+def is_downward_range(mm: object) -> bool:
+    """Return True for valid downward ToF readings, including VL53L0X out-of-range sentinels (8190/8191)."""
+    return valid_rear_range(mm) or (type(mm) is int and mm in RANGE_SENTINELS)
+
+
+def is_downward_edge(mm: object, threshold_mm: int) -> bool:
+    """Return True when a downward ToF reading exceeds threshold or reports out-of-range cliff (8190/8191)."""
+    return is_downward_range(mm) and mm > threshold_mm
 SAFE_STOP_X_TOL_DEG = 10.0
 SAFE_STOP_X_DONE_DEG = 5.0
 SAFE_STOP_ALIGN_TIMEOUT_S = 22.0
@@ -636,7 +646,7 @@ def tof_edge_triggered(
         if ch not in distances_mm:
             continue
         val = distances_mm[ch]
-        if ignore_invalid and not valid_rear_range(val):
+        if ignore_invalid and not is_downward_range(val):
             consecutive_counts[ch] = 0
             if first_trigger_s is not None:
                 first_trigger_s.pop(ch, None)
@@ -669,7 +679,7 @@ def front_hazard(sample: dict[str, int | None], threshold: int) -> str | None:
     mm = sample["tof4"]
     if mm is None:
         return "TOF_TIMEOUT:TOF4"
-    if not valid_rear_range(mm):
+    if not is_downward_range(mm):
         return f"TOF_INVALID:TOF4={mm}"
     if mm > threshold:
         return f"TOF_EDGE:TOF4={mm}"
@@ -1564,21 +1574,21 @@ class VerticalTrialRunner:
         threshold = min(2000, self.tof_edge_mm)
         first = tofs["tof4"]
         tof_reinitialized = False
-        if any(not valid_rear_range(val) for val in tofs.values()) and hasattr(self.ctrl, "enable_tofs"):
+        if any(not is_downward_range(val) for val in tofs.values()) and hasattr(self.ctrl, "enable_tofs"):
             self.ctrl.enable_tofs(mode=0, channels=downward)
             self._sleep(0.3)
             tofs = {ch: self.ctrl.query_tof(ch, timeout_s=1.2) for ch in downward}
             tof_reinitialized = True
-        elif valid_rear_range(first) and first > threshold:
+        elif is_downward_edge(first, threshold):
             tofs["tof4"] = self.ctrl.query_tof("tof4", timeout_s=1.2)
         last = tofs["tof4"]
         diagnostics = {}
-        if not valid_rear_range(first) or not valid_rear_range(last):
+        if not is_downward_range(first) or not is_downward_range(last):
             diagnostics["tof_warning"] = {"first_mm": first, "last_mm": last}
         elif first > threshold and last > threshold:
             diagnostics["front_edge"] = f"TOF_EDGE:TOF4={last}"
         invalid_sides = {
-            ch: tofs[ch] for ch in SIDE_TOFS if ch in tofs and not valid_rear_range(tofs[ch])
+            ch: tofs[ch] for ch in SIDE_TOFS if ch in tofs and not is_downward_range(tofs[ch])
         }
         if invalid_sides:
             diagnostics["side_tof_warning"] = invalid_sides
@@ -2132,11 +2142,11 @@ class VerticalTrialRunner:
             )
             if attempt or (valid_rear_range(mm) and mm <= self.tof_edge_mm) or self._check_stop():
                 break
-            if valid_rear_range(mm) and mm > self.tof_edge_mm:
+            if is_downward_edge(mm, self.tof_edge_mm):
                 self._send_stop(disable=False, stop_roller=False)
             elif hasattr(self.ctrl, "refresh_tracks"):
                 self.ctrl.refresh_tracks()
-        if not valid_rear_range(mm):
+        if not is_downward_range(mm):
             self._tof_invalid_count += 1
         self._tof_counts["tof4"] = counts["tof4"]
         return mm, edge
@@ -2149,7 +2159,7 @@ class VerticalTrialRunner:
     ) -> tuple[int | None, bool | None]:
         """Confirm a valid side edge with two adjacent reads while refreshing the watchdog."""
         mm = self.ctrl.query_tof(ch)
-        if not valid_rear_range(mm):
+        if not is_downward_range(mm):
             self._tof_invalid_count += 1
             return mm, None
         if mm <= self.tof_edge_mm:
@@ -2160,9 +2170,9 @@ class VerticalTrialRunner:
             return mm, False
         refresh_fn()
         mm2 = self.ctrl.query_tof(ch)
-        if valid_rear_range(mm2) and mm2 > self.tof_edge_mm:
+        if is_downward_edge(mm2, self.tof_edge_mm):
             return mm2, True
-        if not valid_rear_range(mm2):
+        if not is_downward_range(mm2):
             self._tof_invalid_count += 1
         return mm2, False
 

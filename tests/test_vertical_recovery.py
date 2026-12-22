@@ -201,7 +201,7 @@ def test_unresolved_turn_edge_warns_and_resumes_past_rear_obstacle(tmp_path):
     assert "RETREAT_REAR_OBSTACLE" in event["warnings"]
 
 
-@pytest.mark.parametrize("mm", [None, 0, 8190, 8191, 65535])
+@pytest.mark.parametrize("mm", [None, 0, 65535])
 def test_bad_front_feedback_never_authorizes_retreat(mm):
     reason = vr.front_hazard({"tof4": mm}, 175)
     assert reason.startswith(("TOF_TIMEOUT:", "TOF_INVALID:"))
@@ -1002,3 +1002,74 @@ def test_shift_lane_edge_clamps_reverse_to_forward_progress_and_keeps_exit_dock_
     assert exit_event["action"] == "exit_dock"
     assert exit_event["status"] == "RESUMED"
     assert exit_event["max_reverse_counts"] == 40_000
+
+
+def test_tof4_oor_sentinels_trigger_front_recovery_and_ignore_single_spike(tmp_path):
+    class OorEdgePlant(EdgePlant):
+        def __init__(self, stop, readings, *, turn=False, action="uphill"):
+            super().__init__(stop, turn=turn, action=action)
+            self._readings = iter(readings)
+            self._last_oor = None
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == "tof4" and self.edge:
+                if self.detected_at is None:
+                    self.detected_at = len(self.motion)
+                val = next(self._readings, 8191)
+                self._last_oor = val
+                return val
+            return super().query_tof(ch_name, timeout_s)
+
+    # (a) Uphill consecutive 8190/8191 triggers immediate active reverse and EARLY_FINISH.
+    up_ctrl = OorEdgePlant(tmp_path / "stop_up", (8190, 8191), turn=False, action="uphill")
+    up_ctrl.imu.yaw_deg = -90.0
+    up_runner = vr.VerticalTrialRunner(
+        up_ctrl, up_ctrl.imu, out_dir=tmp_path / "up", stop_file=up_ctrl.stop,
+        vision_lane_mode="off", counts_per_meter=1_000_000, clock_fn=lambda: up_ctrl.now,
+        sleep_fn=lambda dt: setattr(up_ctrl, "now", up_ctrl.now + dt),
+    )
+    up_runner._build_route = lambda: [vr.Leg("uphill", 0.0, 1.5, 270)]
+    up_summary = up_runner.run()
+    assert up_summary["status"] == "COMPLETED"
+    assert up_ctrl.reversals >= 1
+    up_event, = up_summary["front_recoveries"]
+    assert up_event["status"] == "EARLY_FINISH"
+    assert up_event["first_mm"] in (8190, 8191)
+
+    # (b) turn_across consecutive 8190/8191 triggers active reverse and RESUMED.
+    turn_ctrl = OorEdgePlant(tmp_path / "stop_turn", (8190, 8191), turn=True, action="turn_across")
+    turn_runner = vr.VerticalTrialRunner(
+        turn_ctrl, turn_ctrl.imu, out_dir=tmp_path / "turn", stop_file=turn_ctrl.stop,
+        vision_lane_mode="off", counts_per_meter=1_000_000, clock_fn=lambda: turn_ctrl.now,
+        sleep_fn=lambda dt: setattr(turn_ctrl, "now", turn_ctrl.now + dt),
+    )
+    turn_runner._build_route = lambda: [vr.Leg("turn_across", 0.0, 0.0, 270, turn_deg=90)]
+    turn_summary = turn_runner.run()
+    assert turn_summary["status"] == "COMPLETED"
+    assert turn_ctrl.reversals >= 1
+    turn_event, = turn_summary["front_recoveries"]
+    assert turn_event["status"] == "RESUMED"
+    assert turn_event["first_mm"] in (8190, 8191)
+
+    # (c) Single 8190 followed by 90 must NOT trigger retreat.
+    class SpikeOnlyPlant(OorEdgePlant):
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == "tof4" and self.edge:
+                val = next(self._readings, 90)
+                if val == 90:
+                    self.edge = False
+                return val
+            return super().query_tof(ch_name, timeout_s)
+
+    spike_ctrl = SpikeOnlyPlant(tmp_path / "stop_spike", (8190, 90), turn=False, action="uphill")
+    spike_ctrl.imu.yaw_deg = -90.0
+    spike_runner = vr.VerticalTrialRunner(
+        spike_ctrl, spike_ctrl.imu, out_dir=tmp_path / "spike", stop_file=spike_ctrl.stop,
+        vision_lane_mode="off", counts_per_meter=1_000_000, clock_fn=lambda: spike_ctrl.now,
+        sleep_fn=lambda dt: setattr(spike_ctrl, "now", spike_ctrl.now + dt),
+    )
+    spike_runner._build_route = lambda: [vr.Leg("uphill", 0.0, 1.5, 270)]
+    spike_summary = spike_runner.run()
+    assert spike_summary["status"] == "COMPLETED"
+    assert spike_ctrl.reversals == 0
+    assert spike_summary["front_recoveries"] == []
