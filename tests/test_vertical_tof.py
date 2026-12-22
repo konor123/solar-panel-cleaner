@@ -260,6 +260,8 @@ def test_apply_turn_side_tof_bias(side, turn_in, expected):
 ])
 @pytest.mark.parametrize("side", ["tof2", "tof3"])
 def test_straight_leg_side_tof_steers_inward_and_releases(tmp_path, action, reverse, target_yaw, prev_xy, end_xy, side):
+    if action == "reverse_to_dock" and side == "tof3":
+        pytest.skip("ToF3 (right/upper side) is excluded during reverse_to_dock")
     imu = MockImuReader()
     imu.yaw_deg = target_yaw
     now = [0.0]
@@ -300,6 +302,45 @@ def test_straight_leg_side_tof_steers_inward_and_releases(tmp_path, action, reve
     assert runner._side_recoveries
     assert runner._side_recoveries[0]["status"] in ("RETURNED", "LEG_END")
     assert row[f"{side}_max_mm"] == 350
+
+
+def test_reverse_to_dock_skips_tof3_and_keeps_tof2(tmp_path):
+    imu = MockImuReader()
+    now = [0.0]
+    queried: list[str] = []
+
+    class ReturnSidePlant(MockAiCr02Controller):
+        def __init__(self):
+            super().__init__(imu, counts_per_step=30_000)
+            self.tof2_calls = 0
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            queried.append(ch_name)
+            if ch_name == "tof2":
+                self.tof2_calls += 1
+                return 350 if 2 <= self.tof2_calls <= 5 else 80
+            if ch_name == "tof3":
+                return 400
+            return super().query_tof(ch_name, timeout_s)
+
+    ctrl = ReturnSidePlant()
+    runner = VerticalTrialRunner(
+        ctrl, imu, counts_per_meter=1_000_000, out_dir=tmp_path,
+        stop_file=tmp_path / "stop", clock_fn=lambda: now[0],
+        sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
+    )
+    runner._dock_stats = {"guided_samples": 0, "route_samples": 0}
+    leg = Leg("reverse_to_dock", 0.35, 0.0, 180.0, reverse=True)
+    log = io.StringIO()
+    row, status, reason = runner._execute_straight_leg(2, leg, 0.0, (-0.35, 0.0), 0.0, log)
+    assert status == "OK" and reason is None
+    assert "tof3" not in queried
+    assert "tof2" in queried
+    samples = [json.loads(line) for line in log.getvalue().splitlines()]
+    active = [s for s in samples if s.get("side_steer", {}).get("channel") == "tof2"]
+    assert active and active[0]["side_steer"]["wheel"] == "m2"
+    assert active[0]["cmd"][3] > active[0]["cmd"][1]
+    assert row["tof2_max_mm"] == 350
 
 
 @pytest.mark.parametrize("bad_val", [None, 0, 8190, 8191, 65535])
@@ -359,7 +400,7 @@ def test_side_tof_releases_on_persistent_invalid_and_both_sides(tmp_path):
         stop_file=tmp_path / "stop", clock_fn=lambda: now[0],
         sleep_fn=lambda dt: now.__setitem__(0, now[0] + dt), settle_s=0.01,
     )
-    _, status, _ = runner._execute_straight_leg(2, Leg("uphill", -0.35, 1.0, 90), -90.0, (-0.35, 0.0), 0.0, io.StringIO())
+    _, status, _ = runner._execute_straight_leg(2, Leg("uphill", -0.35, 1.5, 90), -90.0, (-0.35, 0.0), 0.0, io.StringIO())
     assert status == "OK"
     assert any(r["status"] == "INVALID_RELEASED" for r in runner._side_recoveries)
 
@@ -511,10 +552,10 @@ def test_side_tof_circuit_breaker_backs_off_hung_channel_and_skips_in_turn(tmp_p
         2, Leg("uphill", -0.35, 2.5, 90), -90.0, (-0.35, 0.0), 0.0, io.StringIO()
     )
     assert st1 == "OK"
-    assert ctrl.tof2_calls == 4
+    assert ctrl.tof2_calls == 8
     assert len(runner._side_tof_faults) == 1
     assert runner._side_tof_faults[0]["channel"] == "tof2"
-    assert runner._side_tof_faults[0]["backoff_s"] == 15.0
+    assert runner._side_tof_faults[0]["backoff_s"] == 8.0
 
     # Even after backoff expires, a faulted side channel stays skipped during turns.
     now[0] += 20.0
@@ -593,10 +634,13 @@ def test_serial_tof_keeper_backs_off_persistent_dead_side_tof(monkeypatch):
     keeper = SerialTofKeeper(lock_path=None, clock=lambda: now[0])
     monkeypatch.setattr(keeper._stop, "wait", lambda dt: False)
 
-    # First 3 non-forced probes include dead tof2 and report unhealthy.
-    assert keeper._probe_once(force_enable=True) is False  # fail count = 1
+    # First 6 non-forced probes include dead tof2 and report unhealthy.
+    assert keeper._probe_once(force_enable=True) is False   # fail count = 1
     assert keeper._probe_once(force_enable=False) is False  # fail count = 2
-    assert keeper._probe_once(force_enable=False) is False  # fail count = 3 -> backoff until 130.0
+    assert keeper._probe_once(force_enable=False) is False  # fail count = 3
+    assert keeper._probe_once(force_enable=False) is False  # fail count = 4
+    assert keeper._probe_once(force_enable=False) is False  # fail count = 5
+    assert keeper._probe_once(force_enable=False) is False  # fail count = 6 -> backoff until 115.0
     queries.clear()
 
     # Probe during backoff skips tof2 and stays healthy for tof3/tof4.

@@ -342,8 +342,8 @@ def _systemd_unit_stopper(unit_name: str) -> None:
 class SerialTofKeeper:
     """Keep downward ToF2, ToF3, and ToF4 ranging while idle (rear ToF1 stopped)."""
 
-    _SIDE_FAIL_THRESHOLD = 3
-    _SIDE_BACKOFF_S = 30.0
+    _SIDE_FAIL_THRESHOLD = 6
+    _SIDE_BACKOFF_S = 15.0
 
     def __init__(
         self,

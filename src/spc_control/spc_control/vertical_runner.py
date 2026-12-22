@@ -152,27 +152,33 @@ SIDE_TOFS = ("tof2", "tof3")
 SIDE_TOF_TRIGGER_CONSECUTIVE = 2
 SIDE_TOF_CLEAR_CONSECUTIVE = 2
 SIDE_TOF_MAX_YAW_OFFSET_DEG = 15.0
-SIDE_TOF_INVALID_RELEASE = 4
+SIDE_TOF_INVALID_RELEASE = 6
 SIDE_TOF_STALE_RELEASE_S = 3.0
-SIDE_TOF_FAIL_CONSECUTIVE = 4
-SIDE_TOF_BACKOFF_BASE_S = 15.0
-SIDE_TOF_BACKOFF_MAX_S = 60.0
+SIDE_TOF_FAIL_CONSECUTIVE = 8
+SIDE_TOF_BACKOFF_BASE_S = 8.0
+SIDE_TOF_BACKOFF_MAX_S = 30.0
 TURN_STOP_LEAD_S = 0.10
 TURN_STOP_LEAD_CAP_DEG = 4.0
 TURN_FINAL_FAST_DEG = 25.0
 TURN_WRONG_SPIN_CONSECUTIVE = 2
 DOCK_TOF_START_M = 1.0
-DOCK_BLIND_TOF_START_M = 0.60
-DOCK_LOW_SPAN_TOF_START_M = 0.15
+DOCK_BLIND_TOF_START_M = 1.00
+DOCK_LOW_SPAN_TOF_START_M = 0.60
 DOCK_TOF_CLOSE_EXTEND_MAX_MM = 1000
 DOCK_TOF_CLOSE_EXTEND_MAX_M = 0.80
-DOCK_TOF_CLOSE_FALLBACK_MM = 200
+DOCK_TOF_CLOSE_FALLBACK_MM = 350
 DOCK_VISION_LOSS_TOF_CYCLES = 2
 DOCK_VISION_LOSS_MIN_SPAN = 0.03
 DOCK_VISION_LOSS_MIN_FRAMES = 2
 DOCK_VISION_LOSS_MAX_ORIGIN_M = 1.5
 DOCK_TOF_LOSS_CONSECUTIVE = 3
-DOCK_TOF_WARMUP_MISSES = 3
+DOCK_TOF_WARMUP_MISSES = 6
+DOCK_TOF_START_MAX_ATTEMPTS = 8
+DOCK_TOF_RETRY_COOLDOWN_S = 3.0
+DOCK_TOF_PROBE_INTERVAL_S = 2.0
+DOCK_TOF_PROBE_MAX_FAILS = 15
+DRIVER_INITIAL_QUERY_ATTEMPTS = 6
+RECOVERY_POSITION_ATTEMPTS = 4
 DOCK_FINAL_SLOW_MM = 350
 DOCK_SENSOR_READY_TIMEOUT_S = 3.0
 DOCK_YAW_LEAD_S = 0.25
@@ -1504,7 +1510,7 @@ class VerticalTrialRunner:
 
     def _initial_driver(self, bus: int, *, preflight: bool = False) -> DriverStatus:
         pos = None
-        for attempt in range(3):
+        for attempt in range(DRIVER_INITIAL_QUERY_ATTEMPTS):
             if preflight:
                 drv = self.ctrl.query_driver(bus)
             else:
@@ -1517,7 +1523,12 @@ class VerticalTrialRunner:
                 break
             if self._check_stop():
                 break
-            if preflight and attempt < 2 and (drv.pos is None or drv.fault is None) and hasattr(self.ctrl, "drain"):
+            if (
+                preflight
+                and attempt < DRIVER_INITIAL_QUERY_ATTEMPTS - 1
+                and (drv.pos is None or drv.fault is None)
+                and hasattr(self.ctrl, "drain")
+            ):
                 self.ctrl.drain(.3)
         return replace(drv, pos=pos)
 
@@ -2215,7 +2226,7 @@ class VerticalTrialRunner:
         self._stopped_fault = None
         pos1 = fallback[0] if fallback is not None else None
         pos2 = fallback[1] if fallback is not None else None
-        for attempt in range(2):
+        for attempt in range(RECOVERY_POSITION_ATTEMPTS):
             if self._check_stop() or self._check_hard_stop():
                 break
             if attempt > 0:
@@ -2820,7 +2831,10 @@ class VerticalTrialRunner:
         return readings[CMD_DRIVER_BUS4], readings[CMD_DRIVER_BUS5]
 
     def _dock_transition_or_fallback(
-        self, failure: str | None = None,
+        self,
+        failure: str | None = None,
+        *,
+        stop_rear: bool = True,
     ) -> tuple[tuple[int, int] | None, str | None]:
         positions = None
         if failure is None:
@@ -2830,11 +2844,12 @@ class VerticalTrialRunner:
         if failure is None or not failure.startswith(("DOCK_REAR_", "DOCK_FRONT_")):
             return positions, failure
         self._dock_stats["tof1_fallback_reason"] = failure
-        try:
-            self._rear_tof_requested = not self.ctrl.stop_rear_tof()
-        except OSError:
-            self._rear_tof_requested = True
-        self._dock_stats["tof1_stop_ack"] = not self._rear_tof_requested
+        if stop_rear or failure != "DOCK_REAR_RANGE_UNAVAILABLE":
+            try:
+                self._rear_tof_requested = not self.ctrl.stop_rear_tof()
+            except OSError:
+                self._rear_tof_requested = True
+            self._dock_stats["tof1_stop_ack"] = not self._rear_tof_requested
         return None, self._check_stop()
 
     def _check_final_stop(self) -> str | None:
@@ -3005,26 +3020,69 @@ class VerticalTrialRunner:
         rear_range_seen = False
         tof1_invalid_streak = 0
         tof1_warmup_misses = 0
+        tof1_start_attempts = 0
+        tof1_next_retry_s = -1e9
+        tof1_probe_mode = False
+        tof1_next_probe_s = -1e9
+        tof1_probe_fails = 0
         tof1_trigger: str | None = None
         guiding = False
         min_valid_tof1_mm: int | None = None
-        nominal_origin_counts = round(abs(prev_xy[0]) * self.counts_per_meter * scale) if returning else original_counts
+        last_valid_tof1_mm: int | None = None
+        last_valid_tof1_progress: float | None = None
+        close_enc_miss_streak = 0
+        origin_m = abs(prev_xy[0]) if returning else 0.0
+        blind_tof_start_m = min(DOCK_BLIND_TOF_START_M, max(0.25, round(0.25 * origin_m, 4)))
+        low_span_tof_start_m = min(DOCK_LOW_SPAN_TOF_START_M, max(0.12, round(0.15 * origin_m, 4)))
         max_tof_extended_counts = original_counts + round(DOCK_TOF_CLOSE_EXTEND_MAX_M * self.counts_per_meter * scale)
+
+        def _note_valid_tof1(mm: int, prog: float) -> None:
+            nonlocal rear_range_seen, tof1_invalid_streak, min_valid_tof1_mm
+            nonlocal last_valid_tof1_mm, last_valid_tof1_progress
+            rear_range_seen = True
+            tof1_invalid_streak = 0
+            last_valid_tof1_mm = mm
+            last_valid_tof1_progress = prog
+            min_valid_tof1_mm = mm if min_valid_tof1_mm is None else min(min_valid_tof1_mm, mm)
 
         def _apply_tof1_fallback_clamp(cur_progress: float) -> None:
             nonlocal target_counts
             if not returning:
                 return
-            if not seen_dock_vision and not guiding:
-                if target_counts > nominal_origin_counts:
-                    target_counts = nominal_origin_counts
-                    self._dock_stats["extra_reverse_clamped_blind"] = True
-            elif min_valid_tof1_mm is not None and min_valid_tof1_mm <= DOCK_TOF_CLOSE_FALLBACK_MM:
-                allow_m = max(0.0, (min_valid_tof1_mm - DOCK_STOP_MM) / 1000.0) + 0.03
-                close_cap = round(cur_progress + allow_m * self.counts_per_meter * scale)
+            if min_valid_tof1_mm is not None and min_valid_tof1_mm <= DOCK_TOF_CLOSE_FALLBACK_MM:
+                ref_mm = last_valid_tof1_mm if last_valid_tof1_mm is not None else min_valid_tof1_mm
+                ref_progress = last_valid_tof1_progress if last_valid_tof1_progress is not None else cur_progress
+                allow_m = max(0.0, (ref_mm - DOCK_STOP_MM) / 1000.0)
+                close_cap = round(ref_progress + allow_m * self.counts_per_meter * scale)
                 if target_counts > close_cap:
                     target_counts = close_cap
                     self._dock_stats["close_tof1_fallback_clamped"] = True
+
+        def _maybe_extend_close_tof1(cur_prog: float) -> bool:
+            nonlocal rear_mm, rear_stamp, target_counts
+            if not (returning and rear_active and target_counts < max_tof_extended_counts):
+                return False
+            if (
+                not valid_rear_range(rear_mm)
+                and last_valid_tof1_mm is not None
+                and DOCK_STOP_MM < last_valid_tof1_mm <= DOCK_TOF_CLOSE_EXTEND_MAX_MM
+            ):
+                if tracks_driving:
+                    self._refresh_tracks_if_driving(m_dir, m1_code, m2_code)
+                retry_mm = self.ctrl.query_tof("tof1")
+                retry_stamp = self._clock()
+                self._dock_stats["approach_tof1_mm"] = retry_mm
+                if valid_rear_range(retry_mm):
+                    rear_mm = retry_mm
+                    rear_stamp = retry_stamp
+                    _note_valid_tof1(retry_mm, cur_prog)
+            if valid_rear_range(rear_mm) and DOCK_STOP_MM < rear_mm <= DOCK_TOF_CLOSE_EXTEND_MAX_MM:
+                ext_m = max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0)
+                needed = round(cur_prog + ext_m * self.counts_per_meter * scale)
+                target_counts = min(max_tof_extended_counts, max(target_counts, needed))
+                self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
+                return True
+            return False
 
         imu_snap_samples: list[float] = []
         last_imu_snap_obs_ts: float | None = None
@@ -3097,9 +3155,7 @@ class VerticalTrialRunner:
                     rear_stamp = self._clock()
                     self._dock_stats["approach_tof1_mm"] = rear_mm
                     if valid_rear_range(rear_mm):
-                        rear_range_seen = True
-                        min_valid_tof1_mm = rear_mm if min_valid_tof1_mm is None else min(min_valid_tof1_mm, rear_mm)
-                        tof1_invalid_streak = 0
+                        _note_valid_tof1(rear_mm, progress)
                         if rear_mm <= DOCK_STOP_MM:
                             stop_cmd_avg = fwd_avg
                             break
@@ -3131,42 +3187,79 @@ class VerticalTrialRunner:
                             tracks_driving = False
                             repeated_loss = self._dock_stats.get("tof1_reacquire_attempted")
                             self._dock_stats["tof1_reacquire_attempted"] = True
+                            is_close_fallback = (
+                                min_valid_tof1_mm is not None and min_valid_tof1_mm <= DOCK_TOF_CLOSE_FALLBACK_MM
+                            )
                             positions, reason = self._dock_transition_or_fallback(
-                                "DOCK_REAR_RANGE_UNAVAILABLE" if repeated_loss else None
+                                "DOCK_REAR_RANGE_UNAVAILABLE" if repeated_loss else None,
+                                stop_rear=is_close_fallback,
                             )
                             if reason:
                                 status = "ABORTED"
                                 break
                             if positions is None:
                                 rear_active = False
-                                _apply_tof1_fallback_clamp(progress)
+                                if (
+                                    not is_close_fallback
+                                    and self._dock_stats.get("tof1_fallback_reason") == "DOCK_REAR_RANGE_UNAVAILABLE"
+                                ):
+                                    tof1_probe_mode = True
+                                    tof1_probe_fails = 0
+                                    tof1_next_probe_s = self._clock() + DOCK_TOF_PROBE_INTERVAL_S
+                                else:
+                                    _apply_tof1_fallback_clamp(progress)
                                 continue
                             pos1, pos2 = positions
                             ready_rear = self._dock_stats.get("approach_tof1_mm")
                             if valid_rear_range(ready_rear):
-                                rear_range_seen = True
-                                min_valid_tof1_mm = (
-                                    ready_rear
-                                    if min_valid_tof1_mm is None
-                                    else min(min_valid_tof1_mm, ready_rear)
-                                )
+                                _note_valid_tof1(ready_rear, sign_dir * _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)[2])
                                 if ready_rear <= DOCK_STOP_MM:
                                     stop_cmd_avg = fwd_avg
                                     break
                             continue
+                elif tof1_probe_mode and now >= tof1_next_probe_s:
+                    if tracks_driving:
+                        self._refresh_tracks_if_driving(m_dir, m1_code, m2_code)
+                    probe_mm = self.ctrl.query_tof("tof1")
+                    probe_stamp = self._clock()
+                    self._dock_stats["approach_tof1_mm"] = probe_mm
+                    self._dock_stats["tof1_probe_count"] = self._dock_stats.get("tof1_probe_count", 0) + 1
+                    if valid_rear_range(probe_mm):
+                        rear_active = True
+                        tof1_probe_mode = False
+                        tof1_probe_fails = 0
+                        rear_mm = probe_mm
+                        rear_stamp = probe_stamp
+                        self._dock_stats.pop("tof1_fallback_reason", None)
+                        self._dock_stats.pop("tof1_reacquire_attempted", None)
+                        self._dock_stats["tof1_recovered_count"] = (
+                            self._dock_stats.get("tof1_recovered_count", 0) + 1
+                        )
+                        _note_valid_tof1(probe_mm, progress)
+                        if probe_mm <= DOCK_STOP_MM:
+                            stop_cmd_avg = fwd_avg
+                            break
+                    else:
+                        tof1_probe_fails += 1
+                        if tof1_probe_fails >= DOCK_TOF_PROBE_MAX_FAILS:
+                            tof1_probe_mode = False
+                            try:
+                                self._rear_tof_requested = not self.ctrl.stop_rear_tof()
+                            except OSError:
+                                self._rear_tof_requested = True
+                            self._dock_stats["tof1_stop_ack"] = not self._rear_tof_requested
+                        else:
+                            tof1_next_probe_s = self._clock() + DOCK_TOF_PROBE_INTERVAL_S
+
+            close_tof1_approach = (
+                returning
+                and rear_active
+                and last_valid_tof1_mm is not None
+                and last_valid_tof1_mm <= DOCK_FINAL_SLOW_MM
+            )
 
             if remaining <= 0:
-                if (
-                    returning
-                    and rear_active
-                    and valid_rear_range(rear_mm)
-                    and DOCK_STOP_MM < rear_mm <= DOCK_TOF_CLOSE_EXTEND_MAX_MM
-                    and target_counts < max_tof_extended_counts
-                ):
-                    ext_m = max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0)
-                    needed = round(progress + ext_m * self.counts_per_meter * scale)
-                    target_counts = min(max_tof_extended_counts, max(target_counts, needed))
-                    self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
+                if _maybe_extend_close_tof1(progress):
                     remaining = target_counts - progress
                 else:
                     stop_cmd_avg = fwd_avg
@@ -3174,7 +3267,9 @@ class VerticalTrialRunner:
 
             if leg.action == "downhill":
                 base_code = MIN_DRIVE_CODE if remaining <= downhill_slow_counts else self.downhill_code
-            elif returning and rear_active and valid_rear_range(rear_mm) and rear_mm <= DOCK_FINAL_SLOW_MM:
+            elif close_tof1_approach or (
+                returning and bool(self._dock_stats.get("close_tof1_fallback_clamped"))
+            ):
                 base_code = MIN_DRIVE_CODE
             else:
                 base_code = (
@@ -3326,12 +3421,28 @@ class VerticalTrialRunner:
             encoder_prox_trigger = (
                 bool(self._dock_stats.get("required"))
                 and (
-                    (not guiding and to_origin <= DOCK_BLIND_TOF_START_M)
-                    or (guiding and to_origin <= DOCK_LOW_SPAN_TOF_START_M)
+                    (not guiding and to_origin <= blind_tof_start_m)
+                    or (guiding and to_origin <= low_span_tof_start_m)
                 )
             )
-            if (returning and not rear_active and "tof1_fallback_reason" not in self._dock_stats
+            can_start_tof1 = (
+                not rear_active
+                and not tof1_probe_mode
+                and not bool(self._dock_stats.get("close_tof1_fallback_clamped"))
+                and (
+                    "tof1_fallback_reason" not in self._dock_stats
+                    or (
+                        self._dock_stats.get("tof1_fallback_reason") == "DOCK_REAR_START_FAILED"
+                        and tof1_start_attempts < DOCK_TOF_START_MAX_ATTEMPTS
+                        and now >= tof1_next_retry_s
+                    )
+                )
+            )
+            if (returning and can_start_tof1
                     and (prox_trigger or lost_trigger or encoder_prox_trigger)):
+                is_retry = tof1_start_attempts > 0
+                tof1_start_attempts += 1
+                self._dock_stats["tof1_start_attempts"] = tof1_start_attempts
                 if tracks_driving:
                     self._send_stop()
                     tracks_driving = False
@@ -3347,31 +3458,62 @@ class VerticalTrialRunner:
                 self._dock_stats["tof1_started_at_m"] = round(to_origin, 4)
                 rear_active = self.ctrl.enable_tofs(mode=0, channels=("tof1",))
                 self._dock_stats["tof1_start_ack"] = rear_active
+                if is_retry:
+                    if rear_active:
+                        self._dock_stats.pop("tof1_fallback_reason", None)
+                        self._dock_stats.pop("tof1_reacquire_attempted", None)
+                        self._dock_stats["tof1_recovered_count"] = (
+                            self._dock_stats.get("tof1_recovered_count", 0) + 1
+                        )
+                        tof1_invalid_streak = 0
+                        tof1_warmup_misses = 0
+                        if stop_reason := self._check_stop():
+                            status, reason = "ABORTED", stop_reason
+                            break
+                        self._send_stop(disable=False)
+                        continue
+                    tof1_next_retry_s = self._clock() + DOCK_TOF_RETRY_COOLDOWN_S
+                    _, reason = self._dock_transition_or_fallback("DOCK_REAR_START_FAILED")
+                    if reason:
+                        status = "ABORTED"
+                        break
+                    continue
                 if prox_trigger:
+                    is_close_fallback = (
+                        min_valid_tof1_mm is not None and min_valid_tof1_mm <= DOCK_TOF_CLOSE_FALLBACK_MM
+                    )
                     positions, reason = self._dock_transition_or_fallback(
-                        None if rear_active else "DOCK_REAR_START_FAILED"
+                        None if rear_active else "DOCK_REAR_START_FAILED",
+                        stop_rear=(not rear_active) or is_close_fallback,
                     )
                     if reason:
                         status = "ABORTED"
                         break
                     if positions is None:
                         rear_active = False
-                        _apply_tof1_fallback_clamp(progress)
+                        if (
+                            not is_close_fallback
+                            and self._dock_stats.get("tof1_fallback_reason") == "DOCK_REAR_RANGE_UNAVAILABLE"
+                        ):
+                            tof1_probe_mode = True
+                            tof1_probe_fails = 0
+                            tof1_next_probe_s = self._clock() + DOCK_TOF_PROBE_INTERVAL_S
+                        else:
+                            if self._dock_stats.get("tof1_fallback_reason") == "DOCK_REAR_START_FAILED":
+                                tof1_next_retry_s = self._clock() + DOCK_TOF_RETRY_COOLDOWN_S
+                            _apply_tof1_fallback_clamp(progress)
                         continue
                     pos1, pos2 = positions
                     ready_rear = self._dock_stats.get("approach_tof1_mm")
                     if valid_rear_range(ready_rear):
-                        rear_range_seen = True
-                        min_valid_tof1_mm = (
-                            ready_rear if min_valid_tof1_mm is None else min(min_valid_tof1_mm, ready_rear)
-                        )
-                        tof1_invalid_streak = 0
+                        _note_valid_tof1(ready_rear, sign_dir * _compute_fwd_counts(pos1, pos1_0, pos2, pos2_0)[2])
                         if ready_rear <= DOCK_STOP_MM:
                             stop_cmd_avg = fwd_avg
                             break
                     continue
                 else:
                     if not rear_active:
+                        tof1_next_retry_s = self._clock() + DOCK_TOF_RETRY_COOLDOWN_S
                         _, reason = self._dock_transition_or_fallback("DOCK_REAR_START_FAILED")
                         if reason:
                             status = "ABORTED"
@@ -3478,11 +3620,14 @@ class VerticalTrialRunner:
             tof_sample: dict[str, int | None] = {}
             front = None
             if leg.reverse:
-                tof_sample["tof4"] = self.ctrl.query_tof("tof4")
+                if not (returning and rear_active):
+                    tof_sample["tof4"] = self.ctrl.query_tof("tof4")
             else:
                 tof_sample["tof4"], front = self._sample_front()
             if self.side_tof_guard and not front:
-                if side_state.active_channel is None:
+                if returning:
+                    side_channels = ("tof2",) if (side_state.active_channel == "tof2" or cycle % 2 == 0) else ()
+                elif side_state.active_channel is None:
                     side_channels: tuple[str, ...] = ("tof2",) if cycle % 2 == 0 else ("tof3",)
                 else:
                     other = "tof3" if side_state.active_channel == "tof2" else "tof2"
@@ -3575,7 +3720,46 @@ class VerticalTrialRunner:
             if stop_reason := self._check_stop():
                 status, reason = "ABORTED", stop_reason
                 break
-            if returning or downhill or shift or remaining <= near_counts or use_x_diff:
+            mid_stop = False
+            if close_tof1_approach and valid_rear_range(rear_mm) and not self._check_stop():
+                if tracks_driving:
+                    self._refresh_tracks_if_driving(m_dir, m1_code, m2_code)
+                mid_mm = self.ctrl.query_tof("tof1")
+                mid_stamp = self._clock()
+                if valid_rear_range(mid_mm):
+                    rear_mm = mid_mm
+                    rear_stamp = mid_stamp
+                    self._dock_stats["approach_tof1_mm"] = mid_mm
+                    _note_valid_tof1(mid_mm, progress)
+                    if mid_mm <= DOCK_STOP_MM:
+                        mid_stop = True
+            if mid_stop:
+                pass
+            elif close_tof1_approach:
+                bus = CMD_DRIVER_BUS4 if cycle % 2 == 0 else CMD_DRIVER_BUS5
+                self._refresh_tracks_if_driving(m_dir, m1_code, m2_code)
+                drv = self._query_driver_in_motion(bus)
+                if bus == CMD_DRIVER_BUS4:
+                    last_drv1 = drv
+                    if drv.pos is not None:
+                        pos1 = drv.pos
+                else:
+                    last_drv2 = drv
+                    if drv.pos is not None:
+                        pos2 = drv.pos
+                if drv.pos is None:
+                    self._dock_stats["encoder_miss_count"] = self._dock_stats.get("encoder_miss_count", 0) + 1
+                    close_enc_miss_streak += 1
+                    if close_enc_miss_streak >= 20:
+                        status, reason = "ABORTED", "DOCK_ENCODER_UNAVAILABLE"
+                        break
+                else:
+                    close_enc_miss_streak = 0
+                    self._last_driver_positions = (pos1, pos2)
+                if fault := self._driver_fault(drv):
+                    status, reason = "ABORTED", fault
+                    break
+            elif returning or downhill or shift or remaining <= near_counts or use_x_diff:
                 d1, d2 = self._poll_both_drivers(
                     m_dir, m1_code, m2_code, cycle, refresh=True, keepalive_only=returning
                 )
@@ -3592,6 +3776,7 @@ class VerticalTrialRunner:
                 if d2.pos is not None:
                     pos2 = d2.pos
                 if d1.pos is not None and d2.pos is not None:
+                    close_enc_miss_streak = 0
                     self._last_driver_positions = (pos1, pos2)
                 if fault := self._driver_fault(d1, d2):
                     status, reason = "ABORTED", fault
@@ -3711,19 +3896,11 @@ class VerticalTrialRunner:
                 }
             jf.write(json.dumps(sample_doc) + "\n")
             cycle += 1
+            if mid_stop:
+                stop_cmd_avg = fwd_avg
+                break
             if sign_dir * fwd_avg >= target_counts - shift_allowance:
-                if (
-                    returning
-                    and rear_active
-                    and valid_rear_range(rear_mm)
-                    and DOCK_STOP_MM < rear_mm <= DOCK_TOF_CLOSE_EXTEND_MAX_MM
-                    and target_counts < max_tof_extended_counts
-                ):
-                    ext_m = max(0.05, (rear_mm - DOCK_STOP_MM) / 1000.0)
-                    needed = round(sign_dir * fwd_avg + ext_m * self.counts_per_meter * scale)
-                    target_counts = min(max_tof_extended_counts, max(target_counts, needed))
-                    self._dock_stats["tof1_extended_counts"] = target_counts - original_counts
-                else:
+                if not _maybe_extend_close_tof1(sign_dir * fwd_avg):
                     stop_cmd_avg = fwd_avg
                     break
             self._sleep(0.02)

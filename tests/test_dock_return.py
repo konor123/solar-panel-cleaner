@@ -1086,7 +1086,7 @@ def test_return_watchdog_refresh_keeps_enable_gap_below_500ms(tmp_path):
                 self.now += min(timeout_s, 0.21)
             if ch_name == "tof1":
                 self.tof1_reads += 1
-                return (300, 280, 220, 160, 112)[min(self.tof1_reads - 1, 4)]
+                return (300, 280, 260, 240, 220, 180, 160, 112)[min(self.tof1_reads - 1, 7)]
             return 90
 
     ctrl = TimingProbe()
@@ -1311,7 +1311,10 @@ def test_return_rear_fallback_does_not_loop_or_ignore_stop(tmp_path, mode):
                                  clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
     runner._build_route = lambda: plant.route(runner.dock_exit_m)
     summary = runner.run()
-    assert plant.attempts == 1
+    if mode == "start_failed":
+        assert 1 <= plant.attempts <= 8
+    else:
+        assert plant.attempts == 1
     if scenario == "stop":
         assert summary["abort_reason"] == "STOP_FILE_TRIGGERED"
     else:
@@ -1319,7 +1322,9 @@ def test_return_rear_fallback_does_not_loop_or_ignore_stop(tmp_path, mode):
         assert summary["status"] == "COMPLETED" and dock["completion_basis"] == "vision"
         expected = "DOCK_REAR_START_FAILED" if mode == "start_failed" else "DOCK_REAR_RANGE_UNAVAILABLE"
         assert dock["tof1_fallback_reason"] == expected
-        assert len(plant.commands) == 160 and not dock["tof1_confirmed"]
+        assert len(plant.commands) == (159 if mode == "second_loss" else 160) and not dock["tof1_confirmed"]
+        if mode == "second_loss":
+            assert dock.get("close_tof1_fallback_clamped") is True
 
 
 def test_vision_lost_enables_tof1_survives_far_sentinel_and_completes_close_range(tmp_path):
@@ -1458,7 +1463,7 @@ def test_far_single_frame_vision_glare_does_not_trigger_vision_lost_tof1(tmp_pat
     res_a = runner_a.run()
     assert res_a["status"] == "COMPLETED"
     assert res_a["dock_return"]["tof1_trigger"] == "encoder_proximity"
-    assert res_a["dock_return"]["tof1_started_at_m"] <= 0.60
+    assert res_a["dock_return"]["tof1_started_at_m"] <= 0.85
     assert plant_a.tof1_enabled_at_depth is not None and plant_a.tof1_enabled_at_depth < 6.50
 
     # (b) Multi-frame far loss waits until to_origin <= 1.5 m before enabling ToF1.
@@ -1808,14 +1813,312 @@ def test_problem1_heavy_slip_and_problem3_blind_and_double_blind_safety(tmp_path
     assert dc["tof1_confirmed"] is True and dc["completion_basis"] == "tof1"
     assert abs(rc["enc_dist_avg_cm"]) < 105.0
 
-    # (d) Double-blind (blind camera + ToF1 start fails) clamps back to nominal origin x=0.0.
+    # (d) Double-blind (blind camera + ToF1 start fails) continues along the existing +20% path.
     pd = DockScenarioPlant(MockImuReader(), start_dist_m=1.00, blind=True, tof1_fail_start=True)
     dd, rd, sd, _ = _run_case("d_double_blind", pd, 0.20, 1.00)
-    assert sd == "OK" and dd["extra_reverse_clamped_blind"] is True
-    assert abs(rd["enc_dist_avg_cm"]) <= 102.0
+    assert sd == "OK" and "extra_reverse_clamped_blind" not in dd
+    assert dd["tof1_fallback_reason"] == "DOCK_REAR_START_FAILED"
+    assert abs(rd["enc_dist_avg_cm"]) >= 118.0
 
     # (e) Close ToF1 dropout (131 mm -> None x3) clamps remaining extra reverse to ~5 cm.
     pe = DockScenarioPlant(MockImuReader(), start_dist_m=1.00, dropout_at_mm=131)
     de, re_row, se, _ = _run_case("e_close_dropout", pe, 0.50, 1.00)
     assert se == "OK" and de["close_tof1_fallback_clamped"] is True
     assert abs(re_row["enc_dist_avg_cm"]) < 116.0
+
+
+def test_dock_return_close_fast_poll_boundary_retry_and_fallback_clamp(tmp_path):
+    class ClosePollPlant(MockAiCr02Controller):
+        def __init__(
+            self,
+            imu,
+            *,
+            start_dist_m: float,
+            slip: float = 0.0,
+            blind: bool = False,
+            low_span: bool = False,
+            dropout_at_mm: int | None = None,
+            drop_once_at_rem_le: int | None = None,
+            step_m: float = 0.02,
+        ):
+            super().__init__(imu, counts_per_step=20_000)
+            self.depth_at_dock = 0.30
+            self.depth = self.depth_at_dock + start_dist_m
+            self.slip = slip
+            self.blind = blind
+            self.low_span = low_span
+            self.dropout_at_mm = dropout_at_mm
+            self.dropout_active = False
+            self.drop_once_at_rem_le = drop_once_at_rem_le
+            self.drop_once_done = False
+            self.target_counts = round((start_dist_m + round(start_dist_m * 0.20, 6)) * 1_000_000)
+            self.step_m = step_m
+            self.now = 0.0
+            self.cmds: list[tuple[int, int]] = []
+            self.stopped_m = False
+            self.tof_queries_close: list[str] = []
+            self.drv_queries_close: list[int] = []
+            self.close_mode = False
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.cmds.append((c1, c2))
+            self.m1_code, self.m2_code = c1, c2
+            enc_counts = round(self.step_m * (1.0 + self.slip) * 1_000_000)
+            self.depth = max(self.depth_at_dock, self.depth - self.step_m)
+            self.pos1 -= enc_counts
+            self.pos2 += enc_counts
+            self.enabled = True
+            self.now += 0.02
+
+        def send_stop(self, disable=False, *, stop_roller=None):
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+            if disable:
+                self.stopped_m = True
+
+        def _mm(self):
+            return round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+
+        def query_driver(self, bus_cmd, timeout_s=0.45):
+            if self.close_mode and not self.stopped_m:
+                self.drv_queries_close.append(bus_cmd)
+            return super().query_driver(bus_cmd, timeout_s)
+
+        def query_tof(self, ch, timeout_s=0.22):
+            self.now += 0.01
+            if self.close_mode and self.m1_code > 0 and self.m2_code > 0 and not self.stopped_m:
+                self.tof_queries_close.append(ch)
+            if ch == "tof1":
+                mm = self._mm()
+                if self.stopped_m:
+                    return mm
+                if self.drop_once_at_rem_le is not None and not self.drop_once_done:
+                    rem = self.target_counts - (-0.5 * (self.pos1 - self.pos2))
+                    if rem <= self.drop_once_at_rem_le:
+                        self.drop_once_done = True
+                        return None
+                if self.dropout_active:
+                    return None
+                if self.dropout_at_mm is not None and mm <= self.dropout_at_mm:
+                    self.dropout_active = True
+                    return mm
+                if mm <= 350:
+                    self.close_mode = True
+                return 8191 if mm > 2000 else mm
+            return 90
+
+        def latest(self):
+            if self.blind:
+                return None
+            span = 0.06 if self.low_span else min(0.20, 0.12 * self.depth_at_dock / max(0.25, self.depth))
+            return DockView(self.now, 0.5, 0.68, span, 0.0)
+
+    def _run(name, plant, extra_m, origin_m):
+        runner = VerticalTrialRunner(
+            plant, plant.imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
+            out_dir=tmp_path / name, stop_file=tmp_path / f"stop_{name}",
+            counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+            clock_fn=lambda: plant.now, sleep_fn=lambda dt: setattr(plant, "now", plant.now + dt), settle_s=0.0,
+        )
+        runner._dock_stats = {
+            "required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0,
+            "rear_tof_enabled": False, "tof1_confirmed": False, "visual_pose_verified": False,
+            "stop_threshold_mm": DOCK_STOP_MM,
+        }
+        runner._dock_guide = DockReturnGuide(None, 0.0, 0.35, None)
+        jf = io.StringIO()
+        row, status, reason = runner._execute_straight_leg(
+            0, Leg("reverse_to_dock", extra_m, 0.0, 180.0, reverse=True),
+            0.0, (-origin_m, 0.0), 0.0, jf, dock_source=plant,
+        )
+        rows = [json.loads(line) for line in jf.getvalue().splitlines() if line.strip()]
+        return runner._dock_stats, row, status, reason, rows
+
+    # (a) UR2: single transient None at +20% boundary retries once and extends to <= 120 mm.
+    pa = ClosePollPlant(MockImuReader(), start_dist_m=4.20, slip=0.28, low_span=True, drop_once_at_rem_le=30_000)
+    da, _ra, sa, _rsna, _rowsa = _run("ur2_retry", pa, 0.84, 4.20)
+    assert sa == "OK" and pa.drop_once_done is True
+    assert da["tof1_extended_counts"] > 0
+    assert da["tof1_confirmed"] is True and da["completion_basis"] == "tof1"
+
+    # (b) OT2c: permanent dropout at 212 mm (<= 350 mm) clamps to reference progress and drives at code 13.
+    pb = ClosePollPlant(MockImuReader(), start_dist_m=1.00, dropout_at_mm=212, step_m=0.02)
+    db, rb, sb, _rsnb, rowsb = _run("ot2c_clamp", pb, 0.50, 1.00)
+    assert sb == "OK" and db.get("close_tof1_fallback_clamped") is True
+    assert abs(rb["enc_dist_avg_cm"]) < 105.0
+    after_clamp_cmds = [r["cmd"] for r in rowsb if r["tof1_active"] is False and r["fwd_counts"][2] < -920_000]
+    assert after_clamp_cmds and all(c[1] == 13 and c[3] == 13 for c in after_clamp_cmds)
+
+    # (c) close_tof1_approach skips tof4/tof3, alternates 0x66/0x67, and breaks cleanly on mid-cycle ToF1 <= 120.
+    pc = ClosePollPlant(MockImuReader(), start_dist_m=0.60, step_m=0.015)
+    dc, _rc, sc, _rsnc, rowsc = _run("fast_poll", pc, 0.12, 0.60)
+    assert sc == "OK" and dc["tof1_confirmed"] is True
+    assert "tof4" not in pc.tof_queries_close
+    assert "tof3" not in pc.tof_queries_close
+    assert "tof1" in pc.tof_queries_close
+    assert len(pc.drv_queries_close) >= 2
+    assert all(a != b for a, b in zip(pc.drv_queries_close, pc.drv_queries_close[1:]))
+    assert dc["guided_samples"] + dc["route_samples"] == len(rowsc) == len(pc.cmds)
+
+    # (d) 4.20 m panel encoder_proximity thresholds: blind <= 1.00 m (> 0.60 m), low-span <= 0.60 m (> 0.15 m).
+    pd_blind = ClosePollPlant(MockImuReader(), start_dist_m=4.20, blind=True)
+    dd_blind, _r, sd1, _rsn, _rows = _run("blind_4p2", pd_blind, 0.84, 4.20)
+    assert sd1 == "OK" and dd_blind["tof1_trigger"] == "encoder_proximity"
+    assert 0.60 < dd_blind["tof1_started_at_m"] <= 1.00
+
+    pd_low = ClosePollPlant(MockImuReader(), start_dist_m=4.20, low_span=True)
+    dd_low, _r, sd2, _rsn, _rows = _run("lowspan_4p2", pd_low, 0.84, 4.20)
+    assert sd2 == "OK" and dd_low["tof1_trigger"] == "encoder_proximity"
+    assert 0.15 < dd_low["tof1_started_at_m"] <= 0.60
+
+
+def test_tof1_cooldown_start_retry_and_probe_auto_recovery(tmp_path):
+    class RecoveryPlant(MockAiCr02Controller):
+        def __init__(
+            self,
+            imu,
+            *,
+            start_dist_m: float = 1.50,
+            fail_starts: int = 0,
+            glare_between_mm: tuple[int, int] | None = None,
+            warmup_nones: int = 0,
+            probe_immediate_mm: int | None = None,
+            step_m: float = 0.02,
+            dt_per_cmd: float = 0.40,
+        ):
+            super().__init__(imu, counts_per_step=20_000)
+            self.depth_at_dock = 0.30
+            self.depth = self.depth_at_dock + start_dist_m
+            self.fail_starts = fail_starts
+            self.glare_between_mm = glare_between_mm
+            self.warmup_nones_left = warmup_nones
+            self.probe_immediate_mm = probe_immediate_mm
+            self.step_m = step_m
+            self.dt_per_cmd = dt_per_cmd
+            self.now = 0.0
+            self.start_attempts = 0
+            self.stop_rear_calls = 0
+            self.cmds: list[tuple[int, int]] = []
+            self.stop_read_cmd: int | None = None
+            self.stopped_m = False
+            self.in_probe_hit = False
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels:
+                self.start_attempts += 1
+                if self.start_attempts <= self.fail_starts:
+                    return False
+            return super().enable_tofs(mode, channels)
+
+        def stop_rear_tof(self):
+            self.stop_rear_calls += 1
+            return True
+
+        def set_tracks(self, d1, c1, d2, c2):
+            self.cmds.append((c1, c2))
+            self.m1_code, self.m2_code = c1, c2
+            self.depth = max(self.depth_at_dock, self.depth - self.step_m)
+            enc = round(self.step_m * 1_000_000)
+            self.pos1 -= enc
+            self.pos2 += enc
+            self.enabled = True
+            self.now += self.dt_per_cmd
+
+        def send_stop(self, disable=False, *, stop_roller=None):
+            super().send_stop(disable=disable, stop_roller=stop_roller)
+            if disable:
+                self.stopped_m = True
+
+        def _mm(self):
+            return round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+
+        def query_tof(self, ch, timeout_s=0.22):
+            self.now += 0.02
+            if ch != "tof1":
+                return 90
+            mm = self._mm()
+            if self.stopped_m:
+                return self.probe_immediate_mm if self.probe_immediate_mm is not None and self.in_probe_hit else mm
+            if self.warmup_nones_left > 0:
+                self.warmup_nones_left -= 1
+                return None
+            if self.glare_between_mm is not None:
+                lo, hi = self.glare_between_mm
+                if lo < mm <= hi:
+                    return None
+                if self.probe_immediate_mm is not None and mm <= lo:
+                    self.in_probe_hit = True
+                    self.stop_read_cmd = len(self.cmds)
+                    return self.probe_immediate_mm
+            if mm <= DOCK_STOP_MM and self.stop_read_cmd is None:
+                self.stop_read_cmd = len(self.cmds)
+            return mm
+
+        def latest(self):
+            return None
+
+    def _run(name, plant, origin_m=1.50, extra_m=0.30):
+        runner = VerticalTrialRunner(
+            plant, plant.imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
+            out_dir=tmp_path / name, stop_file=tmp_path / f"stop_{name}",
+            counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.0,
+            clock_fn=lambda: plant.now, sleep_fn=lambda dt: setattr(plant, "now", plant.now + dt), settle_s=0.0,
+        )
+        runner._dock_stats = {
+            "required": True, "docked_yaw_deg": 0.0, "guided_samples": 0, "route_samples": 0,
+            "rear_tof_enabled": False, "tof1_confirmed": False, "visual_pose_verified": False,
+            "stop_threshold_mm": DOCK_STOP_MM,
+        }
+        runner._dock_guide = DockReturnGuide(None, 0.0, 0.35, None)
+        row, status, reason = runner._execute_straight_leg(
+            0, Leg("reverse_to_dock", extra_m, 0.0, 180.0, reverse=True),
+            0.0, (-origin_m, 0.0), 0.0, io.StringIO(), dock_source=plant,
+        )
+        return runner._dock_stats, row, status, reason
+
+    # (a) ToF1 start fails 4 times then recovers on attempt 5 (past old cap of 3) after cooldowns.
+    pa = RecoveryPlant(MockImuReader(), start_dist_m=4.00, fail_starts=4, step_m=0.04, dt_per_cmd=0.45)
+    da, _ra, sa, _ = _run("retry_5th", pa, origin_m=4.00, extra_m=0.80)
+    assert sa == "OK" and pa.start_attempts == 5
+    assert da["tof1_start_attempts"] == 5
+    assert da["tof1_recovered_count"] == 1
+    assert "tof1_fallback_reason" not in da
+    assert da["tof1_confirmed"] is True and da["completion_basis"] == "tof1"
+    assert pa.stop_read_cmd == len(pa.cmds)
+
+    # (b) Persistent ToF1 start failure caps strictly at 8 attempts without looping indefinitely.
+    pb = RecoveryPlant(MockImuReader(), start_dist_m=4.00, fail_starts=99, step_m=0.02, dt_per_cmd=0.60)
+    db, _rb, sb, _ = _run("retry_cap", pb, origin_m=4.00, extra_m=0.80)
+    assert sb == "OK" and pb.start_attempts == 8
+    assert db["tof1_start_attempts"] == 8
+    assert db["tof1_fallback_reason"] == "DOCK_REAR_START_FAILED"
+
+    # (c1) Mid/far glare dropout (> 350 mm) keeps ToF1 ranging, probes every 2.0 s, and recovers.
+    pc1 = RecoveryPlant(
+        MockImuReader(), start_dist_m=4.00, glare_between_mm=(260, 750), step_m=0.02, dt_per_cmd=0.35
+    )
+    dc1, _rc1, sc1, _ = _run("probe_recover", pc1, origin_m=4.00, extra_m=0.80)
+    assert sc1 == "OK" and pc1.stop_rear_calls == 0
+    assert dc1["tof1_probe_count"] >= 1
+    assert dc1["tof1_recovered_count"] == 1
+    assert "tof1_fallback_reason" not in dc1
+    assert dc1["tof1_confirmed"] is True and dc1["completion_basis"] == "tof1"
+    assert pc1.stop_read_cmd == len(pc1.cmds)
+
+    # (c2) Probe returning <= 120 mm stops immediately with zero extra drive commands.
+    pc2 = RecoveryPlant(
+        MockImuReader(), start_dist_m=4.00, glare_between_mm=(260, 750),
+        probe_immediate_mm=115, step_m=0.02, dt_per_cmd=0.35,
+    )
+    dc2, _rc2, sc2, _ = _run("probe_stop115", pc2, origin_m=4.00, extra_m=0.80)
+    assert sc2 == "OK" and pc2.stop_rear_calls == 0
+    assert dc2["tof1_recovered_count"] == 1
+    assert dc2["tof1_confirmed"] is True
+    assert pc2.stop_read_cmd == len(pc2.cmds)
+
+    # (d) Warmup tolerates 5 consecutive None reads on encoder_proximity (limit = 6).
+    pd_w = RecoveryPlant(MockImuReader(), start_dist_m=1.00, warmup_nones=5, step_m=0.02, dt_per_cmd=0.20)
+    dd_w, _rdw, sd_w, _ = _run("warmup_5", pd_w, origin_m=1.00, extra_m=0.20)
+    assert sd_w == "OK"
+    assert dd_w["tof1_warmup_miss_count"] == 5
+    assert "tof1_fallback_reason" not in dd_w
+    assert dd_w["tof1_confirmed"] is True
