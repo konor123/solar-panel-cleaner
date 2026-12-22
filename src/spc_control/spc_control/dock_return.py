@@ -14,6 +14,8 @@ DOCK_RANGE_MIN_MM = 112 - 5
 DOCK_RANGE_MAX_MM = DOCK_STOP_MM + 5
 DOCK_PROXIMITY_SPAN = 0.075
 DOCK_CAMERA_FOCAL_U = 0.50
+DOCK_CONTACT_SPACING_M = 0.090
+DOCK_GUIDE_Y_OFFSET_M = 0.10
 DOCK_PURSUIT_GAIN = 1.8
 DOCK_TAPER_START_M = 0.20
 DOCK_SQUARE_UP_M = 0.08
@@ -36,19 +38,40 @@ class DockView:
                 and 0 <= now - self.stamp <= .35 and 0 < self.u < 1 and 0 < self.v < 1
                 and 0 < self.span < 1)
 
-    def lateral_error(self, ref=None, center_u: float = 0.5):
-        if ref is None:
-            return self.u - center_u
-        return self.u - (center_u + (ref.u - center_u) * self.span / ref.span)
+    def lateral_error(
+        self,
+        ref=None,
+        center_u: float = 0.5,
+        *,
+        y_offset_m: float = 0.0,
+        contact_spacing_m: float = DOCK_CONTACT_SPACING_M,
+    ):
+        base_u = center_u if ref is None else center_u + (ref.u - center_u) * self.span / ref.span
+        if y_offset_m:
+            offset_u = self.span * (y_offset_m / contact_spacing_m)
+            target_u = min(0.95, max(0.05, base_u + offset_u))
+        else:
+            target_u = base_u
+        return self.u - target_u
 
-    def aligned_at_dock(self, exit_view=None, center_u: float = 0.5):
+    def aligned_at_dock(
+        self,
+        exit_view=None,
+        center_u: float = 0.5,
+        *,
+        y_offset_m: float = 0.0,
+        contact_spacing_m: float = DOCK_CONTACT_SPACING_M,
+    ):
         # Inside the exit position the contacts can grow in the image or disappear.
+        err = self.lateral_error(
+            exit_view, center_u, y_offset_m=y_offset_m, contact_spacing_m=contact_spacing_m
+        )
         if exit_view is None:
             return (self.span >= .095
-                    and abs(self.u - center_u) <= .25 * self.span
+                    and abs(err) <= .25 * self.span
                     and abs(self.roll) <= 4)
         return (self.span >= .95 * exit_view.span
-                and abs(self.lateral_error(exit_view, center_u)) <= .10 * self.span
+                and abs(err) <= .10 * self.span
                 and abs(self.roll - exit_view.roll) <= 3)
 
     def matches(self, ref):
@@ -155,7 +178,18 @@ class RearDockFeed:
                 self._frames = DockFrames(stamp, self._frames.current, view, error)
 
 
-def stationary_view(source, clock, sleep, check_stop, *, expected=None, final_check=False, center_u: float = 0.5):
+def stationary_view(
+    source,
+    clock,
+    sleep,
+    check_stop,
+    *,
+    expected=None,
+    final_check=False,
+    center_u: float = 0.5,
+    y_offset_m: float = 0.0,
+    contact_spacing_m: float = DOCK_CONTACT_SPACING_M,
+):
     """Require three different, consistent frames delivered after the robot stopped."""
     start = clock()
     samples = []
@@ -168,7 +202,12 @@ def stationary_view(source, clock, sleep, check_stop, *, expected=None, final_ch
         sample = source.latest()
         if sample is None or not sample.fresh(clock()) or sample.stamp <= start:
             samples.clear()
-        elif verify_final and not sample.aligned_at_dock(expected, center_u=center_u):
+        elif verify_final and not sample.aligned_at_dock(
+            expected,
+            center_u=center_u,
+            y_offset_m=y_offset_m,
+            contact_spacing_m=contact_spacing_m,
+        ):
             saw_mismatch = True
             samples.clear()
         elif not samples or sample.stamp != samples[-1].stamp:
@@ -194,14 +233,30 @@ class DockDecision:
 
 
 class DockReturnGuide:
-    def __init__(self, reference, yaw_deg, exit_distance_m, exit_range_mm=None, *, center_u: float = 0.5):
+    def __init__(
+        self,
+        reference,
+        yaw_deg,
+        exit_distance_m,
+        exit_range_mm=None,
+        *,
+        center_u: float = 0.5,
+        y_offset_m: float = 0.0,
+        contact_spacing_m: float = DOCK_CONTACT_SPACING_M,
+    ):
         if not math.isfinite(center_u) or not (0.0 < center_u < 1.0):
             raise ValueError(f"center_u must be in (0, 1), got {center_u}")
+        if not math.isfinite(y_offset_m) or abs(y_offset_m) > 0.50:
+            raise ValueError(f"y_offset_m must be in [-0.50, 0.50], got {y_offset_m}")
+        if not math.isfinite(contact_spacing_m) or contact_spacing_m <= 0.0:
+            raise ValueError(f"contact_spacing_m must be finite and positive, got {contact_spacing_m}")
         self.reference = reference
         self.yaw_deg = yaw_deg
         self.exit_distance_m = exit_distance_m
         self.exit_range_mm = exit_range_mm
         self.center_u = center_u
+        self.y_offset_m = float(y_offset_m)
+        self.contact_spacing_m = float(contact_spacing_m)
         self._rejected_stamp = None
         self.reset_tracking()
 
@@ -251,7 +306,12 @@ class DockReturnGuide:
         self.locked = True
         self.last = sample
         # Perspective scales the fixed lateral camera offset with the contact span.
-        error = sample.lateral_error(self.reference, self.center_u)
+        error = sample.lateral_error(
+            self.reference,
+            self.center_u,
+            y_offset_m=self.y_offset_m,
+            contact_spacing_m=self.contact_spacing_m,
+        )
         # In native rear-camera pixels, image right requires clockwise (negative) yaw.
         # Blend back to departure heading on the final part of the approach.
         distance_to_dock = (rear_mm - DOCK_STOP_MM) / 1000 if valid_rear_range(rear_mm) else remaining_m

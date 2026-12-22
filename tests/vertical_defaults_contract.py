@@ -2,6 +2,7 @@
 
 EXPECTED_VERTICAL_DEFAULTS = {
     "dock_exit_m": 0.20,
+    "dock_y_offset_m": 0.10,
     "uphill_scale": 0.91,
     "downhill_scale": 0.5974,
     "horizontal_scale": 0.7566,

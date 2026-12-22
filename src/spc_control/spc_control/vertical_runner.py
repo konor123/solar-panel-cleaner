@@ -46,8 +46,9 @@ for _candidate in _source_dirs:
         if _cand_str not in sys.path:
             sys.path.insert(0, _cand_str)
 
-from spc_control.dock_return import (DOCK_PROXIMITY_SPAN, DOCK_RANGE_MAX_MM, DOCK_RANGE_MIN_MM, DOCK_STOP_MM,
-                                     DockDecision, DockReturnGuide, RearDockFeed, stationary_view, valid_rear_range)
+from spc_control.dock_return import (DOCK_GUIDE_Y_OFFSET_M, DOCK_PROXIMITY_SPAN, DOCK_RANGE_MAX_MM,
+                                     DOCK_RANGE_MIN_MM, DOCK_STOP_MM, DockDecision, DockReturnGuide, RearDockFeed,
+                                     stationary_view, valid_rear_range)
 from spc_control.run_video import RecordingPreview, RunVideo
 from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, vertical_route
 from spc_control.vision_travel import VisionTravel
@@ -142,6 +143,7 @@ DEFAULT_COUNTS_PER_METER = 9_000_000.0
 DEFAULT_UPHILL_SCALE = 0.91
 DEFAULT_DOWNHILL_SCALE = 0.5974
 DEFAULT_HORIZONTAL_SCALE = 0.7566
+DEFAULT_DOCK_Y_OFFSET_M = DOCK_GUIDE_Y_OFFSET_M
 DEFAULT_CRUISE_CODE = 15
 DEFAULT_SLOW_CODE = 14
 DEFAULT_DOWNHILL_CODE = 14
@@ -1367,6 +1369,7 @@ class VerticalTrialRunner:
         imu: Any,
         *,
         dock_exit_m: float = DEFAULT_DOCK_EXIT_M,
+        dock_y_offset_m: float = DEFAULT_DOCK_Y_OFFSET_M,
         width_x_m: float = 3.0,
         length_y_m: float = 2.0,
         brush_width_m: float = 0.50,
@@ -1413,9 +1416,12 @@ class VerticalTrialRunner:
             raise ValueError(f"vision_seam_cooldown_s must be in [0.0, 10.0], got {vision_seam_cooldown_s}")
         if not math.isfinite(tof_edge_hold_s) or not (0.0 <= tof_edge_hold_s <= 10.0):
             raise ValueError(f"tof_edge_hold_s must be in [0.0, 10.0], got {tof_edge_hold_s}")
+        if not math.isfinite(dock_y_offset_m) or abs(dock_y_offset_m) > 0.50:
+            raise ValueError(f"dock_y_offset_m must be in [-0.50, 0.50], got {dock_y_offset_m}")
         self.ctrl = controller
         self.imu = imu
         self.dock_exit_m = dock_exit_m
+        self.dock_y_offset_m = float(dock_y_offset_m)
         self.width_x_m = width_x_m
         self.length_y_m = length_y_m
         self.brush_width_m = brush_width_m
@@ -2001,8 +2007,13 @@ class VerticalTrialRunner:
                                 source = None
                         if source is not None:
                             self._dock_guide = DockReturnGuide(
-                                None, self._dock_stats["docked_yaw_deg"], self.dock_exit_m, None
+                                None,
+                                self._dock_stats["docked_yaw_deg"],
+                                self.dock_exit_m,
+                                None,
+                                y_offset_m=self.dock_y_offset_m,
                             )
+                            self._dock_stats["y_offset_m"] = self.dock_y_offset_m
                             self._dock_stats["reference_stage"] = "return_only"
                         else:
                             self._dock_stats["reference_stage"] = "vision_unavailable"
@@ -3983,8 +3994,15 @@ class VerticalTrialRunner:
         if dock is not None and dock_source is not None and status == "OK":
             try:
                 final, fault = stationary_view(
-                    dock_source, self._clock, self._sleep, self._check_final_stop,
-                    expected=dock.reference, final_check=True, center_u=dock.center_u,
+                    dock_source,
+                    self._clock,
+                    self._sleep,
+                    self._check_final_stop,
+                    expected=dock.reference,
+                    final_check=True,
+                    center_u=dock.center_u,
+                    y_offset_m=dock.y_offset_m,
+                    contact_spacing_m=dock.contact_spacing_m,
                 )
             except Exception as exc:
                 final, fault = None, f"DOCK_VISION_ERROR:{type(exc).__name__}"
@@ -4264,6 +4282,7 @@ def build_arg_parser() -> argparse.ArgumentParser:
     parser.add_argument("--check-only", action="store_true", help="Read sensors/drivers only and exit")
     parser.add_argument("--dry-run", action="store_true", help="Simulate full route without hardware")
     parser.add_argument("--dock-exit-m", type=float, default=DEFAULT_DOCK_EXIT_M)
+    parser.add_argument("--dock-y-offset-m", type=float, default=DEFAULT_DOCK_Y_OFFSET_M)
     parser.add_argument("--width-x-m", type=float, default=3.0)
     parser.add_argument("--length-y-m", type=float, default=2.0)
     parser.add_argument("--brush-width-m", type=float, default=0.50)
@@ -4332,6 +4351,7 @@ def main(argv: Sequence[str] | None = None) -> int:
             ctrl,
             imu,
             dock_exit_m=args.dock_exit_m,
+            dock_y_offset_m=args.dock_y_offset_m,
             width_x_m=args.width_x_m,
             length_y_m=args.length_y_m,
             brush_width_m=args.brush_width_m,

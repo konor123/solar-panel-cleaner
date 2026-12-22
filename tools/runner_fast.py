@@ -191,14 +191,16 @@ def _load_contract() -> dict[str, Any]:
 
 def check_defaults() -> tuple[list[dict[str, Any]], list[str]]:
     contract = _load_contract()
+    _, dock_tree = _parse_module(DOCK_PATH)
+    dock_consts = _module_constants(dock_tree)
     _, route_tree = _parse_module(ROUTE_PATH)
     route_consts = _module_constants(route_tree)
     _, runner_tree = _parse_module(RUNNER_PATH)
-    runner_consts = _module_constants(runner_tree, seed=route_consts)
+    runner_consts = _module_constants(runner_tree, seed={**dock_consts, **route_consts})
     runner_init = _method_kwonly_defaults(runner_tree, "VerticalTrialRunner", "__init__", runner_consts)
     runner_cli = _cli_defaults(runner_tree, runner_consts)
     _, api_tree = _parse_module(API_PATH)
-    api_symbols = {**route_consts, **runner_consts}
+    api_symbols = {**dock_consts, **route_consts, **runner_consts}
     api_defaults = _class_field_defaults(api_tree, "VerticalDefaults", api_symbols)
 
     rows: list[dict[str, Any]] = []

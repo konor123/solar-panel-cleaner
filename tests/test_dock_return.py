@@ -222,10 +222,11 @@ class ReturnPlant(MockAiCr02Controller):
                         .68, .12 * self.depth_at_dock / depth, 0.)
 
 
-def run_approach(tmp_path, offset, fault=None):
+def run_approach(tmp_path, offset, fault=None, *, dock_y_offset_m: float = 0.0):
     imu = MockImuReader()
     plant = ReturnPlant(imu, offset, fault)
     runner = VerticalTrialRunner(plant, imu, horizontal_scale=1.0, dock_source=plant, vision_lane_mode="off",
+                                 dock_y_offset_m=dock_y_offset_m,
                                  out_dir=tmp_path, stop_file=tmp_path / "stop",
                                  counts_per_meter=1_000_000, x_uphill_wheel_ratio=1.,
                                  clock_fn=lambda: plant.time, sleep_fn=plant.sleep, settle_s=.1)
@@ -2122,3 +2123,108 @@ def test_tof1_cooldown_start_retry_and_probe_auto_recovery(tmp_path):
     assert dd_w["tof1_warmup_miss_count"] == 5
     assert "tof1_fallback_reason" not in dd_w
     assert dd_w["tof1_confirmed"] is True
+
+
+def test_dock_guide_y_offset_unit_and_validation():
+    guide = DockReturnGuide(None, 0.0, 0.35, y_offset_m=0.10)
+    # At y=0, yaw=0 (u=0.50, span=0.090): target_u=0.60 -> error_u=-0.10 -> positive (CCW/+Y) trim.
+    d_zero = guide.update(DockView(1.0, 0.50, 0.65, 0.090, 0.0), 1.0, 0.8, 0.9, 0.0)
+    assert d_zero.phase == "guide"
+    assert d_zero.error_u == pytest.approx(-0.10)
+    assert d_zero.trim_deg > 0.0
+
+    # At y=+0.10 m, yaw=0 (u=0.60, span=0.090): zero error, zero trim, and aligned_at_dock passes.
+    at_target = DockView(1.1, 0.60, 0.65, 0.090, 0.0)
+    # Span >= 0.095 is required for final aligned_at_dock without exit reference.
+    at_dock = DockView(1.2, 0.60, 0.65, 0.090, 0.0)
+    d_tgt = guide.update(at_target, 1.1, 0.8, 0.9, 0.0)
+    assert d_tgt.phase == "guide"
+    assert d_tgt.error_u == pytest.approx(0.0)
+    assert d_tgt.trim_deg == pytest.approx(0.0)
+    assert not at_dock.aligned_at_dock(y_offset_m=0.10)
+    at_dock_close = DockView(1.2, 0.50 + 0.12 * (0.10 / 0.090), 0.65, 0.12, 0.0)
+    assert at_dock_close.aligned_at_dock(y_offset_m=0.10)
+
+    for bad in (float("nan"), float("inf"), 0.51, -0.51):
+        with pytest.raises(ValueError, match="y_offset_m"):
+            DockReturnGuide(None, 0.0, 0.35, y_offset_m=bad)
+    for bad_s in (0.0, -0.05, float("nan")):
+        with pytest.raises(ValueError, match="contact_spacing_m"):
+            DockReturnGuide(None, 0.0, 0.35, contact_spacing_m=bad_s)
+
+
+def test_dock_guide_default_y_offset_plus_10cm_closed_loop(tmp_path):
+    imu = MockImuReader()
+
+    class PinholePlusYPlant(MockAiCr02Controller):
+        depth_at_dock = 0.25
+
+        def __init__(self):
+            super().__init__(imu)
+            self.offset = 0.0
+            self.depth = 1.80
+            self.time = 0.0
+            self.commands: list[tuple[int, int]] = []
+            self.rear_on = False
+
+        def enable_tofs(self, mode=0, channels=("tof4",)):
+            if "tof1" in channels:
+                self.rear_on = True
+            return True
+
+        def stop_rear_tof(self):
+            self.rear_on = False
+            return True
+
+        def sleep(self, dt):
+            self.time += dt
+
+        def set_tracks(self, d1, c1, d2, c2):
+            assert d1 == d2 == 0
+            self.commands.append((c1, c2))
+            step = 0.01
+            self.imu.yaw_deg += 0.35 * (c2 - c1)
+            yaw = math.radians(self.imu.yaw_deg)
+            self.depth -= step * math.cos(yaw)
+            self.offset += step * math.sin(yaw)
+            self.pos1 -= round(step * math.cos(yaw) * 1_000_000)
+            self.pos2 += round(step * math.cos(yaw) * 1_000_000)
+            self.enabled = True
+
+        def query_tof(self, ch_name, timeout_s=0.22):
+            if ch_name == "tof1":
+                return round(112 + 1000 * max(0.0, self.depth - self.depth_at_dock))
+            return super().query_tof(ch_name, timeout_s)
+
+        def latest(self):
+            d = max(0.20, self.depth)
+            span = 0.045 / d
+            u = 0.5 + 0.50 * (self.offset / d + math.tan(math.radians(self.imu.yaw_deg)))
+            return DockView(self.time, u, 0.65, span, 0.0)
+
+    plant = PinholePlusYPlant()
+    runner = VerticalTrialRunner(
+        plant,
+        imu,
+        horizontal_scale=1.0,
+        dock_source=plant,
+        vision_lane_mode="off",
+        out_dir=tmp_path,
+        stop_file=tmp_path / "stop",
+        counts_per_meter=1_000_000,
+        x_uphill_wheel_ratio=1.0,
+        clock_fn=lambda: plant.time,
+        sleep_fn=plant.sleep,
+        settle_s=0.05,
+    )
+    runner._build_route = lambda: [Leg("reverse_to_dock", 1.80, 0.0, 180.0, reverse=True)]
+    summary = runner.run()
+    assert summary["status"] == "COMPLETED", summary["abort_reason"]
+    result = summary["dock_return"]
+    assert result["y_offset_m"] == pytest.approx(0.10)
+    assert plant.commands[0][1] > plant.commands[0][0]
+    assert 0.085 <= plant.offset <= 0.115, plant.offset
+    assert abs(imu.yaw_deg) <= 1.5, imu.yaw_deg
+    assert result["visual_pose_verified"] is True
+    assert result["tof1_confirmed"] is True
+    assert result["completion_basis"] == "tof1"

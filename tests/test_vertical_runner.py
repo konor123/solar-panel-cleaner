@@ -774,6 +774,7 @@ def test_vertical_cli_defaults_and_no_arc_override():
     args = build_arg_parser().parse_args([])
     for key in (
         "dock_exit_m",
+        "dock_y_offset_m",
         "uphill_scale",
         "downhill_scale",
         "horizontal_scale",

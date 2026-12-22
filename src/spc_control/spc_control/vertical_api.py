@@ -36,6 +36,7 @@ from spc_control.vertical_route import DEFAULT_DOCK_EXIT_M, Leg, compute_even_la
 from spc_control.vertical_runner import (
     ACTIVE_TOFS,
     AiCr02Controller,
+    DEFAULT_DOCK_Y_OFFSET_M,
     DEFAULT_DOWNHILL_SCALE,
     DEFAULT_HORIZONTAL_SCALE,
     DEFAULT_SERIAL_LOCK_PATH,
@@ -133,6 +134,7 @@ class VerticalDefaults:
     """Default physical calibration and route geometry parameters."""
 
     dock_exit_m: float = DEFAULT_DOCK_EXIT_M
+    dock_y_offset_m: float = DEFAULT_DOCK_Y_OFFSET_M
     brush_width_m: float = 0.50
     counts_per_meter: float = 9_000_000.0
     uphill_scale: float = DEFAULT_UPHILL_SCALE
@@ -188,6 +190,7 @@ class StoredPlan:
     tof_edge_hold_s: float = DEFAULT_TOF_EDGE_HOLD_S
     safe_stop_align_x: bool = True
     side_tof_guard: bool = True
+    dock_y_offset_m: float = DEFAULT_DOCK_Y_OFFSET_M
 
 
 @dataclass
@@ -267,6 +270,8 @@ def _systemd_run_launcher(
         str(runner_path),
         "--dock-exit-m",
         str(plan.dock_exit_m),
+        "--dock-y-offset-m",
+        str(plan.dock_y_offset_m),
         "--width-x-m",
         str(plan.width_m),
         "--length-y-m",
@@ -573,6 +578,9 @@ class VerticalApiController:
         width_m = _finite_float(body.get("width_m"), "width_m", 0.5, 20.0)
         d = self.defaults
         dock_exit_m = _finite_float(body.get("dock_exit_m", d.dock_exit_m), "dock_exit_m", 0.1, 3.0)
+        dock_y_offset_m = _finite_float(
+            body.get("dock_y_offset_m", d.dock_y_offset_m), "dock_y_offset_m", -0.50, 0.50
+        )
         brush_width_m = _finite_float(body.get("brush_width_m", d.brush_width_m), "brush_width_m", 0.1, 2.0)
         uphill_scale = _finite_float(body.get("uphill_scale", d.uphill_scale), "uphill_scale", 0.1, 3.0)
         downhill_scale = _finite_float(body.get("downhill_scale", d.downhill_scale), "downhill_scale", 0.1, 3.0)
@@ -640,6 +648,7 @@ class VerticalApiController:
                 "length_m": length_m,
                 "width_m": width_m,
                 "dock_exit_m": dock_exit_m,
+                "dock_y_offset_m": dock_y_offset_m,
                 "brush_width_m": brush_width_m,
                 "uphill_scale": uphill_scale,
                 "downhill_scale": downhill_scale,
@@ -673,6 +682,7 @@ class VerticalApiController:
             lane_spacing_m=round(spacing, 6),
             brush_width_m=brush_width_m,
             dock_exit_m=dock_exit_m,
+            dock_y_offset_m=dock_y_offset_m,
             uphill_scale=uphill_scale,
             downhill_scale=downhill_scale,
             horizontal_scale=horizontal_scale,
@@ -719,6 +729,7 @@ class VerticalApiController:
                 "route_mode": "vertical_n",
                 "vertical_params": {
                     "dock_exit_m": dock_exit_m,
+                    "dock_y_offset_m": dock_y_offset_m,
                     "uphill_scale": uphill_scale,
                     "downhill_scale": downhill_scale,
                     "horizontal_scale": horizontal_scale,
@@ -1260,6 +1271,7 @@ class VerticalApiController:
                 }
                 vertical_cfg = {
                     "dock_exit_m": plan.dock_exit_m,
+                    "dock_y_offset_m": plan.dock_y_offset_m,
                     "brush_width_m": plan.brush_width_m,
                     "uphill_scale": plan.uphill_scale,
                     "downhill_scale": plan.downhill_scale,
@@ -1284,6 +1296,7 @@ class VerticalApiController:
                 d = self.defaults
                 vertical_cfg = {
                     "dock_exit_m": d.dock_exit_m,
+                    "dock_y_offset_m": d.dock_y_offset_m,
                     "brush_width_m": d.brush_width_m,
                     "uphill_scale": d.uphill_scale,
                     "downhill_scale": d.downhill_scale,

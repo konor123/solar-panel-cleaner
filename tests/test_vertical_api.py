@@ -167,6 +167,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["ok"] is True
             assert st["is_this_version"] is True
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
+            assert st["vertical_config"]["dock_y_offset_m"] == EXPECTED_VERTICAL_DEFAULTS["dock_y_offset_m"]
             assert st["vertical_config"]["x_uphill_wheel_ratio"] == EXPECTED_VERTICAL_DEFAULTS["x_uphill_wheel_ratio"]
             assert st["vertical_config"]["exit_dock_uphill_bonus"] == EXPECTED_VERTICAL_DEFAULTS["exit_dock_uphill_bonus"]
             assert st["vertical_config"]["uphill_scale"] == EXPECTED_VERTICAL_DEFAULTS["uphill_scale"]
