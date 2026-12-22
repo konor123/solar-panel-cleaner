@@ -7,6 +7,7 @@ import struct
 import pytest
 
 from spc_control.vertical_route import Leg
+from tests.vertical_defaults_contract import EXPECTED_VERTICAL_DEFAULTS
 from spc_control.vertical_runner import (
     CMD_DRIVER_BUS4,
     CMD_DRIVER_BUS5,
@@ -192,6 +193,24 @@ def test_x_leg_uphill_motor_and_differential_codes():
     )
 
 
+def test_vertical_runner_defaults_match_contract(tmp_path):
+    imu = MockImuReader()
+    ctrl = MockAiCr02Controller(imu, counts_per_step=300_000)
+    runner = VerticalTrialRunner(
+        ctrl,
+        imu,
+        out_dir=tmp_path,
+        stop_file=tmp_path / "nonexistent_stop",
+    )
+    for key, expected in EXPECTED_VERTICAL_DEFAULTS.items():
+        actual = getattr(runner, key)
+        if isinstance(expected, float):
+            assert actual == pytest.approx(expected), f"{key}: {actual} != {expected}"
+        else:
+            assert actual == expected, f"{key}: {actual} != {expected}"
+    assert runner.reverse_arc_turn is False
+
+
 def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     imu = MockImuReader()
     ctrl = MockAiCr02Controller(imu, counts_per_step=300_000)
@@ -207,24 +226,15 @@ def test_dry_run_completes_full_route_and_writes_artifacts(tmp_path):
     runner = VerticalTrialRunner(
         ctrl,
         imu,
+        uphill_scale=0.91,
+        downhill_scale=0.58,
+        horizontal_scale=0.78,
         out_dir=tmp_path,
         stop_file=tmp_path / "nonexistent_stop",
         sleep_fn=fake_sleep,
         clock_fn=fake_clock,
         settle_s=0.05,
     )
-    assert runner.uphill_scale == pytest.approx(0.91)
-    assert runner.downhill_scale == pytest.approx(0.58)
-    assert runner.horizontal_scale == 0.78
-    assert runner.cruise_code == 15
-    assert runner.slow_code == 14
-    assert runner.downhill_code == 14
-    assert runner.turn_code == 14
-    assert runner.x_uphill_wheel_ratio == pytest.approx(0.988)
-    assert runner.exit_dock_uphill_bonus == pytest.approx(0.05)
-    assert runner.x_uphill_yaw_bias_deg == pytest.approx(0.0)
-    assert runner.reverse_arc_turn is False
-    assert runner.tof_edge_mm == 175
 
     summary = runner.run()
     assert summary["status"] == "COMPLETED"
@@ -265,7 +275,7 @@ def test_return_adds_20pct_extra_reverse_without_delaying_rear_guard(tmp_path):
     imu = MockImuReader()
     ctrl = MockAiCr02Controller(imu, counts_per_step=300_000)
     runner = VerticalTrialRunner(
-        ctrl, imu, dock_exit_m=0.25, out_dir=tmp_path, stop_file=tmp_path / "stop",
+        ctrl, imu, dock_exit_m=0.25, horizontal_scale=0.78, out_dir=tmp_path, stop_file=tmp_path / "stop",
         sleep_fn=lambda _: None, settle_s=0.0,
     )
     summary = runner.run()
@@ -762,14 +772,17 @@ def test_return_pivot_stops_on_driver_fault(tmp_path):
 
 def test_vertical_cli_defaults_and_no_arc_override():
     args = build_arg_parser().parse_args([])
-    assert args.dock_exit_m == 0.20
-    assert args.uphill_scale == 0.91
-    assert args.downhill_scale == 0.58
-    assert args.horizontal_scale == 0.78
-    assert args.cruise_code == 15
-    assert args.slow_code == 14
-    assert args.downhill_code == 14
-    assert args.turn_code == 14
+    for key in (
+        "dock_exit_m",
+        "uphill_scale",
+        "downhill_scale",
+        "horizontal_scale",
+        "cruise_code",
+        "slow_code",
+        "downhill_code",
+        "turn_code",
+    ):
+        assert getattr(args, key) == EXPECTED_VERTICAL_DEFAULTS[key]
     imu = MockImuReader()
     with pytest.raises(ValueError, match="reverse_arc_turn"):
         VerticalTrialRunner(MockAiCr02Controller(imu), imu, reverse_arc_turn=True)

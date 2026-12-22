@@ -42,6 +42,9 @@
 - 코드 변경의 완료 조건은 해당 동작과 직접 관련된 빠른 단위·계약 테스트로 한정한다. 전체 `pytest`·`colcon test`·ROS 2 격리 시험을 기본 게이트로 요구하지 않는다.
 - 사용자가 입회한 실제 주행보다 오래 걸리는 가상 시험은 추가하거나 게이트로 유지하지 않는다. 가상 시간의 장시간 부하·유지·스트레스와 다회 반복 주입·포획 시나리오는 제거한다.
 - 실제 장시간·반복 안전 시험은 가상 시험으로 대체하지 않는다. 필요성은 사용자가 입회한 현장 시험에서 판단하며, 삭제한 가상 시험을 `TODOs.md`나 런북의 선행 조건으로 되살리지 않는다.
+- `vertical_runner.py`의 사소한 수정 전에는 파일 전체를 읽지 말고 `.codegraph/` 또는 `python3 tools/runner_fast.py map [검색어]`로 심볼과 중첩 호출 위치를 먼저 확인한다. `_execute_straight_leg` 수정 시에는 시계·I/O·정지·워치독 갱신 순서를 함께 검토한다.
+- 기본 배율·속도 코드 변경 시 행동 테스트에 수치를 흩뿌리지 말고 `tests/vertical_defaults_contract.py`의 `EXPECTED_VERTICAL_DEFAULTS`와 `python3 tools/runner_fast.py defaults`로 일치를 확인한다.
+- 영역별 빠른 검증은 `python3 tools/runner_fast.py test <영역>`(`--list`로 목록 조회)을 우선 사용한다.
 
 ## 6. 경사면 정지 최소화 원칙
 

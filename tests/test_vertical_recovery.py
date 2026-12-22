@@ -241,7 +241,7 @@ def test_shift_accounts_for_measured_coast_without_changing_target(tmp_path):
             super().send_stop(disable)
 
     ctrl = Coasting(vr.MockImuReader())
-    runner = vr.VerticalTrialRunner(ctrl, ctrl.imu, counts_per_meter=1_000_000,
+    runner = vr.VerticalTrialRunner(ctrl, ctrl.imu, counts_per_meter=1_000_000, horizontal_scale=0.78,
                                     stop_file=tmp_path / "stop", sleep_fn=lambda _: None)
     def shift():
         row, status, _ = runner._execute_straight_leg(

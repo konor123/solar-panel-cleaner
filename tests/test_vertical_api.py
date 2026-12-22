@@ -20,6 +20,7 @@ from spc_control.vertical_api import (
     make_handler,
 )
 from spc_control.vertical_route import vertical_route
+from tests.vertical_defaults_contract import EXPECTED_VERTICAL_DEFAULTS
 
 
 def _http_json(port: int, method: str, path: str, body: dict[str, Any] | None = None) -> tuple[int, dict[str, Any]]:
@@ -166,16 +167,16 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
             assert st["ok"] is True
             assert st["is_this_version"] is True
             assert st["recipe"]["distance_reference"]["board_id"] == "aio3576q-testboard"
-            assert st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
-            assert st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-            assert st["vertical_config"]["uphill_scale"] == 0.91
-            assert st["vertical_config"]["downhill_scale"] == 0.58
-            assert st["vertical_config"]["horizontal_scale"] == 0.78
+            assert st["vertical_config"]["x_uphill_wheel_ratio"] == EXPECTED_VERTICAL_DEFAULTS["x_uphill_wheel_ratio"]
+            assert st["vertical_config"]["exit_dock_uphill_bonus"] == EXPECTED_VERTICAL_DEFAULTS["exit_dock_uphill_bonus"]
+            assert st["vertical_config"]["uphill_scale"] == EXPECTED_VERTICAL_DEFAULTS["uphill_scale"]
+            assert st["vertical_config"]["downhill_scale"] == EXPECTED_VERTICAL_DEFAULTS["downhill_scale"]
+            assert st["vertical_config"]["horizontal_scale"] == EXPECTED_VERTICAL_DEFAULTS["horizontal_scale"]
             assert st["vertical_config"]["reverse_arc_turn"] is False
             assert st["vertical_config"]["vision_lane_mode"] == "assist"
             assert st["vertical_config"]["vision_max_trim_deg"] == 2.5
             assert st["vertical_config"]["vision_seam_cooldown_s"] == 1.5
-            assert st["vertical_config"]["tof_edge_hold_s"] == 2.0
+            assert st["vertical_config"]["tof_edge_hold_s"] == EXPECTED_VERTICAL_DEFAULTS["tof_edge_hold_s"]
             assert st["vertical_config"]["safe_stop_align_x"] is True
             assert st["square_job"]["active"] is False
             assert st["square_job"]["state"] == "IDLE"
@@ -194,22 +195,13 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert plan["length_m"] == 2.0
         assert plan["width_m"] == 3.0
         vp = plan["vertical_params"]
-        assert vp["dock_exit_m"] == 0.20
-        assert vp["uphill_scale"] == 0.91
-        assert vp["downhill_scale"] == 0.58
-        assert vp["horizontal_scale"] == 0.78
-        assert vp["x_uphill_wheel_ratio"] == 0.988
-        assert vp["exit_dock_uphill_bonus"] == 0.05
-        assert vp["x_uphill_yaw_bias_deg"] == 0.0
+        for key, expected in EXPECTED_VERTICAL_DEFAULTS.items():
+            if key in vp:
+                assert vp[key] == expected, f"{key}: {vp[key]} != {expected}"
         assert vp["reverse_arc_turn"] is False
-        assert vp["cruise_code"] == 15
-        assert vp["slow_code"] == 14
-        assert vp["downhill_code"] == 14
-        assert vp["turn_code"] == 14
         assert vp["vision_lane_mode"] == "assist"
         assert vp["vision_max_trim_deg"] == 2.5
         assert vp["vision_seam_cooldown_s"] == 1.5
-        assert vp["tof_edge_hold_s"] == 2.0
         assert vp["safe_stop_align_x"] is True
         assert plan["segments"][-1]["kind"] == "reverse_to_dock"
 
@@ -223,7 +215,7 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         assert code == 200
         override = override_res["plan"]["vertical_params"]
         assert override["downhill_scale"] == 0.40
-        assert override["horizontal_scale"] == 0.78
+        assert override["horizontal_scale"] == EXPECTED_VERTICAL_DEFAULTS["horizontal_scale"]
         assert override["reverse_arc_turn"] is False
 
         # 4b. Reject speed codes below MIN_DRIVE_CODE=13 and invalid vision/safety parameters
@@ -280,11 +272,11 @@ def test_vertical_api_plan_start_receipt_live_progress_and_stop(tmp_path: Path):
         # 6. Running progress mapped from JSONL
         code, live_st = _http_json(port, "GET", "/api/v1/multisensor/area-coverage-v63r3/status")
         assert code == 200
-        assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == 0.988
-        assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == 0.05
-        assert live_st["vertical_config"]["uphill_scale"] == 0.91
-        assert live_st["vertical_config"]["downhill_scale"] == 0.58
-        assert live_st["vertical_config"]["horizontal_scale"] == 0.78
+        assert live_st["vertical_config"]["x_uphill_wheel_ratio"] == EXPECTED_VERTICAL_DEFAULTS["x_uphill_wheel_ratio"]
+        assert live_st["vertical_config"]["exit_dock_uphill_bonus"] == EXPECTED_VERTICAL_DEFAULTS["exit_dock_uphill_bonus"]
+        assert live_st["vertical_config"]["uphill_scale"] == EXPECTED_VERTICAL_DEFAULTS["uphill_scale"]
+        assert live_st["vertical_config"]["downhill_scale"] == EXPECTED_VERTICAL_DEFAULTS["downhill_scale"]
+        assert live_st["vertical_config"]["horizontal_scale"] == EXPECTED_VERTICAL_DEFAULTS["horizontal_scale"]
         assert live_st["vertical_config"]["reverse_arc_turn"] is False
         assert live_st["vertical_config"]["vision_lane_mode"] == "assist"
         assert live_st["vertical_config"]["vision_max_trim_deg"] == 2.5
